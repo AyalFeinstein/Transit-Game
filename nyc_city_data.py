@@ -87,6 +87,84 @@ TRANSIT_COMPANY_NAMES = [
 # Population figures count workplaces as well as residents. Manhattan's business districts
 # hold far more jobs than homes, so its starting density is raised slightly (applied by
 # map_preset_loader.apply_preset_workplace_density; first matching zone wins).
+# High ground straight commuter-rail segments must go around (see
+# map_preset_loader.get_preset_high_ground_checker): polygons of (lat, lon), approximate.
+HIGH_GROUND_AREAS = [
+    {'name': 'Palisades', 'polygon': [
+        (40.745, -74.025), (40.800, -73.995), (40.860, -73.962), (40.930, -73.935),
+        (41.000, -73.915), (41.060, -73.905), (41.060, -73.930), (41.000, -73.932),
+        (40.930, -73.952), (40.860, -73.977), (40.800, -74.010), (40.745, -74.037)]},
+    {'name': 'Staten Island hills', 'polygon': [
+        (40.640, -74.085), (40.640, -74.070), (40.600, -74.090), (40.570, -74.125),
+        (40.565, -74.145), (40.580, -74.145), (40.605, -74.112)]},
+]
+
+# Land with no houses (airfields, landfills, marshes, port and rail land): cells whose centre
+# lies inside hold only a handful of people. Areas much smaller than a grid cell (about 1 km)
+# are left out: their cell also stands for the streets around them (special_locations.apply_uninhabited_areas).
+# Polygons of (lat, lon), approximate.
+UNINHABITED_AREAS = [
+    {'name': 'Newark Airport', 'kind': 'airport', 'polygon': [
+        (40.708, -74.190), (40.708, -74.158), (40.668, -74.158), (40.668, -74.190)]},
+    {'name': 'Port Newark and Elizabeth', 'kind': 'port', 'polygon': [
+        (40.700, -74.155), (40.700, -74.130), (40.655, -74.135), (40.655, -74.165)]},
+    {'name': 'Kearny Meadows and landfills', 'kind': 'landfill', 'polygon': [
+        (40.775, -74.135), (40.775, -74.090), (40.735, -74.095), (40.735, -74.125)]},
+    {'name': 'Hackensack Meadowlands (west)', 'kind': 'swamp', 'polygon': [
+        (40.830, -74.105), (40.830, -74.080), (40.775, -74.080), (40.775, -74.110)]},
+    {'name': 'Hackensack Meadowlands (north)', 'kind': 'swamp', 'polygon': [
+        (40.835, -74.080), (40.835, -74.050), (40.805, -74.050), (40.805, -74.080)]},
+    {'name': 'Teterboro Airport', 'kind': 'airport', 'polygon': [
+        (40.862, -74.070), (40.862, -74.050), (40.840, -74.050), (40.840, -74.070)]},
+    {'name': 'Liberty State Park and rail yards', 'kind': 'park', 'polygon': [
+        (40.708, -74.064), (40.708, -74.048), (40.692, -74.050), (40.692, -74.066)]},
+    {'name': 'Idlewild / JFK Airport', 'kind': 'airport', 'polygon': [
+        (40.665, -73.830), (40.665, -73.745), (40.620, -73.745), (40.620, -73.830)]},
+    {'name': 'LaGuardia Airport', 'kind': 'airport', 'polygon': [
+        (40.786, -73.890), (40.786, -73.855), (40.765, -73.855), (40.765, -73.890)]},
+    {'name': 'Jamaica Bay marshes', 'kind': 'swamp', 'polygon': [
+        (40.635, -73.880), (40.635, -73.790), (40.590, -73.790), (40.590, -73.880)]},
+    {'name': 'Floyd Bennett Field and Marine Park', 'kind': 'airport', 'polygon': [
+        (40.600, -73.905), (40.600, -73.880), (40.580, -73.880), (40.580, -73.905)]},
+    {'name': 'Fresh Kills landfill', 'kind': 'landfill', 'polygon': [
+        (40.600, -74.215), (40.600, -74.170), (40.560, -74.170), (40.560, -74.215)]},
+]
+
+# Special locations (special_locations.py): places that draw riders on their own schedule,
+# drawn on the map with their symbol. Population by year is interpolated; from 'opens' until
+# 'closes'.
+SPECIAL_LOCATIONS = [
+    {'name': 'Newark Airport', 'kind': 'airport', 'symbol': '\u2708', 'lat': 40.6895, 'lon': -74.1745,
+     'radius_km': 1.6, 'opens': 1928, 'population': {1928: 300, 1950: 6000, 1980: 25000, 2020: 45000}},
+    {'name': 'LaGuardia Airport', 'kind': 'airport', 'symbol': '\u2708', 'lat': 40.7769, 'lon': -73.8740,
+     'radius_km': 1.2, 'opens': 1939, 'population': {1939: 2000, 1960: 15000, 2020: 30000}},
+    # Opened in 1948 as Idlewild (New York International Airport); renamed for President Kennedy
+    # on 24 December 1963.
+    {'name': 'JFK Airport', 'names': {1948: 'Idlewild Airport', 1964: 'JFK Airport'},
+     'kind': 'airport', 'symbol': '\u2708', 'lat': 40.6413, 'lon': -73.7781,
+     'radius_km': 2.5, 'opens': 1948, 'population': {1948: 2000, 1970: 30000, 2020: 60000}},
+    {'name': 'Teterboro Airport', 'kind': 'airport', 'symbol': '\u2708', 'lat': 40.8501, 'lon': -74.0608,
+     'radius_km': 0.8, 'opens': 1919, 'population': {1919: 100, 1950: 1500, 2020: 3000}},
+    {'name': 'World Trade Center', 'kind': 'office', 'symbol': '\u265c', 'lat': 40.7118, 'lon': -74.0131,
+     'radius_km': 0.5, 'opens': 1973, 'closes': 2001, 'population': {1973: 20000, 1985: 50000}},
+    {'name': 'One World Trade Center', 'kind': 'office', 'symbol': '\u265c', 'lat': 40.7127, 'lon': -74.0134,
+     'radius_km': 0.5, 'opens': 2014, 'population': {2014: 15000, 2020: 30000}},
+    {'name': 'Rockefeller Center', 'kind': 'office', 'symbol': '\u265c', 'lat': 40.7587, 'lon': -73.9787,
+     'radius_km': 0.4, 'opens': 1933, 'population': {1933: 10000, 1960: 30000, 2020: 35000}},
+    {'name': 'Port Newark-Elizabeth', 'kind': 'port', 'symbol': '\u2693', 'lat': 40.6840, 'lon': -74.1480,
+     'radius_km': 1.5, 'opens': 1915, 'population': {1915: 500, 1962: 5000, 2020: 12000}},
+    {'name': 'Brooklyn Navy Yard', 'kind': 'port', 'symbol': '\u2693', 'lat': 40.7003, 'lon': -73.9703,
+     'radius_km': 0.6, 'opens': 1830, 'population': {1830: 500, 1944: 20000, 1966: 3000, 2020: 6000}},
+    {'name': 'Ellis Island', 'kind': 'landmark', 'symbol': '\u2605', 'lat': 40.6995, 'lon': -74.0396,
+     'radius_km': 0.3, 'opens': 1892, 'closes': 1954, 'population': {1892: 3000, 1910: 8000, 1953: 1000}},
+    {'name': 'Yankee Stadium', 'kind': 'stadium', 'symbol': '\u26be', 'lat': 40.8296, 'lon': -73.9262,
+     'radius_km': 0.4, 'opens': 1923, 'population': {1923: 3000, 2020: 5000}},
+    {'name': 'Meadowlands Sports Complex', 'kind': 'stadium', 'symbol': '\u26be', 'lat': 40.8135, 'lon': -74.0745,
+     'radius_km': 0.8, 'opens': 1976, 'population': {1976: 3000, 2020: 6000}},
+    {'name': 'Coney Island', 'kind': 'amusement', 'symbol': '\u2638', 'lat': 40.5755, 'lon': -73.9707,
+     'radius_km': 0.6, 'opens': 1884, 'population': {1884: 2000, 1920: 8000, 1960: 5000, 2020: 4000}},
+]
+
 WORKPLACE_DENSITY_ZONES = [
     # Financial District / Battery
     {'name': 'Financial District', 'min_lat': 40.700, 'max_lat': 40.715,

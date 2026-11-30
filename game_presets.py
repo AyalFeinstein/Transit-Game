@@ -29,6 +29,9 @@ MARKETPLACE_NEW_VEHICLE_COPIES_PER_PLAYER = 2  # min copies = num_players * this
 # Through this calendar year, only this fraction of replenishment shortfall is filled per turn.
 MARKETPLACE_EARLY_REPLENISHMENT_END_YEAR = 1845
 MARKETPLACE_EARLY_REPLENISHMENT_FACTOR = 0.35
+# Railcars restock faster than other vehicles: the standalone railcar stock the marketplace keeps
+# is this much larger, and each turn fills this much more of the early-game shortfall (capped at all of it).
+MARKETPLACE_RAILCAR_REPLENISHMENT_MULTIPLIER = 2.0
 # Line construction speed: 2.0 = lines build in half the time (expedited)
 LINE_BUILD_SPEED_MULTIPLIER = 2.0
 # Batch consecutive segments into one build-queue job (fewer turns, same progressive map display).
@@ -188,27 +191,115 @@ CONSTRUCTION_COST_MULTIPLIER = 2.0
 # term the borrower picks (LOAN_MIN_TERM_YEARS-LOAN_MAX_TERM_YEARS); each year past the minimum
 # adds LOAN_TERM_PREMIUM_PER_YEAR to the rate. Assets are seized after LOAN_SEIZURE_DEBT_YEARS
 # year ends in debt.
-LOAN_BASE_INTEREST_RATE = 0.06
+# A new loan's rate: this (very low) base rate for a borrower sure to repay, plus up to
+# LOAN_MAX_RISK_PREMIUM the less likely repayment is. Set once when the loan is taken.
+LOAN_BASE_INTEREST_RATE = 0.01  # (was 2%)
 LOAN_MAX_RISK_PREMIUM = 0.25
-LOAN_MIN_TERM_YEARS = 10
-LOAN_MAX_TERM_YEARS = 20
+# Every new loan's whole rate (base + risk + term premiums) is multiplied by this (halved).
+LOAN_INTEREST_MULTIPLIER = 0.5
+LOAN_MIN_TERM_YEARS = 20
+LOAN_MAX_TERM_YEARS = 40
 LOAN_TERM_YEARS = LOAN_MIN_TERM_YEARS  # default term
 LOAN_TERM_PREMIUM_PER_YEAR = 0.001
 # AI companies borrow to keep about this much cash (1830 money) when the lender thinks they are
 # likely enough to repay, and pay loans off early once they hold several times that.
 AI_LOAN_TARGET_CASH = 15000
+# An AI company whose cash would last fewer years than this at last year's loss borrows to cover
+# that many years, accepting offers down to AI_LOAN_DISTRESS_MIN_REPAYMENT_CHANCE.
+AI_LOAN_DISTRESS_RUNWAY_YEARS = 2
+AI_LOAN_DISTRESS_MIN_REPAYMENT_CHANCE = 0.15
+# Below this much cash (1830 money) an AI company counts as almost broke and borrows.
+AI_LOAN_ALMOST_BROKE_CASH = 5000
+# Help for AI companies that lost money last year: grants and lenders' repayment estimates are
+# this much more favourable (more for bigger losses relative to costs).
+LOSING_AI_AID_BOOST_MIN = 1.2
+LOSING_AI_AID_BOOST_MAX = 1.4
+# Yearly chance that a company the government does not favour still gets its grant.
+# Government grants (transit subsidies, relief grants, government funding) are this much larger.
+GRANT_SIZE_MULTIPLIER = 1.5
+GOVERNMENT_RELIEF_GRANT_CHANCE = 0.25
+# In the game's first EARLY_GRANT_YEARS years that chance is this many times higher.
+EARLY_GRANT_CHANCE_MULTIPLIER = 3.0
+EARLY_GRANT_YEARS = 5
+# AI companies with idle cash expand quickly: above this reserve (1830 money) they try one extra
+# line per AI_CASH_EXPANSION_MONEY_PER_LINE each turn, up to the per-turn maximum.
+AI_CASH_EXPANSION_RESERVE = 30000
+AI_CASH_EXPANSION_MONEY_PER_LINE = 15000
+AI_CASH_EXPANSION_MAX_LINES_PER_TURN = 10
+# The cash expansion (and help for full lines) gets its own time on top of the normal turn: a line
+# search on a large street map can take a minute, so it would otherwise never run. Seconds per
+# extra line it may open, and the most extra time one turn can take.
+AI_CASH_EXPANSION_SECONDS_PER_LINE = 20.0
+AI_CASH_EXPANSION_MAX_EXTRA_SECONDS = 100.0
+# AI searches for new lines and extensions stop once they have found enough, instead of running
+# until the turn clock is out: this many good new lines/extensions a turn (plus the extra lines
+# a cash-rich company may open), a line search given up after this many misses in a row, and
+# each line's extension search done at most this many times a turn when it finds nothing.
+AI_SEARCH_ENOUGH_GOOD_BUILDS = 2
+# Every AI company keeps a few lawyers (to fight lawsuits), whatever its focus, once it makes
+# money: {years since the game started: lawyers}. Lobbying-focused companies keep more.
+AI_BASE_LAWYERS_BY_YEARS = {5: 1, 20: 2}
+AI_SEARCH_MAX_FAILED_LINE_SEARCHES = 2
+AI_SEARCH_MAX_FAILED_EXTENSIONS_PER_LINE = 1
+# During the cash expansion a new line only has to pay back its cost within this many years.
+AI_CASH_EXPANSION_PAYBACK_YEARS = 40
+# Government favour leans away from the company that is winning: at elections a seat changing
+# hands goes to the leader with this weight at full dominance (1.0 = no change), and its
+# favourable seats are kept less often (retention reduced by up to this much).
+GOVERNMENT_WINNER_SEAT_WEIGHT_MIN = 0.5
+GOVERNMENT_WINNER_RETENTION_PENALTY = 0.3
+# Natural disasters pick lines and stations of the richer half of the companies this much more
+# often (1.25 = 25% more likely).
+DISASTER_TOP_HALF_TARGET_WEIGHT = 1.25
+# Each maintenance worker on a line makes a disaster this much less likely to hit it (multiplied
+# per worker), never below DISASTER_MAINTENANCE_MIN_FACTOR of the usual chance.
+DISASTER_MAINTENANCE_WORKER_REDUCTION = 0.15
+DISASTER_MAINTENANCE_MIN_FACTOR = 0.25
+# No natural disaster in a game's first this many years (the first comes at random after that).
+FIRST_DISASTER_EARLIEST_YEARS = 10
+# Government-penalty lobbying: the fine on each target is at most this many times what the
+# lobbying company paid (and at most the government's yearly funding), and never more than
+# this share of the target's money when it is charged.
+GOV_ATTACK_PENALTY_PER_LOBBY_DOLLAR = 2.0
+GOV_ATTACK_MAX_SHARE_OF_MONEY = 0.25
+# AIs gang up on a company that is winning: it is picked as the target of lawsuits and attack
+# lobbying up to this many times as often (at full dominance), and rivals sue and attack up to
+# AI_SUE_LEADER_MAX_BOOST times as often.
+AI_TARGET_LEADER_MAX_WEIGHT = 4.0
+AI_SUE_LEADER_MAX_BOOST = 2.5
 AI_LOAN_MIN_REPAYMENT_CHANCE = 0.5
 AI_LOAN_REPAY_CASH_MULTIPLE = 3
 LOAN_MIN_AMOUNT = 1000
-# Every company (until its assets are seized) can borrow at least this much, in 1830 money.
-LOAN_BASE_CREDIT = 20000
+# Every company (until its assets are seized) can borrow at least this much, in 1830 money; more
+# up to LOAN_NET_YEARS years of its yearly net plus half its fleet's value and its lines.
+LOAN_BASE_CREDIT = 40000
+LOAN_NET_YEARS = 8
 LOAN_SEIZURE_DEBT_YEARS = 3
 # Yearly line maintenance (upkeep) is this share of the line's base cost.
-LINE_MAINTENANCE_COST_MULTIPLIER = 0.75
-# Rider counts shown to players are the simulated riders times this. The model counts about two
-# rides per resident a year between served places; real city dwellers ride hundreds of times a
-# year, so the displayed figures are scaled up. Revenue and capacity use the simulated riders.
-RIDERSHIP_DISPLAY_MULTIPLIER = 150
+LINE_MAINTENANCE_COST_MULTIPLIER = 4.55625  # 4.0 cut to 3/4, halved twice, x4, x2, 3/4 twice, halved, x2, x1.5, then x0.9
+# Building a line or extension costs this many times the base construction cost.
+LINE_CONSTRUCTION_COST_MULTIPLIER = 1.575  # +40%, x1.5, then 3/4
+# New vehicles cost this many times their catalog base price (vehicle_presets).
+VEHICLE_PRICE_MULTIPLIER = 1.125  # x1.5, then 3/4
+# Yearly trainset maintenance is the vehicles' own maintenance cost times this (tripled, halved,
+# doubled, 3/4 twice, halved, doubled, x1.5, then x0.9).
+VEHICLE_MAINTENANCE_COST_MULTIPLIER = 2.278125
+# Rider counts shown to players are the simulated riders times this (1: shown as simulated, with
+# no extra scaling).
+RIDERSHIP_DISPLAY_MULTIPLIER = 1
+# Poll and property taxes rise with inflation and, on top of that, this much more each year
+# (compounded from the start of the timeline).
+TAX_EXTRA_GROWTH_PER_YEAR = 0.005
+# Poll and property taxes are this many times their base rates (tripled, 3/4, then x1.5).
+TAX_MULTIPLIER = 3.375
+# Income tax: a share of the year's line profit (positive profit only), before the National
+# Congress's tax multipliers, laws and lobbying. INCOME_TAX_START_RATE at first; from the
+# timeline's start + INCOME_TAX_RISE_DELAY_YEARS it rises INCOME_TAX_RISE_PER_YEAR every year
+# up to INCOME_TAX_MAX_RATE (0% in 1830-1831, 3% in 1832, 6% in 1833 ... 60% from 1851).
+INCOME_TAX_START_RATE = 0.0
+INCOME_TAX_RISE_PER_YEAR = 0.03
+INCOME_TAX_RISE_DELAY_YEARS = 2
+INCOME_TAX_MAX_RATE = 0.60
 # Track over land costs less where few people live: at least this share of the normal price
 # in empty country, rising to full price at the map's busiest places (the top
 # TRACK_COST_FULL_PRICE_TOP_FRACTION of populated cells).
@@ -236,6 +327,129 @@ SCHEDULE_PERIOD_YEAR_FRACTIONS = {
 }
 
 
+# Riders per hour in each timetable period, relative to night: off-peak 6x, peak 24x (weekdays).
+# Weekends have no peak: their hours are night and off-peak, at night 1 : off-peak 5.
+# A period's hours a day come from SCHEDULE_PERIOD_YEAR_FRACTIONS (24 h x its fraction); on
+# weekends the night keeps its hours and the rest of the day is off-peak.
+RIDERSHIP_HOURLY_RATIOS = {
+    'peak': 24.0,
+    'off_peak': 6.0,
+    'night': 1.0,
+}
+WEEKEND_HOURLY_RATIOS = {
+    'off_peak': 5.0,
+    'night': 1.0,
+}
+WEEKDAYS_PER_YEAR = 261
+WEEKEND_DAYS_PER_YEAR = 104
+# Before the Worker Protection Act there are no weekends: all 365 days are workdays.
+WORKER_PROTECTION_ACT_YEAR = 1925
+
+
+def workdays_per_year(year: int = None) -> tuple:
+    """(workdays, weekend days) in ``year``: 365 and 0 before the Worker Protection Act, then
+    WEEKDAYS_PER_YEAR and WEEKEND_DAYS_PER_YEAR (also when ``year`` is None)."""
+    if year is not None and int(year) < WORKER_PROTECTION_ACT_YEAR:
+        return 365, 0
+    return WEEKDAYS_PER_YEAR, WEEKEND_DAYS_PER_YEAR
+# Each traveller (TRIP_MAKING_SHARE_BY_YEAR of the population) makes this many trips a weekday,
+# spread over the day by the hourly ratios; weekends follow at their own (lower) rate.
+TRIPS_PER_TRAVELER_PER_WEEKDAY = 1.0
+
+
+def period_hours_per_day(period: str, weekend: bool = False) -> float:
+    """Hours a day of a timetable period (weekends: night as on weekdays, the rest off-peak)."""
+    night = 24.0 * SCHEDULE_PERIOD_YEAR_FRACTIONS['night']
+    if weekend:
+        return {'night': night, 'off_peak': 24.0 - night}.get(period, 0.0)
+    return 24.0 * SCHEDULE_PERIOD_YEAR_FRACTIONS[period]
+
+
+def annual_trips_by_period(weekday_travelers: float, year: int = None) -> dict:
+    """Trips a year in each timetable period: a weekday's trips (``weekday_travelers`` x
+    TRIPS_PER_TRAVELER_PER_WEEKDAY) are spread over its hours by RIDERSHIP_HOURLY_RATIOS, giving
+    each period's trips per hour; times its hours a day and the year's workdays, plus its weekend
+    days at WEEKEND_HOURLY_RATIOS (the same night rate): workdays_per_year(year)."""
+    workdays, weekend_days = workdays_per_year(year)
+    daily = float(weekday_travelers) * float(TRIPS_PER_TRAVELER_PER_WEEKDAY)
+    unit_hours = sum(RIDERSHIP_HOURLY_RATIOS[p] * period_hours_per_day(p) for p in SCHEDULE_PERIODS)
+    per_hour = daily / unit_hours if unit_hours > 0 else 0.0   # trips in a night hour
+    out = {}
+    for p in SCHEDULE_PERIODS:
+        weekday = per_hour * RIDERSHIP_HOURLY_RATIOS[p] * period_hours_per_day(p) * workdays
+        weekend = (per_hour * WEEKEND_HOURLY_RATIOS.get(p, 0.0) * period_hours_per_day(p, weekend=True)
+                   * weekend_days)
+        out[p] = weekday + weekend
+    return out
+
+
+def annual_trips_per_traveler(year: int = None) -> float:
+    """Trips a year each traveller makes (365 before the Worker Protection Act; then about 297:
+    every weekday, plus quieter weekends)."""
+    return sum(annual_trips_by_period(1.0, year).values())
+
+
+# Capacity is checked only against the year's peak: the riders who travel at peak, each counted
+# this many times, must fit in the peak trips (peak trips x seats per trip). Off-peak and night
+# never limit riders.
+RIDERSHIP_CAPACITY_RIDER_MULTIPLIER = 3.0
+CAPACITY_PERIOD = 'peak'
+
+
+# Riders on longer lines accept higher fares: up to LONG_DISTANCE_FARE_MAX_MULTIPLIER times the
+# year's fare cap on a line of LONG_DISTANCE_FARE_FULL_MILES or more, rising evenly from 1x at
+# LONG_DISTANCE_FARE_START_MILES.
+LONG_DISTANCE_FARE_MAX_MULTIPLIER = 5.0
+LONG_DISTANCE_FARE_START_MILES = 3.0
+LONG_DISTANCE_FARE_FULL_MILES = 20.0
+
+
+def long_distance_fare_multiplier(route_miles: float) -> float:
+    """How many times the year's fare cap riders accept on a line this long (1x to 5x)."""
+    miles = float(route_miles or 0.0)
+    span = max(1e-6, LONG_DISTANCE_FARE_FULL_MILES - LONG_DISTANCE_FARE_START_MILES)
+    share = max(0.0, min(1.0, (miles - LONG_DISTANCE_FARE_START_MILES) / span))
+    return 1.0 + (LONG_DISTANCE_FARE_MAX_MULTIPLIER - 1.0) * share
+
+
+# Riders care how often trains come. The share of possible riders who take a line is
+# multiplied by frequency_ridership_factor(trains/hour in the period they travel): nobody rides a
+# line in a period it does not run, RIDERSHIP_FREQUENCY_MIN_FACTOR with very rare service, rising
+# evenly to 1.0 at RIDERSHIP_FREQUENCY_FULL_TPH (a train every 10 minutes) or more.
+RIDERSHIP_FREQUENCY_FULL_TPH = 6.0
+RIDERSHIP_FREQUENCY_MIN_FACTOR = 0.4
+
+
+def frequency_ridership_factor(peak_trains_per_hour: float) -> float:
+    """Share of a line's possible riders who wait for it, from its trains/hour in that period:
+    0 with no service, 0.4 with very rare service, up to 1."""
+    tph = max(0.0, float(peak_trains_per_hour or 0.0))
+    if tph <= 0.0:
+        return 0.0
+    return RIDERSHIP_FREQUENCY_MIN_FACTOR + (1.0 - RIDERSHIP_FREQUENCY_MIN_FACTOR) * min(1.0, tph / RIDERSHIP_FREQUENCY_FULL_TPH)
+
+
+def ridership_period_share(period: str, year: int = None) -> float:
+    """Share of the year's riders who travel in ``period`` (annual_trips_by_period)."""
+    trips = annual_trips_by_period(1.0, year)
+    total = sum(trips.values())
+    return trips.get(period, 0.0) / total if total > 0 else 0.0
+
+
+def schedule_frequency_factor(schedule: dict, year: int = None) -> float:
+    """Share of a line's possible riders who take it over the year: in each period
+    (peak, off-peak, night) riders are more likely to ride the more often the line comes then
+    (frequency_ridership_factor of that period's trains/hour), weighted by how many riders
+    travel in each period (ridership_period_share)."""
+    sched = schedule or {}
+    total = weight = 0.0
+    for period in SCHEDULE_PERIODS:
+        w = ridership_period_share(period, year)
+        total += w * frequency_ridership_factor(sched.get(period, 0))
+        weight += w
+    return total / weight if weight > 0 else frequency_ridership_factor(0)
+
+
 def schedule_weighted_trips_per_hour(schedule: dict) -> float:
     """Blended trips/hour from peak/off-peak/night weighted by year fraction."""
     sched = schedule or {}
@@ -245,21 +459,52 @@ def schedule_weighted_trips_per_hour(schedule: dict) -> float:
     )
 
 
+# Schedules (trains/hour) are kept to the nearest hundredth; the smallest service above none.
+SCHEDULE_FREQUENCY_DECIMALS = 2
+SCHEDULE_MIN_NONZERO_FREQUENCY = 0.2
+
+
+def round_schedule_frequency(frequency: float) -> float:
+    """A trains/hour figure to the nearest hundredth (maximums and schedules alike)."""
+    return round(max(0.0, float(frequency or 0)), SCHEDULE_FREQUENCY_DECIMALS)
+
+
+def normalize_schedule_frequency(frequency: float, max_frequency: float = None) -> float:
+    """A schedule as stored: within the line's maximum, to the nearest hundredth, and either 0
+    or at least SCHEDULE_MIN_NONZERO_FREQUENCY (closer to 0 than to the minimum: 0). A line that
+    cannot reach the minimum at all (its maximum is lower) may run at its maximum."""
+    freq = max(0.0, float(frequency or 0))
+    cap = None if max_frequency is None else round_schedule_frequency(max_frequency)
+    if cap is not None:
+        freq = min(freq, cap)
+    freq = round_schedule_frequency(freq)
+    if 0.0 < freq < SCHEDULE_MIN_NONZERO_FREQUENCY:
+        if freq < SCHEDULE_MIN_NONZERO_FREQUENCY / 2.0:
+            return 0.0
+        if cap is not None and cap < SCHEDULE_MIN_NONZERO_FREQUENCY:
+            return cap
+        return SCHEDULE_MIN_NONZERO_FREQUENCY
+    return freq
+
+
 def format_schedule_frequency(frequency: float) -> str:
     """Human-readable schedule rate: 2/hr, or 1 every 2 hrs when below 1/hr."""
     freq = max(0.0, float(frequency or 0))
     if freq <= 0:
         return "0/hr"
+    freq = round_schedule_frequency(freq)
+    if freq <= 0:
+        return "0/hr"
     if freq >= 1.0:
         if abs(freq - round(freq)) < 1e-9:
             return f"{int(round(freq))}/hr"
-        return f"{freq:g}/hr"
+        return f"{freq:.2f}".rstrip('0').rstrip('.') + "/hr"
     interval_hours = 1.0 / freq
     if abs(interval_hours - round(interval_hours)) < 1e-9:
         n = int(round(interval_hours))
         suffix = "hr" if n == 1 else "hrs"
         return f"1 every {n} {suffix}"
-    return f"{freq:g}/hr"
+    return f"{freq:.2f}".rstrip('0').rstrip('.') + "/hr"
 
 # --- Rail / bus route geometry (grid units; ~1 unit ≈ 1 km on standard maps) ---
 # Maximum heading change at a vertex (degrees). Blocks U-turns and hairpins on rail lines.
@@ -315,6 +560,12 @@ AI_OFF_STREET_FREE_SEGMENT_GRID = 0.02
 OFF_STREET_NIMBY_CHANCE_BONUS_PER_FRACTION = 2.0
 # Line maintenance scales with off-street share: cost *= (1 + fraction * bonus).
 OFF_STREET_MAINTENANCE_COST_BONUS_PER_FRACTION = 1.0
+# Bus and ferry lines pay no line (track) upkeep: buses use public streets and boats use open
+# water. A bus line pays only for its off-street stretches, at the railroad rate. Their vehicles
+# are charged their own maintenance, and each stop or terminal a yearly upkeep (before
+# inflation): bus stops are cheap, ferry terminals (piers) expensive.
+BUS_STOP_MAINTENANCE_PER_YEAR = 10
+FERRY_TERMINAL_MAINTENANCE_PER_YEAR = 400
 
 # --- War (random world events; configurable in Game settings) ---
 # Per-year probabilities after advancing the calendar (each End Year).
@@ -425,7 +676,7 @@ NEWS_POLITICS_ARTICLES = (
         "Debate stalled when clerks could not find enough ink for revised timetables.",
     ),
     (
-        "Transit Board Schedules Emergency Hearing on Hat Rules in First Class",
+        "National Congress Schedules Emergency Hearing on Hat Rules in First Class",
         "Witnesses testified that improper millinery caused measurable platform congestion.",
     ),
     (
@@ -659,3 +910,135 @@ NEWS_ODDITIES_ARTICLES = (
         1870,
     ),
 )
+
+# Share prices (stocks.py). Price = company value / shares x economy index, where value is
+# cash - debt + fleet value + yearly net x a multiple (a smaller multiple for losses).
+STOCK_SHARES_OUTSTANDING = 10000
+# A share never trades below a cent, even for a company worth nothing (or bankrupt).
+STOCK_MIN_PRICE = 0.01
+STOCK_EARNINGS_MULTIPLE = 10.0
+STOCK_LOSS_MULTIPLE = 5.0
+# Vehicles count at this share of what they cost new.
+STOCK_FLEET_VALUE_SHARE = 0.5
+# The economy index: the market cycle below x (1 + this x (last year's map population growth - 2%))
+# x seeded market noise (log-normal with this spread).
+ECONOMY_POPULATION_GROWTH_WEIGHT = 5.0
+ECONOMY_NOISE = 0.05
+# Long-run market cycle (1.0 = normal): booms above 1, financial panics and depressions below.
+# Years not listed are 1.0.
+ECONOMY_HISTORY = {
+    1835: 1.10, 1836: 1.12, 1837: 0.75, 1838: 0.80, 1839: 0.85, 1840: 0.85, 1841: 0.88, 1842: 0.85,
+    1852: 1.10, 1853: 1.10, 1857: 0.78, 1858: 0.85,
+    1863: 1.10, 1864: 1.10, 1869: 0.90, 1871: 1.05, 1872: 1.08, 1873: 0.75, 1874: 0.80, 1875: 0.82,
+    1876: 0.85, 1877: 0.88, 1878: 0.90,
+    1881: 1.08, 1884: 0.88, 1890: 0.92, 1893: 0.75, 1894: 0.80, 1895: 0.88, 1896: 0.85,
+    1899: 1.08, 1901: 0.92, 1906: 1.08, 1907: 0.78, 1908: 0.88, 1913: 0.92, 1914: 0.85,
+    1919: 1.05, 1920: 0.85, 1921: 0.80, 1925: 1.10, 1926: 1.12, 1927: 1.18, 1928: 1.28, 1929: 0.85,
+    1930: 0.70, 1931: 0.55, 1932: 0.45, 1933: 0.55, 1934: 0.60, 1935: 0.70, 1936: 0.80, 1937: 0.75,
+    1938: 0.70, 1939: 0.80, 1940: 0.85, 1941: 0.90,
+    1946: 0.95, 1950: 1.05, 1954: 1.08, 1955: 1.12, 1956: 1.10, 1958: 0.95, 1960: 0.95,
+    1964: 1.10, 1965: 1.12, 1966: 1.05, 1969: 0.95, 1970: 0.90, 1973: 0.85, 1974: 0.70, 1975: 0.80,
+    1979: 0.92, 1980: 0.90, 1981: 0.88, 1982: 0.85, 1987: 0.90, 1990: 0.92,
+    1995: 1.10, 1996: 1.15, 1997: 1.20, 1998: 1.25, 1999: 1.30, 2000: 1.15, 2001: 0.90, 2002: 0.80,
+    2007: 1.05, 2008: 0.65, 2009: 0.75, 2010: 0.90, 2020: 0.85, 2021: 1.10, 2022: 0.90,
+}
+
+
+# AI ferry companies run most ferry lines out of a main terminal (their first line's busiest end):
+# this share of ferry builds tries routes starting within this distance of it first.
+AI_FERRY_MAIN_TERMINAL_SHARE = 0.8
+AI_FERRY_MAIN_TERMINAL_RADIUS_GRID = 1.5
+
+
+# Lobbying an unaffiliated National Congress seat (no allegiance) takes this share of the money a
+# seat held by another company needs for the same chance of success.
+LOBBY_UNAFFILIATED_SEAT_POWER_FACTOR = 0.5
+
+
+# Riders between two places split between their options (walking or driving, and each line
+# route): an option's weight is (1 - gap / this)^2, gap = how much worse its score (time and
+# fare) is than the best option's, as a share of the best's. 0.5: routes up to 50% worse still
+# draw some riders (one 10% worse gets about 39% of them). 0: all riders take the best route.
+RIDERSHIP_ROUTE_SPLIT_RANGE = 0.5
+
+
+# Share of the population that commutes beyond an easy walk (one trip each weekday; see
+# annual_trips_by_period), whole map (city and countryside), after big-city history:
+# - 1830: the walking city; most workers lived within about half a mile of work, and a big city
+#   had only about 100 omnibuses (plus the ferries) for its whole region.
+# - 1860: about 43 transit rides a city resident a year, so a few percent of the region.
+# - 1900: about 246 rides a city resident a year (horse cars, cable cars, elevated lines), the
+#   region around the city far less.
+# - 1930: the transit peak (over 400 rides a city resident a year in the 1920s).
+# - 1960: workers about 36% of the population, about 1 in 6 walking or working at home; the rest
+#   commute, by car or transit (cars compete with transit here).
+# A smooth curve through these years; flat after the last.
+TRIP_MAKING_SHARE_BY_YEAR = {
+    1830: 0.015,
+    1860: 0.04,
+    1900: 0.10,
+    1930: 0.20,
+    1960: 0.30,
+}
+
+
+# Early game boost: from the timeline's start through EARLY_RIDES_LAST_YEAR every simulated trip
+# counts this many times (riders and fares). 1.0: no boost (it was 2.0).
+EARLY_RIDES_MULTIPLIER = 1.0
+EARLY_RIDES_LAST_YEAR = 1850
+
+
+def early_rides_multiplier(year: int) -> float:
+    """How many times each simulated trip counts in ``year`` (EARLY_RIDES_MULTIPLIER through
+    EARLY_RIDES_LAST_YEAR, then 1)."""
+    return float(EARLY_RIDES_MULTIPLIER) if int(year) <= int(EARLY_RIDES_LAST_YEAR) else 1.0
+
+
+def trip_making_share(year: int) -> float:
+    """Share of the population that makes a trip in ``year``: a smooth curve through
+    TRIP_MAKING_SHARE_BY_YEAR (monotone cubic: through every milestone, never overshooting
+    between them), levelling off to flat after the last milestone."""
+    years = sorted(TRIP_MAKING_SHARE_BY_YEAR)
+    values = [float(TRIP_MAKING_SHARE_BY_YEAR[y]) for y in years]
+    y = float(year)
+    if y <= years[0]:
+        return values[0]
+    if y >= years[-1]:
+        return values[-1]
+    n = len(years)
+    slopes = [(values[i + 1] - values[i]) / (years[i + 1] - years[i]) for i in range(n - 1)]
+    # Tangents (Fritsch-Carlson): harmonic mean of neighbouring slopes inside, 0 at the last
+    # milestone (the curve flattens into the level that follows), one-sided at the first.
+    tangents = [0.0] * n
+    tangents[0] = slopes[0]
+    for i in range(1, n - 1):
+        a, b = slopes[i - 1], slopes[i]
+        if a * b <= 0:
+            tangents[i] = 0.0
+        else:
+            w1 = 2 * (years[i + 1] - years[i]) + (years[i] - years[i - 1])
+            w2 = (years[i + 1] - years[i]) + 2 * (years[i] - years[i - 1])
+            tangents[i] = (w1 + w2) / (w1 / a + w2 / b)
+    tangents[-1] = 0.0
+    for i in range(n - 1):
+        if years[i] <= y <= years[i + 1]:
+            h = years[i + 1] - years[i]
+            t = (y - years[i]) / h
+            h00 = 2 * t ** 3 - 3 * t ** 2 + 1
+            h10 = t ** 3 - 2 * t ** 2 + t
+            h01 = -2 * t ** 3 + 3 * t ** 2
+            h11 = t ** 3 - t ** 2
+            return (h00 * values[i] + h10 * h * tangents[i]
+                    + h01 * values[i + 1] + h11 * h * tangents[i + 1])
+    return values[-1]
+
+
+# AI extensions keep going the way the line was going: the target must lie within this many
+# degrees of the line's heading, measured over its last AI_EXTENSION_DIRECTION_LOOKBACK_GRID.
+AI_EXTENSION_MAX_TURN_DEGREES = 60.0
+AI_EXTENSION_DIRECTION_LOOKBACK_GRID = 3.0
+
+
+# AI line scoring ranks candidate pairs with a cheap population formula, then re-scores this many
+# of the best with the trip matrix (the real ridership's), which decides among them.
+AI_MATRIX_SHORTLIST = 5

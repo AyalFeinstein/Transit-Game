@@ -1006,10 +1006,13 @@ class Marketplace:
                                 self.available_vehicles.append(trainset_sale_item)
 
             railcar_target = self.target_railcar_total if self.target_railcar_total is not None else self._compute_target_railcar_total()
-            effective_railcar_target = int(railcar_target * multiplier)
+            from game_presets import MARKETPLACE_RAILCAR_REPLENISHMENT_MULTIPLIER
+            # Railcars restock faster: a larger stock, and more of the early shortfall each turn.
+            effective_railcar_target = int(railcar_target * multiplier * MARKETPLACE_RAILCAR_REPLENISHMENT_MULTIPLIER)
             railcars_needed = effective_railcar_target - self._count_standalone_railcar_quantity()
             if current_year <= MARKETPLACE_EARLY_REPLENISHMENT_END_YEAR:
-                railcars_needed = max(0, int(railcars_needed * early_scale))
+                railcar_scale = min(1.0, early_scale * MARKETPLACE_RAILCAR_REPLENISHMENT_MULTIPLIER)
+                railcars_needed = max(0, int(railcars_needed * railcar_scale))
             self._replenish_standalone_railcars(current_year, min_year, registry, railcars_needed)
         self._ensure_minimum_category_stock(current_year, registry)
         self.last_generation_year = current_year

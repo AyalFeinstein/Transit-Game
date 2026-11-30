@@ -247,7 +247,8 @@ NY_METRO_POPULATION = {
     'max_population_per_location': 500000,
     'population_targets_by_year': {
         1830: 1027866,
-        1850: 900000,
+        # (No 1850 milestone: 900,000 was below the 1830 start, so the region shrank for 20
+        # years. It now grows steadily, about 2.3% a year, from 1830 to 1900.)
         1900: 5000000,
         1950: 11500000,
         2000: 13000000,
@@ -261,6 +262,53 @@ AI_LINE_SPECIALTIES = (
     'commuter_rail', 'city_rail', 'light_rail', 'local_bus', 'express_bus', 'all_bus', 'ferry',
 )
 from nyc_city_data import WORKPLACE_DENSITY_ZONES  # Manhattan jobs count toward density here too
+from nyc_city_data import HIGH_GROUND_AREAS as _CITY_HIGH_GROUND_AREAS
+from nyc_city_data import SPECIAL_LOCATIONS as _CITY_SPECIAL_LOCATIONS
+from nyc_city_data import UNINHABITED_AREAS as _CITY_UNINHABITED_AREAS
+
+# Land with no houses: the city's, plus the region's (see special_locations.py).
+UNINHABITED_AREAS = [
+    *_CITY_UNINHABITED_AREAS,
+    {'name': 'Great Swamp', 'kind': 'swamp', 'polygon': [
+        (40.735, -74.530), (40.735, -74.450), (40.690, -74.450), (40.690, -74.530)]},
+    {'name': 'Westchester County Airport', 'kind': 'airport', 'polygon': [
+        (41.075, -73.720), (41.075, -73.700), (41.060, -73.700), (41.060, -73.720)]},
+]
+
+# Special locations: the city's, plus the region's airports.
+SPECIAL_LOCATIONS = [
+    *_CITY_SPECIAL_LOCATIONS,
+    {'name': 'Westchester County Airport', 'kind': 'airport', 'symbol': '\u2708', 'lat': 41.0670, 'lon': -73.7076,
+     'radius_km': 0.8, 'opens': 1942, 'population': {1942: 300, 1980: 3000, 2020: 6000}},
+    {'name': 'MacArthur Airport', 'kind': 'airport', 'symbol': '\u2708', 'lat': 40.7952, 'lon': -73.1002,
+     'radius_km': 1.0, 'opens': 1949, 'population': {1949: 300, 1990: 4000, 2020: 6000}},
+    {'name': 'Tweed New Haven Airport', 'kind': 'airport', 'symbol': '\u2708', 'lat': 41.2638, 'lon': -72.8868,
+     'radius_km': 0.8, 'opens': 1931, 'population': {1931: 200, 1970: 2000, 2020: 2500}},
+]
+
+# High ground straight commuter-rail segments must go around: the city's, plus the region's
+# ridges and mountains. Polygons of (lat, lon), approximate.
+HIGH_GROUND_AREAS = [
+    *_CITY_HIGH_GROUND_AREAS,
+    {'name': 'First Watchung Mountain', 'polygon': [
+        (40.600, -74.480), (40.660, -74.360), (40.720, -74.310), (40.780, -74.255),
+        (40.840, -74.215), (40.900, -74.175), (40.910, -74.195), (40.850, -74.235),
+        (40.790, -74.275), (40.730, -74.330), (40.670, -74.390), (40.610, -74.480)]},
+    {'name': 'Second Watchung Mountain', 'polygon': [
+        (40.630, -74.480), (40.690, -74.400), (40.740, -74.355), (40.800, -74.290),
+        (40.860, -74.250), (40.930, -74.215), (40.940, -74.235), (40.870, -74.270),
+        (40.810, -74.310), (40.750, -74.375), (40.700, -74.420), (40.645, -74.480)]},
+    {'name': 'Ramapo Mountains and Hudson Highlands', 'polygon': [
+        (41.030, -74.300), (41.100, -74.180), (41.200, -74.070), (41.270, -74.000),
+        (41.330, -73.940), (41.420, -73.880), (41.520, -73.830), (41.560, -73.900),
+        (41.480, -73.980), (41.400, -74.030), (41.320, -74.120), (41.220, -74.250),
+        (41.120, -74.330)]},
+    {'name': 'West Rock Ridge', 'polygon': [
+        (41.330, -72.980), (41.420, -72.950), (41.420, -72.930), (41.330, -72.955)]},
+    {'name': 'Metacomet Ridge', 'polygon': [
+        (41.500, -72.820), (41.650, -72.790), (41.800, -72.775), (41.800, -72.755),
+        (41.650, -72.770), (41.500, -72.800)]},
+]
 
 # AI company names for this map: the city's plus regional railroads
 TRANSIT_COMPANY_NAMES = [
@@ -566,10 +614,11 @@ def is_metro_water_location(lat: float, lon: float) -> bool:
     return False
 
 
-def get_ferry_segment_points_for_ai(game_map, current_year: int, max_points: int = 12, existing_line_routes=None, rng=None) -> list:
+def get_ferry_segment_points_for_ai(game_map, current_year: int, max_points: int = 12, existing_line_routes=None, rng=None, start_near=None) -> list:
     """Ferry route candidates over this map's harbours, rivers and sounds (for AI ferry companies)."""
     from map_preset_utils import ai_ferry_segment_candidates
-    return ai_ferry_segment_candidates('ny_metro', get_ny_metro_bounds(), game_map, max_points=max_points, rng=rng)
+    return ai_ferry_segment_candidates('ny_metro', get_ny_metro_bounds(), game_map, max_points=max_points, rng=rng,
+                                       start_near=start_near)
 
 
 def is_water_location(lat: float, lon: float, osm_integration=None) -> bool:

@@ -680,6 +680,8 @@ def build_osm_map_html(
     roads_json: str,
     stations_json: str,
     player_colors_hex_json: str,
+    special_locations_json: str = "[]",
+    player_names_json: str = "{}",
 ) -> str:
     """Assemble Leaflet map HTML/JS from pre-serialized overlay data."""
     min_zoom = view.min_zoom
@@ -710,6 +712,43 @@ def build_osm_map_html(
             overflow: hidden;
             position: relative;
         }}
+        .special-location {{ background: none; border: none; }}
+        /* Map key: layers switched off */
+        #map.hide-stations .station-marker {{ display: none !important; }}
+        .station-marker.key-hidden {{ display: none !important; }}
+        #map.hide-special .special-location {{ display: none !important; }}
+        .map-key {{
+            background: rgba(255, 255, 255, 0.92); padding: 4px 8px; border-radius: 4px;
+            box-shadow: 0 1px 4px rgba(0, 0, 0, 0.35); font: 11px sans-serif; color: #222;
+            max-height: 260px; overflow-y: auto;
+        }}
+        .map-key-title {{ font-weight: bold; cursor: pointer; user-select: none; }}
+        .map-key label {{ display: block; white-space: nowrap; cursor: pointer; }}
+        .map-key input {{ margin: 0 4px 0 0; vertical-align: middle; }}
+        .map-key .swatch {{ display: inline-block; width: 10px; height: 10px; border: 1px solid #555;
+            margin-right: 4px; vertical-align: middle; }}
+        /* While a line is being drawn or extended, labels and special-location markers let clicks
+           through to the map, so a click places a point where it lands. */
+        #map.route-drawing .special-location, #map.route-drawing .special-location *,
+        #map.route-drawing .line-end-label, #map.route-drawing .special-location-name {{
+            pointer-events: none !important;
+        }}
+        /* A station's name ignores clicks while drawing; its dot still snaps the point to it. */
+        #map.route-drawing .station-marker {{ pointer-events: none !important; }}
+        #map.route-drawing .station-marker .station-dot {{ pointer-events: auto !important; }}
+        .special-location-icon {{ position: relative; }}
+        .special-location-symbol {{
+            display: block; box-sizing: border-box; text-align: center;
+            font-weight: bold; color: #d4145a;
+            font-family: 'DejaVu Sans', 'Segoe UI Symbol', 'Noto Sans Symbols', sans-serif;
+            background: #ffffff; border: 2px solid #d4145a; border-radius: 50%;
+            box-shadow: 0 0 3px rgba(0, 0, 0, 0.6);
+        }}
+        .special-location-name {{
+            position: absolute; white-space: nowrap;
+            font: bold 12px sans-serif; color: #222;
+            background: rgba(255, 255, 255, 0.85); padding: 1px 4px; border-radius: 3px;
+        }}
         #map {{ 
             position: absolute;
             top: 0;
@@ -719,7 +758,7 @@ def build_osm_map_html(
             width: 100%;
             height: 100%;
         }}
-        .line-end-label {{ pointer-events: none; }}
+        .line-end-label, .line-end-label * {{ pointer-events: none !important; }}
     </style>
 </head>
 <body>
@@ -830,6 +869,7 @@ def build_osm_map_html(
         var POP_INDEX_DEG = 0.02;
         if (populationData && populationData.length > 0) {{
             var populationRenderer = L.canvas({{ padding: 0.2 }});
+            window._populationRenderer = populationRenderer;
             populationData.forEach(function(item) {{
                 var pop = item.pop || 0;
                 var marker = L.circleMarker([item.lat, item.lon], {{
@@ -856,6 +896,7 @@ def build_osm_map_html(
                 (typeof isCreatingStation !== 'undefined' && isCreatingStation) ||
                 (typeof isSellingLineSegment !== 'undefined' && isSellingLineSegment)) return;
             if (Date.now() - (window._lastPopupOpenTs || 0) < 200) return;
+            if (window.mapHidePopulation) return;  // switched off in the map key: not clickable
             var cy = Math.floor(e.latlng.lat / POP_INDEX_DEG), cx = Math.floor(e.latlng.lng / POP_INDEX_DEG);
             var clickPt = mapInstance.latLngToContainerPoint(e.latlng);
             var best = null, bestD = 8 * 8;  // within 8 px of a point
@@ -889,6 +930,24 @@ def build_osm_map_html(
             var profitText = (profit || 0).toLocaleString();
             return '<br/>Last year (' + lastYear + ') riders: ' + riderText + ' · Fare profit: $' + profitText;
         }}
+        // Lines thin out a little as the map zooms out (full width from zoom 15 in, down to 40%),
+        // so stations, which shrink the same way, still sit on top of them.
+        var MAP_FULL_DETAIL_ZOOM = 15;
+        window._lineLayersByZoom = window._lineLayersByZoom || [];
+        function mapZoomScale() {{
+            var steps = (typeof mapInstance !== 'undefined' && mapInstance ? mapInstance.getZoom() : MAP_FULL_DETAIL_ZOOM) - MAP_FULL_DETAIL_ZOOM;
+            return Math.max(0.4, Math.min(1.0, Math.pow(1.4, steps)));
+        }}
+        function lineWeightForZoom(baseWeight) {{
+            return Math.max(1.5, baseWeight * mapZoomScale());
+        }}
+        if (typeof mapInstance !== 'undefined' && mapInstance && !window._lineZoomHooked) {{
+            window._lineZoomHooked = true;
+            mapInstance.on('zoomend', function() {{
+                window._lineLayersByZoom = window._lineLayersByZoom.filter(function(l) {{ return mapInstance.hasLayer(l); }});
+                window._lineLayersByZoom.forEach(function(l) {{ l.setStyle({{ weight: lineWeightForZoom(l._baseWeight) }}); }});
+            }});
+        }}
         function renderMapLinesOntoMap(linesToRender, layerBucket) {{
         linesToRender.forEach(function(line) {{
                 var isUnderConstruction = line.under_construction || false;
@@ -907,7 +966,7 @@ def build_osm_map_html(
                 var lineWeight = isUnderConstruction ? 3 : 4;
                 var lineOptions = {{
                 color: lineColor,
-                weight: lineWeight,
+                weight: lineWeightForZoom(lineWeight),
                 opacity: lineOpacity
                 }};
                 if (isUnderConstruction) {{
@@ -969,7 +1028,15 @@ def build_osm_map_html(
                     }}
                 }});
                 
-                lineLayer.addTo(mapInstance);
+                lineLayer._baseWeight = lineWeight;
+                lineLayer._ownerId = ownerId;
+                window._lineLayersByZoom.push(lineLayer);
+                window._ownedLineLayers = (window._ownedLineLayers || []).concat([lineLayer]);
+                if (!(window.mapHiddenOwners && window.mapHiddenOwners[ownerId])) {{
+                    lineLayer.addTo(mapInstance);
+                }} else {{
+                    lineLayer._keyHidden = true;
+                }}
                 layerBucket.push(lineLayer);
                 // Add line name at both ends (small labels) with type symbol: train, ferry, or bus
                 var lineLabelStyle = 'font-size:9px;font-weight:bold;color:' + lineColor + ';text-shadow:0 0 2px #fff,0 0 2px #fff;white-space:nowrap;pointer-events:none;';
@@ -978,10 +1045,26 @@ def build_osm_map_html(
                     var first = pts[0], last = pts[pts.length - 1];
                     var sym = (line.line_type === 'ferry') ? '⛴ ' : (line.line_type === 'bus') ? '🚌 ' : '🚂 ';
                     var labelHtml = '<span style="' + lineLabelStyle + '">' + sym + (line.name || '').replace(/</g, '&lt;') + '</span>';
-                    var mk1 = L.marker([first[0], first[1]], {{ icon: L.divIcon({{ className: 'line-end-label', html: labelHtml, iconSize: null, iconAnchor: [0, 0] }}) }});
-                    var mk2 = L.marker([last[0], last[1]], {{ icon: L.divIcon({{ className: 'line-end-label', html: labelHtml, iconSize: null, iconAnchor: [0, 0] }}) }});
-                    mk1.addTo(mapInstance);
-                    mk2.addTo(mapInstance);
+                    // Labels sit in their own pane below markers and popups and never take clicks,
+                    // so they cannot cover or block a line/station popup.
+                    if (!mapInstance.getPane('lineLabels')) {{
+                        mapInstance.createPane('lineLabels');
+                        mapInstance.getPane('lineLabels').style.zIndex = 450;
+                        mapInstance.getPane('lineLabels').style.pointerEvents = 'none';
+                    }}
+                    var labelOpts = {{ pane: 'lineLabels', interactive: false, keyboard: false }};
+                    var mk1 = L.marker([first[0], first[1]], Object.assign({{ icon: L.divIcon({{ className: 'line-end-label', html: labelHtml, iconSize: null, iconAnchor: [0, 0] }}) }}, labelOpts));
+                    var mk2 = L.marker([last[0], last[1]], Object.assign({{ icon: L.divIcon({{ className: 'line-end-label', html: labelHtml, iconSize: null, iconAnchor: [0, 0] }}) }}, labelOpts));
+                    mk1._ownerId = ownerId;
+                    mk2._ownerId = ownerId;
+                    window._ownedLineLayers = (window._ownedLineLayers || []).concat([mk1, mk2]);
+                    if (!(window.mapHiddenOwners && window.mapHiddenOwners[ownerId])) {{
+                        mk1.addTo(mapInstance);
+                        mk2.addTo(mapInstance);
+                    }} else {{
+                        mk1._keyHidden = true;
+                        mk2._keyHidden = true;
+                    }}
                     layerBucket.push(mk1, mk2);
                 }}
             }});
@@ -1003,6 +1086,7 @@ def build_osm_map_html(
             }});
             Object.keys(store).forEach(function(key) {{
                 store[key].forEach(function(layer) {{
+                    layer._stale = true;  // replaced: never shown again (e.g. by the map key)
                     try {{ mapInstance.removeLayer(layer); }} catch (e) {{}}
                 }});
             }});
@@ -1013,6 +1097,7 @@ def build_osm_map_html(
             if (!mapInstance) return;
             window._mapLineStore = window._diffMapLayers(
                 window._mapLineStore || {{}}, newLinesData, renderMapLinesOntoMap);
+            if (window.renderMapKey) window.renderMapKey();
         }};
         
         // Render roads (only roads that exist at current year)
@@ -1030,28 +1115,64 @@ def build_osm_map_html(
             roadLayers.push(roadLayer);
         }});
             
+            // Stations: filled with the owner's colour (like its lines), one dark outline for
+            // everyone, and sized by zoom so they shrink when zooming out as lines do.
+            // A station is never smaller than the widest line under it plus its outline, so it always
+            // covers the line. Everything about it (outline, merged-hub ring, name) scales with it.
+            var STATION_LABEL_FROM_PX = 9;
+            var STATION_OUTLINE = '#1b1b1b';
+            window._stationMarkers = window._stationMarkers || [];
+            function stationLinesAllHidden(station) {{
+                var hidden = window.mapHiddenOwners || {{}};
+                var owners = station.owner_ids || ((station.owner_id !== undefined && station.owner_id >= 0) ? [station.owner_id] : []);
+                return owners.length > 0 && owners.every(function(o) {{ return !!hidden[o]; }});
+            }}
+            function stationDotPx(isMerged) {{
+                var full = isMerged ? 16 : 12;
+                var covers = Math.ceil(lineWeightForZoom(4)) + 4 + (isMerged ? 2 : 0);
+                return Math.max(covers, Math.min(full, Math.round(full * mapZoomScale())));
+            }}
+            function stationIcon(station) {{
+                var isMerged = station.is_merged === true || (station.num_lines || 0) >= 2;
+                var ownerId = station.owner_id !== undefined ? station.owner_id : -1;
+                var color = (station.under_construction === true) ? '#888888'
+                    : (ownerId >= 0 && ownerId < playerColorsHex.length) ? playerColorsHex[ownerId] : '#888888';
+                var dotSize = stationDotPx(isMerged);
+                var border = Math.max(1, Math.round(dotSize / 6));
+                var showLabel = dotSize >= STATION_LABEL_FROM_PX;
+                var lineNames = station.line_names || [];
+                var scale = dotSize / (isMerged ? 16 : 12);           // 1 at full size
+                var labelPx = Math.max(7, Math.round(9 * scale));
+                var labelStyle = 'font-size:' + labelPx + 'px;font-weight:bold;color:#333;text-shadow:0 0 2px #fff,0 0 2px #fff;white-space:nowrap;pointer-events:none;';
+                var ringGap = Math.max(1, Math.round(3 * scale));
+                var ringWidth = Math.max(1, Math.round(2 * scale));
+                var mergeRing = isMerged ? '<div style="position:absolute;left:-' + ringGap + 'px;top:50%;margin-top:-' + Math.round(dotSize / 2 + ringGap) + 'px;width:' + (dotSize + 2 * ringGap) + 'px;height:' + (dotSize + 2 * ringGap) + 'px;border-radius:50%;border:' + ringWidth + 'px dashed ' + STATION_OUTLINE + ';opacity:0.7;box-sizing:border-box;"></div>' : '';
+                var mergeBadge = isMerged ? '<span style="font-size:' + Math.max(6, Math.round(8 * scale)) + 'px;color:#333;margin-left:2px;">[' + (station.num_lines || lineNames.length) + ' lines]</span>' : '';
+                var markerHtml = '<div style="display:inline-block;vertical-align:middle;position:relative;white-space:nowrap;">' + mergeRing +
+                    '<div class="station-dot" style="display:inline-block;vertical-align:middle;background-color:' + color + ';width:' + dotSize + 'px;height:' + dotSize +
+                    'px;border-radius:50%;border:' + border + 'px solid ' + STATION_OUTLINE + ';box-sizing:border-box;box-shadow:0 0 0 1px rgba(255,255,255,0.8);"></div>' +
+                    (showLabel ? '<span style="' + labelStyle + '"> ' + ((station.name || '').replace(/</g, '&lt;')) + mergeBadge + '</span>' : '') + '</div>';
+                return L.divIcon({{
+                    className: 'station-marker' + (isMerged ? ' station-marker-merged' : '') +
+                        (stationLinesAllHidden(station) ? ' key-hidden' : ''),
+                    html: markerHtml,
+                    iconSize: null,
+                    iconAnchor: [Math.floor(dotSize / 2), Math.floor(dotSize / 2)]
+                }});
+            }}
+            mapInstance.on('zoomend', function() {{
+                window._stationMarkers = window._stationMarkers.filter(function(m) {{ return mapInstance.hasLayer(m); }});
+                window._stationMarkers.forEach(function(m) {{ m.setIcon(stationIcon(m._stationData)); }});
+            }});
             function renderMapStationsOntoMap(stationsData, stationLayers) {{
                 (stationsData || []).forEach(function(station) {{
-                    var color = (station.under_construction === true) ? '#888888' : '#00ff00';
                     var label = (station.under_construction === true) ? ' (under construction)' : '';
                     var lineNames = station.line_names || [];
                     var lineLabel = lineNames.length ? ' (' + lineNames.join(', ') + ')' : '';
-                    var labelStyle = 'font-size:9px;font-weight:bold;color:#333;text-shadow:0 0 2px #fff,0 0 2px #fff;white-space:nowrap;pointer-events:none;';
-                    var nameAndLine = (station.name || '');
                     var isMerged = station.is_merged === true || (station.num_lines || 0) >= 2;
-                    var dotSize = isMerged ? 16 : 12;
-                    var borderStyle = isMerged ? '3px solid #0066cc' : '2px solid white';
-                    var mergeRing = isMerged ? '<div style="position:absolute;left:-3px;top:-3px;width:' + (dotSize + 6) + 'px;height:' + (dotSize + 6) + 'px;border-radius:50%;border:2px dashed #0066cc;opacity:0.85;"></div>' : '';
-                    var mergeBadge = isMerged ? '<span style="font-size:8px;color:#0066cc;margin-left:2px;">[' + (station.num_lines || lineNames.length) + ' lines]</span>' : '';
-                    var markerHtml = '<div style="display:inline-block;vertical-align:middle;position:relative;">' + mergeRing + '<div style="background-color: ' + color + '; width: ' + dotSize + 'px; height: ' + dotSize + 'px; border-radius: 50%; border: ' + borderStyle + '; box-shadow: 0 0 4px rgba(0,0,0,0.5);"></div><span style="' + labelStyle + '">' + (nameAndLine.replace(/</g, '&lt;')) + mergeBadge + '</span></div>';
-                    var stationMarker = L.marker([station.lat, station.lon], {{
-                        icon: L.divIcon({{
-                            className: 'station-marker' + (isMerged ? ' station-marker-merged' : ''),
-                            html: markerHtml,
-                            iconSize: null,
-                            iconAnchor: [0, Math.floor(dotSize / 2)]
-                        }})
-                    }});
+                    var stationMarker = L.marker([station.lat, station.lon], {{ icon: stationIcon(station) }});
+                    stationMarker._stationData = station;
+                    window._stationMarkers.push(stationMarker);
                     var encodedName = encodeURIComponent(station.name || '');
                     var closeBtnHtml = (station.can_close !== false) ? '<button class="close-station-btn" data-station-name="' + encodedName + '">Close Station</button>' : '';
                     var renameBtnHtml = (station.can_rename !== false && station.under_construction !== true) ? '<button class="rename-station-btn" data-station-name="' + encodedName + '" data-station-lat="' + station.lat + '" data-station-lon="' + station.lon + '">Rename Station</button>' : '';
@@ -1082,6 +1203,172 @@ def build_osm_map_html(
             }}
             var stationsData = {stations_json};
             window._mapStationStore = window._diffMapLayers({{}}, stationsData, renderMapStationsOntoMap);
+
+            // Special locations (airports, landmark towers...): a large symbol on its own pane above
+            // everything else, the place's name, and a faint circle for its size.
+            if (!mapInstance.getPane('specialLocations')) {{
+                mapInstance.createPane('specialLocations');
+                mapInstance.getPane('specialLocations').style.zIndex = 650;
+            }}
+            function escapeSpecialHtml(text) {{
+                return String(text || '').replace(/[&<>"']/g, function(c) {{
+                    return {{'&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'}}[c];
+                }});
+            }}
+            // Symbol size follows the zoom all the way: SPECIAL_MIN_PX fully zoomed out, 1.5x larger
+            // per zoom level in, up to SPECIAL_MAX_PX, so zooming out always shrinks it. The name tag
+            // is small and scales with the symbol; it shows once the symbol is SPECIAL_LABEL_FROM_PX.
+            var SPECIAL_MIN_PX = 4.5, SPECIAL_MAX_PX = 30, SPECIAL_LABEL_FROM_PX = 10;
+            window._specialMarkers = window._specialMarkers || [];
+            function specialIconPx() {{
+                var steps = Math.max(0, mapInstance.getZoom() - mapInstance.getMinZoom());
+                return Math.max(2, Math.min(SPECIAL_MAX_PX, Math.round(SPECIAL_MIN_PX * Math.pow(1.5, steps))));
+            }}
+            function specialIcon(loc) {{
+                var px = specialIconPx();
+                var showLabel = px >= SPECIAL_LABEL_FROM_PX;
+                var labelPx = Math.max(6, Math.min(10, Math.round(px * 0.4)));
+                var html = '<div class="special-location-icon" style="width:' + px + 'px;height:' + px + 'px;" title="' + escapeSpecialHtml(loc.name) + '">' +
+                    '<span class="special-location-symbol" style="width:' + px + 'px;height:' + px + 'px;line-height:' + px +
+                    'px;font-size:' + Math.round(px * 0.62) + 'px;border-width:' + Math.max(1, Math.round(px / 13)) + 'px;">' +
+                    escapeSpecialHtml(loc.symbol) + '</span>' +
+                    (showLabel ? '<span class="special-location-name" style="left:' + (px + 2) + 'px;top:' +
+                        Math.round(px / 2 - labelPx * 0.75) + 'px;font-size:' + labelPx + 'px;padding:0 ' +
+                        Math.max(1, Math.round(labelPx / 4)) + 'px;">' + escapeSpecialHtml(loc.name) + '</span>' : '') + '</div>';
+                return L.divIcon({{ className: 'special-location', html: html, iconSize: [px, px], iconAnchor: [px / 2, px / 2] }});
+            }}
+            mapInstance.on('zoomend', function() {{
+                window._specialMarkers = window._specialMarkers.filter(function(m) {{ return mapInstance.hasLayer(m); }});
+                window._specialMarkers.forEach(function(m) {{ m.setIcon(specialIcon(m._specialLoc)); }});
+            }});
+            function renderSpecialLocationsOntoMap(items, layers) {{
+                (items || []).forEach(function(loc) {{
+                    var area = L.circle([loc.lat, loc.lon], {{
+                        radius: loc.radius_m || 1000, color: '#d4145a', weight: 2, dashArray: '6 4',
+                        fillColor: '#d4145a', fillOpacity: 0.08, interactive: false
+                    }});
+                    window._specialAreas = (window._specialAreas || []).concat([area]);
+                    if (!window.mapHideSpecial) {{
+                        area.addTo(mapInstance);
+                    }}
+                    layers.push(area);
+                    var marker = L.marker([loc.lat, loc.lon], {{
+                        pane: 'specialLocations', icon: specialIcon(loc), keyboard: false
+                    }});
+                    marker._specialLoc = loc;
+                    window._specialMarkers.push(marker);
+                    marker.bindPopup('<div><b>' + escapeSpecialHtml(loc.symbol + ' ' + loc.name) + '</b><br>' +
+                        escapeSpecialHtml(loc.kind) + '<br>People: ' + (loc.pop || 0).toLocaleString() + '</div>');
+                    marker.addTo(mapInstance);
+                    layers.push(marker);
+                }});
+            }}
+            var specialLocationsData = {special_locations_json};
+            window._mapSpecialStore = window._diffMapLayers({{}}, specialLocationsData, renderSpecialLocationsOntoMap);
+            // Map key: switch stations, population points, special locations and each company's
+            // lines off for a while (just the view; the settings last until the map reloads).
+            window.mapHiddenOwners = window.mapHiddenOwners || {{}};
+            window.mapPlayerNames = {player_names_json};
+            function setMapLayerVisible(kind, visible) {{
+                var el = document.getElementById('map');
+                if (kind === 'stations') {{
+                    el.classList.toggle('hide-stations', !visible);
+                }} else if (kind === 'special') {{
+                    el.classList.toggle('hide-special', !visible);
+                    window.mapHideSpecial = !visible;
+                    (window._specialAreas || []).forEach(function(a) {{
+                        if (visible) {{ if (!mapInstance.hasLayer(a)) a.addTo(mapInstance); }}
+                        else if (mapInstance.hasLayer(a)) mapInstance.removeLayer(a);
+                    }});
+                }} else if (kind === 'population') {{
+                    var r = window._populationRenderer;
+                    if (r && r._container) r._container.style.display = visible ? '' : 'none';
+                    window.mapHidePopulation = !visible;
+                }}
+            }}
+            function refreshStationIcons() {{
+                window._stationMarkers = (window._stationMarkers || []).filter(function(m) {{ return mapInstance.hasLayer(m); }});
+                window._stationMarkers.forEach(function(m) {{ m.setIcon(stationIcon(m._stationData)); }});
+            }}
+            function setOwnerLinesVisible(ownerId, visible) {{
+                if (visible) delete window.mapHiddenOwners[ownerId]; else window.mapHiddenOwners[ownerId] = true;
+                window._ownedLineLayers = (window._ownedLineLayers || []).filter(function(l) {{ return !l._stale; }});
+                (window._ownedLineLayers || []).forEach(function(l) {{
+                    if (l._ownerId !== ownerId) return;
+                    if (visible) {{
+                        if (l._keyHidden && !mapInstance.hasLayer(l)) l.addTo(mapInstance);
+                        l._keyHidden = false;
+                    }} else if (mapInstance.hasLayer(l)) {{
+                        mapInstance.removeLayer(l);
+                        l._keyHidden = true;
+                    }}
+                }});
+                refreshStationIcons();  // a station goes when every line using it is hidden
+            }}
+            window.renderMapKey = function() {{
+                var box = window._mapKeyBox;
+                if (!box) return;
+                var owners = {{}};
+                window._ownedLineLayers = (window._ownedLineLayers || []).filter(function(l) {{ return !l._stale; }});
+                (window._ownedLineLayers || []).forEach(function(l) {{
+                    if (l._ownerId !== undefined && l._ownerId >= 0) owners[l._ownerId] = true;
+                }});
+                Object.keys(window.mapPlayerNames || {{}}).forEach(function(k) {{ owners[k] = true; }});
+                var html = '<div class="map-key-title">Key ' + (window._mapKeyOpen ? '\u25be' : '\u25b8') + '</div>';
+                if (window._mapKeyOpen) {{
+                    var el = document.getElementById('map');
+                    function row(id, label, checked, swatch) {{
+                        return '<label><input type="checkbox" data-key="' + id + '"' + (checked ? ' checked' : '') + '>' +
+                            (swatch ? '<span class="swatch" style="background:' + swatch + '"></span>' : '') + label + '</label>';
+                    }}
+                    html += row('stations', 'Stations', !el.classList.contains('hide-stations'));
+                    var popVisible = !(window._populationRenderer && window._populationRenderer._container &&
+                        window._populationRenderer._container.style.display === 'none');
+                    html += row('population', 'Population points', popVisible);
+                    html += row('special', 'Special locations', !window.mapHideSpecial);
+                    Object.keys(owners).sort(function(a, b) {{ return a - b; }}).forEach(function(k) {{
+                        var id = parseInt(k, 10);
+                        var name = (window.mapPlayerNames || {{}})[k] || ('Company ' + (id + 1));
+                        var color = (id >= 0 && id < playerColorsHex.length) ? playerColorsHex[id] : '#888';
+                        html += row('owner:' + id, name.replace(/</g, '&lt;') + ' lines', !window.mapHiddenOwners[id], color);
+                    }});
+                }}
+                box.innerHTML = html;
+            }};
+            var MapKeyControl = L.Control.extend({{
+                options: {{ position: 'bottomleft' }},
+                onAdd: function() {{
+                    var box = L.DomUtil.create('div', 'map-key');
+                    L.DomEvent.disableClickPropagation(box);
+                    L.DomEvent.disableScrollPropagation(box);
+                    box.addEventListener('click', function(e) {{
+                        if (e.target.classList.contains('map-key-title')) {{
+                            window._mapKeyOpen = !window._mapKeyOpen;
+                            window.renderMapKey();
+                        }}
+                    }});
+                    box.addEventListener('change', function(e) {{
+                        var key = e.target.getAttribute('data-key');
+                        if (!key) return;
+                        if (key.indexOf('owner:') === 0) setOwnerLinesVisible(parseInt(key.slice(6), 10), e.target.checked);
+                        else setMapLayerVisible(key, e.target.checked);
+                    }});
+                    window._mapKeyBox = box;
+                    return box;
+                }}
+            }});
+            if (!window._mapKeyBox) {{
+                mapInstance.addControl(new MapKeyControl());
+                window.renderMapKey();
+            }}
+            window.setMapPlayerNames = function(names) {{
+                window.mapPlayerNames = names || {{}};
+                window.renderMapKey();
+            }};
+            window.refreshMapSpecialLocations = function(items) {{
+                if (!mapInstance) return;
+                window._mapSpecialStore = window._diffMapLayers(window._mapSpecialStore || {{}}, items, renderSpecialLocationsOntoMap);
+            }};
             window.refreshMapStations = function(newStationsData) {{
                 if (!mapInstance) return;
                 window._mapStationStore = window._diffMapLayers(
@@ -1307,6 +1594,21 @@ def build_osm_map_html(
             window.isMapRouteDrawing = function() {{
                 return !!(isCreatingLine || isExtendingLine);
             }};
+            // Keep a CSS class on the map while drawing (labels and special locations then
+            // ignore clicks). Checked every frame: cheap, and covers every way drawing starts/ends.
+            function syncRouteDrawingClass() {{
+                var el = document.getElementById('map');
+                if (el) {{
+                    var drawing = false;
+                    try {{ drawing = window.isMapRouteDrawing(); }} catch (e) {{ drawing = false; }}
+                    if (drawing !== el.classList.contains('route-drawing')) {{
+                        el.classList.toggle('route-drawing', drawing);
+                    }}
+                }}
+                window.requestAnimationFrame(syncRouteDrawingClass);
+            }}
+            // (Started after setup: the drawing flags are defined further down.)
+            window.setTimeout(syncRouteDrawingClass, 0);
             mapInstance.on('popupopen', function(e) {{
                 if (window.isMapRouteDrawing() && e.popup) {{
                     mapInstance.closePopup(e.popup);

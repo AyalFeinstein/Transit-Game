@@ -82,6 +82,8 @@ async def start_session(creator_sid: str, player_names: list, operations_kwargs:
         'game': game,
         'ui': ui,
         'players': players,
+        # client id -> seat: a returning client gets its own company back (see _seat_returning_client)
+        'seat_owners': {client_ids.get(c, c): pid for c, pid in players.items()},
         'player_names': [p.get_name() for p in game.get_players()],
         'end_year_ready': set(),
         'creator_sid': creator_sid,
@@ -105,36 +107,113 @@ async def start_session(creator_sid: str, player_names: list, operations_kwargs:
 
 # Track all connected clients globally
 connected_clients: Dict[str, bool] = {}  # sid -> True, in connection order
+# sid -> client id. A client keeps its id across connections (network_client.py stores it), so
+# reconnecting puts the player back in their own company.
+client_ids: Dict[str, str] = {}
+
+
+def _connected_players_info(session: dict) -> list:
+    names = session['player_names']
+    return [{'player_id': pid, 'player_name': names[pid], 'connected': True}
+            for pid in session['players'].values()]
+
+
+async def _send_game_created(sid: str, session_id: str, rejoined: bool = False) -> None:
+    """Give a seated client the game (the lobby opens the game window on game_created)."""
+    session = game_sessions[session_id]
+    player_id = session['players'][sid]
+    await sio.emit('game_created', {
+        'session_id': session_id,
+        'player_id': player_id,
+        'player_name': session['player_names'][player_id],
+        'game_state': serialize_game_state(session['game'], session['ui']),
+        'all_players': _connected_players_info(session),
+        'rejoined': rejoined,
+    }, room=sid)
+
+
+async def _seat(sid: str, session_id: str, player_id: int, rejoined: bool) -> None:
+    """Seat a connected client as ``player_id`` in a game and send it the game."""
+    session = game_sessions[session_id]
+    session['players'][sid] = player_id
+    owners = session.setdefault('seat_owners', {})
+    for cid in [c for c, pid in owners.items() if pid == player_id]:
+        del owners[cid]
+    owners[client_ids.get(sid, sid)] = player_id
+    await sio.enter_room(sid, session_id)
+    await sio.emit('player_joined', {
+        'player_id': player_id,
+        'player_name': session['player_names'][player_id],
+        'total_players': len(session['players']),
+        'rejoined': rejoined,
+    }, room=session_id, skip_sid=sid)
+    if session.get('advancing_year'):
+        # The game is changing in the year-end thread; send it when the year end is done.
+        session.setdefault('awaiting_game', set()).add(sid)
+    else:
+        await _send_game_created(sid, session_id, rejoined)
+    print(f"Player {player_id} ({session['player_names'][player_id]}) "
+          f"{'rejoined' if rejoined else 'joined'} game {session_id}")
+
+
+async def _seat_returning_client(sid: str) -> bool:
+    """If this client played in a game that is still running, put it back in its company."""
+    cid = client_ids.get(sid)
+    if not cid:
+        return False
+    for session_id, session in reversed(list(game_sessions.items())):  # newest game first
+        player_id = session.get('seat_owners', {}).get(cid)
+        if player_id is None or player_id in session['players'].values():
+            continue
+        await _seat(sid, session_id, player_id, rejoined=True)
+        return True
+    return False
+
 
 @sio.event
-async def connect(sid, environ):
+async def connect(sid, environ, auth=None):
     """Handle client connection"""
     print(f"Client connected: {sid}")
     connected_clients[sid] = True
-    await sio.emit('connected', {'message': 'Connected to GoCommuter server'}, room=sid)
+    wanted = auth.get('client_id') if isinstance(auth, dict) else None
+    if isinstance(wanted, str) and 8 <= len(wanted) <= 64:
+        cid = wanted
+        # The same client connecting again (its old connection has not timed out yet): the new
+        # connection takes over.
+        for old_sid in [s for s, c in client_ids.items() if c == cid and s != sid]:
+            await disconnect(old_sid)
+            try:
+                await sio.disconnect(old_sid)
+            except Exception:
+                pass
+    else:
+        import uuid
+        cid = uuid.uuid4().hex
+    client_ids[sid] = cid
+    await sio.emit('connected', {'message': 'Connected to GoCommuter server', 'client_id': cid}, room=sid)
     # Send current game settings to new client
     await sio.emit('settings_updated', game_settings, room=sid)
+    await _seat_returning_client(sid)
 
 
 @sio.event
-async def disconnect(sid):
-    """Handle client disconnection"""
+async def disconnect(sid, *_reason):
+    """Handle client disconnection. The game is kept so the player can come back to it."""
+    if connected_clients.pop(sid, None) is None and sid not in client_ids:
+        return  # already handled (a reconnect took over this connection)
     print(f"Client disconnected: {sid}")
-    connected_clients.pop(sid, None)
-    # Remove player from any game sessions
+    client_ids.pop(sid, None)
     for session_id, session in list(game_sessions.items()):
         if sid in session['players']:
-            player_id = session['players'][sid]
+            player_id = session['players'].pop(sid)
+            session.get('awaiting_game', set()).discard(sid)
             player_name = session['game'].get_players()[player_id].get_name()
-            del session['players'][sid]
             await sio.emit('player_left', {
                 'player_id': player_id,
                 'player_name': player_name
             }, room=session_id)
-            
-            # If no players left, clean up session
-            if not session['players']:
-                del game_sessions[session_id]
+            # Everyone still here may already be waiting for this player to end the year.
+            await _end_year_if_everyone_ready(session_id)
             break
 
 
@@ -162,7 +241,7 @@ async def _start_for_connected_clients(sid, player_names: list, operations_kwarg
 
 @sio.event
 async def join_game(sid, data):
-    """Join an existing game session"""
+    """Join an existing game session: your own company if you played in it before, else a free seat."""
     try:
         session_id = data.get('session_id')
         
@@ -172,36 +251,27 @@ async def join_game(sid, data):
         
         session = game_sessions[session_id]
         game = session['game']
-        player_names = session['player_names']
-        
-        connected_player_ids = set(session['players'].values())
-        available_slots = [i for i in human_seats(game) if i not in connected_player_ids]
-        
-        if not available_slots:
-            await sio.emit('error', {'message': 'Game is full'}, room=sid)
+        if sid in session['players']:
+            if not session.get('advancing_year'):
+                await _send_game_created(sid, session_id, rejoined=True)
             return
-        
-        player_id = available_slots[0]
-        session['players'][sid] = player_id
-        
-        await sio.enter_room(sid, session_id)
-        
-        # Notify all players
-        await sio.emit('player_joined', {
-            'player_id': player_id,
-            'player_name': player_names[player_id],
-            'total_players': len(session['players'])
-        }, room=session_id)
-        
-        # Send game state to new player (during a year end they get it with year_advanced)
-        if not session.get('advancing_year'):
-            await sio.emit('game_state', {
-                'game_state': serialize_game_state(game, session['ui']),
-                'player_id': player_id,
-                'player_name': player_names[player_id]
-            }, room=sid)
-        
-        print(f"Player {player_id} ({player_names[player_id]}) joined game {session_id}")
+        connected_player_ids = set(session['players'].values())
+        owners = session.setdefault('seat_owners', {})
+        own_seat = owners.get(client_ids.get(sid))
+        if own_seat is not None and own_seat not in connected_player_ids:
+            await _seat(sid, session_id, own_seat, rejoined=True)
+            return
+        # Seats of players who left stay theirs, so they can come back to their company.
+        reserved = set(owners.values())
+        available_slots = [i for i in human_seats(game)
+                           if i not in connected_player_ids and i not in reserved]
+        if not available_slots:
+            message = 'Game is full'
+            if reserved - connected_player_ids:
+                message += ' (the free companies are kept for the players who left)'
+            await sio.emit('error', {'message': message}, room=sid)
+            return
+        await _seat(sid, session_id, available_slots[0], rejoined=False)
         
     except Exception as e:
         print(f"Error joining game: {e}")
@@ -256,7 +326,12 @@ async def player_action(sid, data):
         player = game.get_players()[player_id]
         
         # All players act simultaneously (no turns).
-        if session.get('advancing_year'):
+        if getattr(player, 'is_eliminated', False) and action_type in ('operations_call', 'end_year'):
+            # A company that has lost keeps watching the game but can no longer change it.
+            result = {'success': False, 'eliminated': True,
+                      'message': 'Your company is out of the game: you can watch, but not act.'}
+
+        elif session.get('advancing_year'):
             # The AIs and the year end are running in a worker thread on this game.
             result = {'success': False, 'message': 'The year is ending; please wait for the next year.'}
 
@@ -276,25 +351,9 @@ async def player_action(sid, data):
             
             # Check if all active players are ready
             if active_player_ids.issubset(session['end_year_ready']):
-                # All players ready - advance the year
-                session['advancing_year'] = True
-                try:
-                    result = await handle_advance_year(ui, game)
-                finally:
-                    session['advancing_year'] = False
-                if result['success']:
-                    # Clear the ready set for the next year
-                    session['end_year_ready'] = set()
-                    # Broadcast that year has advanced with full game state
-                    await sio.emit('year_advanced', {
-                        'new_year': game.get_year(),
-                        'message': result.get('message', 'Year advanced'),
-                        # Full game state, with the year-end summary each client shows (finances, events...)
-                        'game_state': serialize_game_state(game, session['ui'], result.pop('year_end_result', None)),
-                        'ai_actions': result.get('ai_actions', []),
-                        'ai_failures': result.get('ai_failures', []),
-                    }, room=session_id)
-                else:
+                result = await _end_year_if_everyone_ready(session_id) or {
+                    'success': True, 'message': 'Ready to end year', 'waiting_for_others': True}
+                if not result['success']:
                     # Year advance failed - remove this player from ready
                     session['end_year_ready'].discard(player_id)
                     player._ready_for_end_year_year = None
@@ -336,6 +395,39 @@ async def player_action(sid, data):
         await sio.emit('error', {'message': str(e)}, room=sid)
 
 
+async def _end_year_if_everyone_ready(session_id: str):
+    """End the year when every connected, living human is ready; returns the year-end result, or
+    None when someone is still playing (or nobody is connected)."""
+    session = game_sessions.get(session_id)
+    if session is None or session.get('advancing_year'):
+        return None
+    game, ui = session['game'], session['ui']
+    players = game.get_players()
+    active = {pid for pid in session['players'].values() if not players[pid].is_eliminated}
+    if not active or not active.issubset(session['end_year_ready']):
+        return None
+    session['advancing_year'] = True
+    try:
+        result = await handle_advance_year(ui, game)
+    finally:
+        session['advancing_year'] = False
+    if result['success']:
+        session['end_year_ready'] = set()
+        await sio.emit('year_advanced', {
+            'new_year': game.get_year(),
+            'message': result.get('message', 'Year advanced'),
+            # Full game state, with the year-end summary each client shows (finances, events...)
+            'game_state': serialize_game_state(game, ui, result.pop('year_end_result', None)),
+            'ai_actions': result.get('ai_actions', []),
+            'ai_failures': result.get('ai_failures', []),
+        }, room=session_id)
+    # Players who (re)joined during the year end get the game now.
+    for waiting_sid in list(session.pop('awaiting_game', set())):
+        if waiting_sid in session['players']:
+            await _send_game_created(waiting_sid, session_id, rejoined=True)
+    return result
+
+
 # Operations calls that address the shared build queue by index (first args).
 BUILD_QUEUE_METHODS = frozenset({'cancel_build', 'assign_workers_to_build', 'reorder_build_queue'})
 
@@ -343,6 +435,9 @@ BUILD_QUEUE_METHODS = frozenset({'cancel_build', 'assign_workers_to_build', 'reo
 def handle_operations_call(ui, player, action_data):
     """Run a client's Operations call on the server's game, as that client's player."""
     from network_rpc import decode_operations_call, lines_in_call, players_in_call
+    if getattr(player, 'is_eliminated', False):
+        return {'success': False, 'eliminated': True,
+                'message': 'Your company is out of the game: you can watch, but not act.'}
     try:
         method, args, kwargs = decode_operations_call(ui.get_game(), action_data)
     except Exception as e:

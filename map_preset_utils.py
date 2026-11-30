@@ -860,9 +860,13 @@ def fill_population_in_regions(
 
 def ai_ferry_segment_candidates(preset_name: str, bounds: dict, game_map, max_points: int = 12,
                                 rng=None, min_population: int = 120, pop_radius: int = 3,
-                                min_len: float = 0.8, max_len: float = 4.8) -> list:
+                                min_len: float = 0.8, max_len: float = 4.8, start_near=None,
+                                start_radius: float = 2.0) -> list:
     """Ferry route candidates for the AI: straight grid segments between water points that lie
     near populated places, kept mostly over water. Shared by presets that have water.
+
+    ``start_near`` (grid x, y), e.g. a company's main terminal: only routes with one end on the
+    water within ``start_radius`` of it, that end first.
 
     Only water cells within ``pop_radius`` of a cell with ``min_population`` are considered, so
     large maps are not scanned cell by cell.
@@ -903,6 +907,11 @@ def ai_ferry_segment_candidates(preset_name: str, bounds: dict, game_map, max_po
         (float(x), float(y), pop) for (x, y), pop in near_pop.items() if is_water(float(x), float(y))
     ]
     water_points.sort(key=lambda t: (-t[2], t[0], t[1]))
+    anchors = None
+    if start_near is not None:
+        sx, sy = float(start_near[0]), float(start_near[1])
+        anchors = sorted((t for t in water_points if math.hypot(t[0] - sx, t[1] - sy) <= start_radius),
+                         key=lambda t: math.hypot(t[0] - sx, t[1] - sy))[:12]
     if rng:
         top = water_points[:180]
         rng.shuffle(top)
@@ -955,36 +964,38 @@ def ai_ferry_segment_candidates(preset_name: str, bounds: dict, game_map, max_po
     out = []
     seen = set()
     ts = getattr(game_map, "tile_system", None)
-    for i in range(len(water_points)):
-        x1, y1, _p1 = water_points[i]
-        for j in range(i + 1, len(water_points)):
-            x2, y2, _p2 = water_points[j]
-            d = math.hypot(x2 - x1, y2 - y1)
-            if d < min_len or d > max_len:
-                continue
-            samples = (0.15, 0.3, 0.45, 0.6, 0.75, 0.9)
-            hits = sum(1 for t in samples if is_water(x1 + t * (x2 - x1), y1 + t * (y2 - y1)))
-            if hits / len(samples) < 0.70:
-                continue
-            # Terminals stand on the shore: end the route just ashore on each side.
-            a, b = to_shore(x1, y1), to_shore(x2, y2)
-            if a is None or b is None or math.hypot(b[0] - a[0], b[1] - a[1]) < min_len:
-                continue
-            x1s, y1s, x2s, y2s = a[0], a[1], b[0], b[1]
-            hits = sum(1 for t in samples if is_water(x1s + t * (x2s - x1s), y1s + t * (y2s - y1s)))
-            if hits / len(samples) < 0.70:
-                continue
-            if ts and hasattr(ts, "ferry_corridor_interior_mostly_water"):
-                try:
-                    if not ts.ferry_corridor_interior_mostly_water(x1s, y1s, x2s, y2s, skip_osm=False, min_fraction=0.88):
-                        continue
-                except Exception:
+    if anchors is not None:
+        pairs = ((a, b) for a in anchors for b in water_points if b is not a)
+    else:
+        pairs = ((water_points[i], water_points[j])
+                 for i in range(len(water_points)) for j in range(i + 1, len(water_points)))
+    for (x1, y1, _p1), (x2, y2, _p2) in pairs:
+        d = math.hypot(x2 - x1, y2 - y1)
+        if d < min_len or d > max_len:
+            continue
+        samples = (0.15, 0.3, 0.45, 0.6, 0.75, 0.9)
+        hits = sum(1 for t in samples if is_water(x1 + t * (x2 - x1), y1 + t * (y2 - y1)))
+        if hits / len(samples) < 0.70:
+            continue
+        # Terminals stand on the shore: end the route just ashore on each side.
+        a, b = to_shore(x1, y1), to_shore(x2, y2)
+        if a is None or b is None or math.hypot(b[0] - a[0], b[1] - a[1]) < min_len:
+            continue
+        x1s, y1s, x2s, y2s = a[0], a[1], b[0], b[1]
+        hits = sum(1 for t in samples if is_water(x1s + t * (x2s - x1s), y1s + t * (y2s - y1s)))
+        if hits / len(samples) < 0.70:
+            continue
+        if ts and hasattr(ts, "ferry_corridor_interior_mostly_water"):
+            try:
+                if not ts.ferry_corridor_interior_mostly_water(x1s, y1s, x2s, y2s, skip_osm=False, min_fraction=0.88):
                     continue
-            key = tuple(sorted(((int(round(x1s)), int(round(y1s))), (int(round(x2s)), int(round(y2s))))))
-            if key in seen:
+            except Exception:
                 continue
-            seen.add(key)
-            out.append([(x1s, y1s), (x2s, y2s)])
-            if len(out) >= max(1, min(10, max_points)):
-                return out
+        key = tuple(sorted(((int(round(x1s)), int(round(y1s))), (int(round(x2s)), int(round(y2s))))))
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append([(x1s, y1s), (x2s, y2s)])
+        if len(out) >= max(1, min(10, max_points)):
+            return out
     return out

@@ -18,6 +18,52 @@ from game import Game
 from message_protocol import parse_server_address
 
 
+_claimed_identity_slots = {}  # slot -> QLockFile held by this process
+
+
+def _identity_dir():
+    import os
+    from pathlib import Path
+    override = os.environ.get('GOCOMMUTER_NETWORK_ID_DIR')
+    return Path(override) if override else Path.home() / '.gocommuter'
+
+
+def persistent_client_id() -> str:
+    """This game instance's network identity. It is stored on disk, so after a restart or a lost
+    connection the server recognises the player and gives them back their company.
+
+    A second copy of the game running on the same computer locks the first id and uses the next,
+    so two windows never claim each other's company."""
+    import uuid
+    from PyQt6.QtCore import QLockFile
+    folder = _identity_dir()
+    try:
+        folder.mkdir(parents=True, exist_ok=True)
+    except OSError:
+        return uuid.uuid4().hex  # nowhere to keep it: identified for this run only
+    for slot in range(64):
+        if slot in _claimed_identity_slots:
+            continue
+        lock = QLockFile(str(folder / f'network_client_{slot}.lock'))
+        lock.setStaleLockTime(0)
+        if not lock.tryLock(0):
+            continue
+        _claimed_identity_slots[slot] = lock
+        id_file = folder / f'network_client_{slot}.id'
+        try:
+            client_id = id_file.read_text(encoding='utf-8').strip()
+        except OSError:
+            client_id = ''
+        if not (8 <= len(client_id) <= 64):
+            client_id = uuid.uuid4().hex
+            try:
+                id_file.write_text(client_id, encoding='utf-8')
+            except OSError:
+                pass
+        return client_id
+    return uuid.uuid4().hex
+
+
 class NetworkClient(QObject):
     """Network client that integrates with PyQt6 event loop"""
     
@@ -43,16 +89,21 @@ class NetworkClient(QObject):
         self.player_id: Optional[int] = None
         self.player_name: Optional[str] = None
         self.connected_flag = False
+        self.client_id: Optional[str] = None  # set on first connect (persistent_client_id)
         
     def connect_to_server(self):
         """Connect to the game server"""
         try:
             # Use websocket transport only (avoids need for requests package for polling)
-            self.sio = socketio.Client(reconnection=True, reconnection_attempts=3, reconnection_delay=1)
+            # Keep trying to reconnect after a dropped connection (the server keeps the player's seat).
+            self.sio = socketio.Client(reconnection=True, reconnection_attempts=0,
+                                       reconnection_delay=1, reconnection_delay_max=5)
             self._setup_event_handlers()
+            if self.client_id is None:
+                self.client_id = persistent_client_id()
             # Use wait_timeout to avoid hanging and specify websocket transport only
             self.sio.connect(
-                self.server_url, wait_timeout=5,
+                self.server_url, wait_timeout=5, auth={'client_id': self.client_id},
                 transports=['websocket', 'polling'] if importlib.util.find_spec('websocket') else ['polling'],
             )
             self.connected_flag = True
@@ -92,6 +143,9 @@ class NetworkClient(QObject):
         
         @self.sio.event
         def connect():
+            # Also after an automatic reconnect: the server puts the player back in their game
+            # (it sends game_created again).
+            self.connected_flag = True
             self.connected.emit({'status': 'connected'})
         
         @self.sio.event
@@ -105,6 +159,9 @@ class NetworkClient(QObject):
         @self.sio.on('connected')
         def on_connected(data):
             print(f"Server message: {data}")
+            server_id = (data or {}).get('client_id')
+            if isinstance(server_id, str) and server_id:
+                self.client_id = server_id  # the server's id for us if it did not take ours
         
         @self.sio.on('game_created')
         def on_game_created(data):
@@ -191,6 +248,12 @@ class NetworkClient(QObject):
     
     def send_action(self, action_type: str, action_data: Dict[str, Any]):
         """Send a player action to the server"""
+        if not self.connected_flag and self.session_id:
+            self.error_received.emit(
+                "The connection to the server was lost and is being restored, so this action was "
+                "not sent. You will get your company back as soon as the connection returns; "
+                "then try again.")
+            return
         if not self.connected_flag or not self.session_id:
             self.error_received.emit("Not in a game session")
             return

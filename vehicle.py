@@ -195,11 +195,15 @@ class Trainset:
         return capacity
     
     def get_maitnance_costs(self, current_year: int = None):
-        """Get maintenance costs for trainset, recalculating if current_year provided"""
+        """Yearly maintenance for the trainset (recalculated for current_year, so outdated
+        locomotives cost more), times VEHICLE_MAINTENANCE_COST_MULTIPLIER."""
+        from game_presets import VEHICLE_MAINTENANCE_COST_MULTIPLIER
         if current_year is not None:
             # Recalculate with current year to account for outdated locomotives
-            return self.calc_maitnance_costs(current_year)
-        return self.maitnance_costs
+            base = self.calc_maitnance_costs(current_year)
+        else:
+            base = self.maitnance_costs
+        return None if base is None else base * VEHICLE_MAINTENANCE_COST_MULTIPLIER
     
     def add_railcar(self, railcar: Railcar) -> bool:
         """Add a railcar to this trainset. Returns True if successful, False if at max capacity or locomotive can't have railcars."""
@@ -292,6 +296,10 @@ class Ferry(Vehicle):
         self.quality = quality
         self.maintenance_workers = maintenance_workers
     
+    def get_capacity(self):
+        """Seats on board (used for line capacity, like a trainset's)."""
+        return int(self.capacity or 0)
+
     def update_quality(self):
         """Update quality based on maintenance workers (1.0 base + 0.1 per worker, max 9.0 for ferries)"""
         self.quality = min(9.0, 1.0 + (self.maintenance_workers * 0.1))
@@ -338,6 +346,10 @@ class Bus(Vehicle):
         self.quality = quality
         self.maintenance_workers = maintenance_workers
     
+    def get_capacity(self):
+        """Seats on board (used for line capacity, like a trainset's)."""
+        return int(self.capacity or 0)
+
     def update_quality(self):
         """Update quality based on maintenance workers (1.0 base + 0.1 per worker, max 9.0 for buses)"""
         self.quality = min(9.0, 1.0 + (self.maintenance_workers * 0.1))

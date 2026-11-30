@@ -13,6 +13,7 @@ from nyc_city_data import (  # shared with the NY Metro map
     AREA_BOXES, GOVERNORS_ISLAND_BOUNDS, GOVERNORS_ISLAND_OSM_RELATION_ID, NYC_BOUNDS,
     NYC_BOUNDS_EXTENDED_BROOKLYN_SW, NYC_HISTORICAL_BRIDGES, NYC_HISTORICAL_ROADS, PLACE_NAMES,
     TEMP_EXTEND_BROOKLYN_SW_BOUNDS, TRANSIT_COMPANY_NAMES, WORKPLACE_DENSITY_ZONES,
+    HIGH_GROUND_AREAS, UNINHABITED_AREAS, SPECIAL_LOCATIONS,
     _get_active_nyc_bounds, get_nyc_bounds, get_nyc_population_at_location, is_in_governors_island,
 )
 
@@ -365,6 +366,10 @@ def is_nyc_map(map_center_lat: float = None, map_center_lon: float = None, width
     return lat_match and lon_match and dim_match
 
 
+# The lending bank is the "Bank of New York City" (the display name's "OSM" is the data source).
+BANK_PLACE_NAME = "New York City"
+
+
 def get_nyc_map_display_name() -> str:
     """Get the display name for NYC map in UI dropdowns."""
     return "OSM New York City"
@@ -561,10 +566,11 @@ def get_road_extension_points_from_end(game_map, base_pt: tuple, other_end_pt: t
     )
 
 
-def get_ferry_segment_points_for_ai(game_map, current_year: int, max_points: int = 12, existing_line_routes=None, rng=None) -> list:
+def get_ferry_segment_points_for_ai(game_map, current_year: int, max_points: int = 12, existing_line_routes=None, rng=None, start_near=None) -> list:
     """NYC ferry route candidates: water crossings near population, ending on the shore."""
     from map_preset_utils import ai_ferry_segment_candidates
-    return ai_ferry_segment_candidates('nyc', get_nyc_bounds(), game_map, max_points=max_points, rng=rng)
+    return ai_ferry_segment_candidates('nyc', get_nyc_bounds(), game_map, max_points=max_points, rng=rng,
+                                       start_near=start_near)
 
 
 def get_station_name_for_point(x: float, y: float, game_map, current_year: int = None, line_name: str = None, existing_names: set = None) -> str:

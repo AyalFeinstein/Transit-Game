@@ -259,6 +259,13 @@ def get_preset_transit_company_names(preset_or_map) -> list:
     return list(_preset_hook(_preset_name_of(preset_or_map), 'TRANSIT_COMPANY_NAMES', []) or [])
 
 
+def get_preset_bank_place_name(preset_or_map) -> Optional[str]:
+    """The place the game's lending bank is named after ("Bank of <place>"): the preset's
+    BANK_PLACE_NAME, else the map's display name."""
+    name = _preset_name_of(preset_or_map)
+    return _preset_hook(name, 'BANK_PLACE_NAME', None) or (get_map_display_name(name) if name else None)
+
+
 def get_preset_place_names(preset_or_map) -> tuple:
     """((name, lat, lon), ...) neighbourhood / town centres used to name stations and lines."""
     return tuple(_preset_hook(_preset_name_of(preset_or_map), 'get_place_names', ()) or ())
@@ -585,8 +592,12 @@ def resolve_geography_station_name(
     line_name: str = None,
     existing_names: set = None,
     station_ordinal: int = None,
+    prefer_places: bool = False,
 ) -> Optional[str]:
     """Street- or neighborhood-based station name from map geography (never fictional placeholders).
+
+    ``prefer_places``: name the stop for its neighbourhood or town rather than its streets
+    (commuter rail and ferries).
 
     The same rules on every map (geo_naming): cross-streets, else the neighbourhood or town,
     else "place – street". The preset's own naming hook is only a fallback."""
@@ -595,7 +606,9 @@ def resolve_geography_station_name(
         try:
             from geo_naming import station_name_for_point
             year = current_year if current_year is not None else (getattr(game_map, 'start_year', None) or 1830)
-            geo = station_name_for_point(game_map, x, y, int(year), existing_names)
+            geo = station_name_for_point(
+                game_map, x, y, int(year), existing_names, prefer_places=prefer_places,
+            )
             if geo:
                 return geo
         except Exception:
@@ -1011,7 +1024,7 @@ def get_preset_road_segment_points(preset_name: str, game_map, current_year: int
 
 
 def get_preset_ferry_segment_points(preset_name: str, game_map, current_year: int, max_points: int = 12,
-                                    existing_line_routes=None, rng=None, preset=None) -> list:
+                                    existing_line_routes=None, rng=None, preset=None, start_near=None) -> list:
     """Get ferry (water-crossing) segment candidates for AI. Each item is a list of grid points [(x,y), ...]
     for a straight or polyline segment over water. Used so the AI never uses the population-point build system for ferries.
     Returns [] if preset does not provide get_ferry_segment_points_for_ai.
@@ -1022,12 +1035,19 @@ def get_preset_ferry_segment_points(preset_name: str, game_map, current_year: in
         preset = load_map_preset(preset_name)
     if preset is None or not hasattr(preset, 'get_ferry_segment_points_for_ai'):
         return []
+    kwargs = {'existing_line_routes': existing_line_routes, 'rng': rng}
+    if start_near is not None:
+        kwargs['start_near'] = start_near  # routes from near this point (e.g. a main terminal)
     try:
-        return preset.get_ferry_segment_points_for_ai(
-            game_map, current_year, max_points,
-            existing_line_routes=existing_line_routes,
-            rng=rng
-        ) or []
+        return preset.get_ferry_segment_points_for_ai(game_map, current_year, max_points, **kwargs) or []
+    except TypeError:
+        if start_near is None:
+            return []
+        kwargs.pop('start_near', None)  # a preset without the option: any candidates
+        try:
+            return preset.get_ferry_segment_points_for_ai(game_map, current_year, max_points, **kwargs) or []
+        except Exception:
+            return []
     except Exception:
         return []
 
@@ -1154,6 +1174,59 @@ def apply_preset_workplace_density(preset_name: str, population: dict, width: in
                 population[(x, y)] = int(round(pop * float(zone['multiplier'])))
                 break
     return population
+
+
+def get_preset_high_ground_areas(preset_or_map) -> list:
+    """High ground on the map (preset ``HIGH_GROUND_AREAS``: dicts with a ``polygon`` of
+    (lat, lon) points). Empty when the map has no terrain data."""
+    return list(_preset_hook(_preset_name_of(preset_or_map), 'HIGH_GROUND_AREAS', []) or [])
+
+
+def get_preset_high_ground_checker(game_map):
+    """``is_high(x, y)`` in grid coordinates for the map's high ground, or None without data."""
+    areas = [a for a in get_preset_high_ground_areas(game_map) if len(a.get('polygon') or ()) >= 3]
+    if not areas:
+        return None
+    preset_name = _preset_name_of(game_map)
+    ru = get_preset_road_utils(game_map)
+    bounds = get_map_bounds(preset_name) or {}
+    width = max(1, int(getattr(game_map, 'width', 0) or bounds.get('width') or 1))
+    height = max(1, int(getattr(game_map, 'height', 0) or bounds.get('height') or 1))
+
+    def _to_latlon(x, y):
+        if ru is not None and hasattr(ru, '_grid_to_latlon'):
+            return ru._grid_to_latlon(x, y, game_map, None)
+        return (bounds['min_lat'] + (y / height) * (bounds['max_lat'] - bounds['min_lat']),
+                bounds['min_lon'] + (x / width) * (bounds['max_lon'] - bounds['min_lon']))
+
+    polys = []
+    for area in areas:
+        pts = [(float(lat), float(lon)) for lat, lon in area['polygon']]
+        lats = [p[0] for p in pts]
+        lons = [p[1] for p in pts]
+        polys.append((min(lats), max(lats), min(lons), max(lons), pts))
+
+    def _inside(lat, lon, pts):
+        hit = False
+        j = len(pts) - 1
+        for i in range(len(pts)):
+            (ai, bi), (aj, bj) = pts[i], pts[j]
+            if (bi > lon) != (bj > lon) and lat < (aj - ai) * (lon - bi) / (bj - bi) + ai:
+                hit = not hit
+            j = i
+        return hit
+
+    def is_high(x, y) -> bool:
+        try:
+            lat, lon = _to_latlon(float(x), float(y))
+        except Exception:
+            return False
+        for lat0, lat1, lon0, lon1, pts in polys:
+            if lat0 <= lat <= lat1 and lon0 <= lon <= lon1 and _inside(lat, lon, pts):
+                return True
+        return False
+
+    return is_high
 
 
 def get_preset_ai_line_specialties(preset_or_map) -> tuple:

@@ -118,8 +118,8 @@ class WorkerProtectionActEvent(GameEvent):
     def __init__(self):
         super().__init__(
             name="Worker Protection Act",
-            year=1925,
-            description="New labor laws protect workers on strike from being fired"
+            year=__import__('game_presets').WORKER_PROTECTION_ACT_YEAR,
+            description="New labor laws protect workers on strike from being fired and give workers weekends"
         )
     
     def get_effect(self, current_year: int) -> dict:
@@ -355,9 +355,13 @@ class EventSystem:
         if not hasattr(self, 'last_natural_disaster_year'):
             self.last_natural_disaster_year = None
         
-        # Initialize if first time
+        # Initialize if first time: as if the last disaster struck recently, so none comes in the
+        # game's first FIRST_DISASTER_EARLIEST_YEARS (it used to start 40-60 years "overdue", which
+        # made a disaster in the very first year likely). The first one comes later, at random.
         if self.last_natural_disaster_year is None:
-            self.last_natural_disaster_year = 1830 - random.randint(base_min_years, base_max_years)
+            from game_presets import FIRST_DISASTER_EARLIEST_YEARS
+            quiet = max(0, base_min_years - int(FIRST_DISASTER_EARLIEST_YEARS))
+            self.last_natural_disaster_year = (int(current_year) - 1) - random.randint(0, quiet)
         
         years_since_last = current_year - self.last_natural_disaster_year
         

@@ -96,6 +96,11 @@ class StreetGraph:
         self._new_nodes: list[int] = []
         self._new_pairs: list[tuple[int, int]] = []
         self._comp = None
+        # Connected components kept up to date as edges are added (union-find): the graph
+        # only ever grows, and recomputing them over the whole graph after every growth step
+        # was a large share of AI route time.
+        self._uf_parent: list[int] = []
+        self._uf_size: list[int] = []
         self.loaded_cells: set[tuple[int, int]] = set()
         self.loaded_segments: set[tuple[int, int]] = set()
         self._seg_pairs: dict[tuple[int, int], tuple[int, int]] = {}  # (road id, index) -> pair
@@ -113,6 +118,8 @@ class StreetGraph:
             self._node_ids[key] = nid
             self.nodes.append((x, y))
             self.adj.append([])
+            self._uf_parent.append(nid)
+            self._uf_size.append(1)
             hk = (int(x * self.mx // MAX_CONNECTOR_M), int(y * self.my // MAX_CONNECTOR_M))
             self._node_hash.setdefault(hk, []).append(nid)
             self._new_nodes.append(nid)
@@ -124,6 +131,25 @@ class StreetGraph:
         w = math.hypot(bx - ax, by - ay) + extra
         self.adj[a].append((b, w))
         self.adj[b].append((a, w))
+        ra, rb = self._uf_find(a), self._uf_find(b)
+        if ra != rb:
+            if self._uf_size[ra] < self._uf_size[rb]:
+                ra, rb = rb, ra
+            self._uf_parent[rb] = ra
+            self._uf_size[ra] += self._uf_size[rb]
+
+    def _uf_find(self, u: int) -> int:
+        parent = self._uf_parent
+        root = u
+        while parent[root] != root:
+            root = parent[root]
+        while parent[u] != root:  # path compression
+            parent[u], u = root, parent[u]
+        return root
+
+    def component_size(self, nid: int) -> int:
+        """Number of vertices connected to ``nid`` (isolated street scraps are small)."""
+        return self._uf_size[self._uf_find(nid)]
 
     def _add_street_pair(self, a: int, b: int) -> tuple[int, int] | None:
         if a == b:
@@ -278,12 +304,11 @@ class StreetGraph:
 
     def nearest_node(self, x: float, y: float, max_m: float, min_component: int = MIN_ROUTABLE_COMPONENT) -> int | None:
         """Nearest vertex that belongs to a usable street network (not an isolated scrap)."""
-        comp, sizes = self._components()
         radius = MAX_CONNECTOR_M * 4.0
         while True:
             found = [
                 (d, nid) for d, nid in self._nodes_within(x, y, min(radius, max_m))
-                if sizes[comp[nid]] >= min_component
+                if self.component_size(nid) >= min_component
             ]
             if found:
                 return min(found)[1]
@@ -311,16 +336,33 @@ class StreetGraph:
         self, source: int, target: int | None = None, max_dist: float | None = None,
         blocked: set | None = None,
     ) -> tuple[dict, dict]:
-        """Dijkstra from source. Stops early when target is settled or max_dist is exceeded.
-        Vertices in ``blocked`` are never entered."""
+        """Shortest distances from source. Stops early when target is settled or max_dist is
+        exceeded. Vertices in ``blocked`` are never entered.
+
+        With a target this is A*: every edge costs at least its straight-line length (grid
+        distance plus non-negative penalties), so the straight line to the target never
+        overestimates and the path found is as short as Dijkstra's while far fewer vertices
+        are visited. Without a target (or when the target cannot be reached) every vertex within
+        max_dist is settled, with the same distances as Dijkstra."""
         dist = {source: 0.0}
         prev: dict[int, int] = {}
-        heap = [(0.0, source)]
         done = set()
         adj = self.adj
+        nodes = self.nodes
+        if target is not None:
+            tx, ty = nodes[target]
+            hypot = math.hypot
+
+            def h(n):
+                x, y = nodes[n]
+                return hypot(x - tx, y - ty)
+        else:
+            def h(_n):
+                return 0.0
+        heap = [(h(source), 0.0, source)]
         while heap:
-            d, u = heapq.heappop(heap)
-            if u in done:
+            _f, d, u = heapq.heappop(heap)
+            if u in done or d > dist.get(u, float('inf')):
                 continue
             done.add(u)
             if u == target:
@@ -334,7 +376,7 @@ class StreetGraph:
                 if nd < dist.get(v, float('inf')):
                     dist[v] = nd
                     prev[v] = u
-                    heapq.heappush(heap, (nd, v))
+                    heapq.heappush(heap, (nd + h(v), nd, v))
         return dist, prev
 
     def path_to(self, prev: dict, node: int) -> list[int]:

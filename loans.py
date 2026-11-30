@@ -1,10 +1,11 @@
 """Bank loans for companies.
 
-A loan is borrowed in one sum and paid back in equal yearly instalments over a term of
-LOAN_MIN_TERM_YEARS to LOAN_MAX_TERM_YEARS years, chosen by the borrower. Its interest rate
-is the game's base rate (Game Settings) plus a risk premium that depends on
-how likely the borrower is to pay it back, judged when the loan is taken, plus a little more
-for each year beyond the shortest term.
+A loan is borrowed in one sum and paid back in yearly instalments over a term of
+LOAN_MIN_TERM_YEARS to LOAN_MAX_TERM_YEARS years, chosen by the borrower. Each new loan is
+priced once, when it is taken, and keeps that rate: the game's (very low) base rate (Game
+Settings) for a borrower sure to repay, plus up to LOAN_MAX_RISK_PREMIUM more the less likely the
+game predicts the borrower is to repay it (repayment_chance), plus a little more for each year
+beyond the shortest term. The same rules apply to people and AI companies.
 
 A company that stays in debt (money below zero) with loans outstanding for
 LOAN_SEIZURE_DEBT_YEARS year ends in a row has its assets seized to pay the lender: spare
@@ -19,7 +20,7 @@ from __future__ import annotations
 import math
 
 from game_presets import (
-    LOAN_BASE_CREDIT, LOAN_BASE_INTEREST_RATE, LOAN_MAX_RISK_PREMIUM, LOAN_MAX_TERM_YEARS, LOAN_MIN_AMOUNT,
+    LOAN_BASE_CREDIT, LOAN_NET_YEARS, LOAN_BASE_INTEREST_RATE, LOAN_INTEREST_MULTIPLIER, LOAN_MAX_RISK_PREMIUM, LOAN_MAX_TERM_YEARS, LOAN_MIN_AMOUNT,
     LOAN_MIN_TERM_YEARS, LOAN_SEIZURE_DEBT_YEARS, LOAN_TERM_PREMIUM_PER_YEAR, LOAN_TERM_YEARS,
 )
 
@@ -51,6 +52,21 @@ def annual_payment(principal: float, rate: float, years: int = LOAN_TERM_YEARS) 
     if rate <= 0:
         return int(math.ceil(principal / years))
     return int(math.ceil(principal * rate / (1.0 - (1.0 + rate) ** -years)))
+
+
+def bank_name_for_map(game_map) -> str:
+    """The lender's name: "Bank of <map name>" (a map preset can set BANK_PLACE_NAME)."""
+    place = None
+    try:
+        from map_preset_loader import get_preset_bank_place_name
+        place = get_preset_bank_place_name(game_map)
+    except Exception:
+        place = None
+    return f"Bank of {place}" if place else "The Bank"
+
+
+def bank_name(ops) -> str:
+    return bank_name_for_map(ops.game.get_map())
 
 
 def base_rate(ops) -> float:
@@ -87,6 +103,10 @@ def repayment_chance(ops, player, amount: float, rate: float = None, years: int 
     debt = total_debt(player) + amount
     security = (_asset_value(ops, player) + max(0, ops.get_player_money(player))) / max(1.0, debt)
     chance = 0.5 + 0.3 * math.tanh(coverage - 0.5) + 0.2 * math.tanh(security - 1.0)
+    # Lenders go easier on AI companies that are losing money (20-40% better odds, so a lower rate).
+    boost = getattr(ops, 'losing_ai_aid_boost', None)
+    if callable(boost):
+        chance *= float(boost(player))
     return max(0.05, min(0.98, chance))
 
 
@@ -96,7 +116,7 @@ def max_loan_amount(ops, player) -> int:
         return 0
     net = max(0.0, _yearly_net_before_loans(ops, player))
     base = ops.inflate_economic_value(LOAN_BASE_CREDIT, max_factor=10.0)
-    limit = max(base, 4 * net + _asset_value(ops, player)) - total_debt(player)
+    limit = max(base, LOAN_NET_YEARS * net + _asset_value(ops, player)) - total_debt(player)
     return max(0, int(limit))
 
 
@@ -117,8 +137,10 @@ def loan_offer(ops, player, amount: int, years: int = LOAN_TERM_YEARS) -> dict:
         return {**offer, 'allowed': False,
                 'reason': f"Loans must be between ${minimum:,} and ${maximum:,}."}
     chance = repayment_chance(ops, player, amount, years=years)
-    rate = (base_rate(ops) + (1.0 - chance) * LOAN_MAX_RISK_PREMIUM
-            + (years - LOAN_MIN_TERM_YEARS) * LOAN_TERM_PREMIUM_PER_YEAR)
+    # Priced once, from how likely this borrower is to repay this loan; the rate then stays fixed.
+    rate = LOAN_INTEREST_MULTIPLIER * (
+        base_rate(ops) + (1.0 - chance) * LOAN_MAX_RISK_PREMIUM
+        + (years - LOAN_MIN_TERM_YEARS) * LOAN_TERM_PREMIUM_PER_YEAR)
     return {**offer, 'allowed': True, 'rate': rate, 'chance': chance,
             'payment': annual_payment(amount, rate, years)}
 
@@ -133,7 +155,7 @@ def take_loan(ops, player, amount: int, years: int = LOAN_TERM_YEARS) -> dict:
     })
     ops.add_player_money(player, int(amount), reason='Loan')
     return {'success': True, 'message': (
-        f"Borrowed ${int(amount):,} at {offer['rate'] * 100:.1f}% for {offer['years']} years "
+        f"Borrowed ${int(amount):,} from the {bank_name(ops)} at {offer['rate'] * 100:.1f}% for {offer['years']} years "
         f"(${offer['payment']:,} a year)."), **offer}
 
 

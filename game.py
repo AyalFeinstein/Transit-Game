@@ -142,7 +142,11 @@ class Game:
         player.eliminate()
         self.build_queue = [b for b in self.build_queue if b.get('player') is not player]
         year = self.timeline.year
-        seller = player.get_name()
+        # A company that goes under in debt (negative money or unpaid loans) has its lines sold
+        # off by the bank that lent to it.
+        import loans
+        in_debt = int(player.get_money()) < 0 or loans.total_debt(player) > 0
+        seller = loans.bank_name_for_map(self.map) if in_debt else player.get_name()
         for line_name in list(player.line_names):
             line = self.map.get_lines_by_name().get(line_name)
             if not line:
@@ -406,19 +410,36 @@ class Game:
 
         if only_trainset is not None:
             return _fuel_cost(only_trainset)
-        total = sum(_fuel_cost(trainset) for trainset in player.get_trainsets())
+        # Only vehicles in service burn fuel: rolling stock (and boats) waiting in the yard,
+        # not assigned to a line on the map, pay nothing.
+        map_lines = self.map.get_lines_by_name() if getattr(self, 'map', None) is not None else {}
+
+        def _in_service(vehicle) -> bool:
+            line_name = vehicle.get_line_assignment() if hasattr(vehicle, 'get_line_assignment') else None
+            line = map_lines.get(line_name) if line_name else None
+            return line is not None and vehicle in (getattr(line, 'vehicles', None) or [])
+
+        total = sum(_fuel_cost(trainset) for trainset in player.get_trainsets() if _in_service(trainset))
         return int(total) if total else 0
     
     def calc_taxes(self, player: Player, current_year: int, player_profit: int = 0):
-        """Calculate taxes for a player. Government composition affects tax multiplier.
-        player_profit: optional pre-calculated profit for income tax (taxed on positive profit only)."""
+        """Calculate taxes for a player: (poll tax, property tax, income tax). Government
+        composition affects the tax multiplier.
+        player_profit: the year's line profit; the income tax rate of it (nothing on a loss)."""
         from inflation_utils import get_inflation_factor
         BASE_POLL_TAX = 100
         BASE_PROPERTY_TAX_PER_LINE = 100
         BASE_PROPERTY_TAX_PER_TRAINSET = 20
-        INCOME_TAX_RATE = 0.10  # 10% on profits
+        rates = self.tax_rates()
 
+        from game_presets import TAX_EXTRA_GROWTH_PER_YEAR
         inflation_factor = get_inflation_factor(current_year, max_factor=5.5)
+        # Taxes grow a little faster than inflation.
+        try:
+            start_year = int(self.get_timeline_start_year()) if hasattr(self, 'get_timeline_start_year') else 1830
+        except Exception:
+            start_year = 1830
+        inflation_factor *= (1.0 + TAX_EXTRA_GROWTH_PER_YEAR) ** max(0, int(current_year) - start_year)
         poll_tax = int(BASE_POLL_TAX * inflation_factor)
         num_lines = len(player.get_line_names()) if player.get_line_names() else 0
         num_trainsets = len(player.get_trainsets()) if player.get_trainsets() else 0
@@ -439,18 +460,18 @@ class Game:
             poll_tax = int(poll_tax * mod)
             property_tax = int(property_tax * mod)
 
-        # Income tax on profits (10%, only on positive profit) - same modifiers as other taxes
-        income_tax = max(0, int(player_profit * INCOME_TAX_RATE))
+        # Income tax: same modifiers as the other taxes (worked out at the end).
+        income_factor = 1.0
         if gov:
-            income_tax = int(income_tax * gov.get_tax_multiplier(player_id))
+            income_factor *= gov.get_tax_multiplier(player_id)
         if player_id in tax_modifiers:
-            income_tax = int(income_tax * tax_modifiers[player_id])
+            income_factor *= tax_modifiers[player_id]
 
         # Lobby tax break: one-time half taxes for this player this year
         if getattr(self, '_lobby_tax_break_year', None) == current_year and getattr(self, '_lobby_tax_break_player', None) == player:
             poll_tax = poll_tax // 2
             property_tax = property_tax // 2
-            income_tax = income_tax // 2
+            income_factor *= 0.5
             setattr(self, '_lobby_tax_break_player', None)
             setattr(self, '_lobby_tax_break_year', None)
         # Lobby audit: one-time double taxes for targeted player(s) this year (cleared in apply_lobby_effects)
@@ -459,7 +480,7 @@ class Game:
         if getattr(self, '_lobby_audit_year', None) == current_year and player in audit_targets:
             poll_tax = poll_tax * 2
             property_tax = property_tax * 2
-            income_tax = income_tax * 2
+            income_factor *= 2
 
         # Permanent laws: reduce property tax by 15% (lasts forever)
         permanent_reduction = getattr(self, '_permanent_property_tax_reduction', set())
@@ -471,7 +492,36 @@ class Game:
         if player_id in permanent_increase:
             property_tax = int(property_tax * 1.15)
 
+        # Poll and property taxes are the tax multiplier times the rates above (game setting).
+        poll_tax = int(poll_tax * rates['tax_multiplier'])
+        property_tax = int(property_tax * rates['tax_multiplier'])
+        income_tax = max(0, int(max(0, int(player_profit or 0)) * self.income_tax_rate(current_year) * income_factor))
         return poll_tax, property_tax, income_tax
+
+    def tax_rates(self) -> dict:
+        """This game's tax rates (game settings; defaults from game_presets): the poll and
+        property tax multiplier, and the income tax's first-year rate, yearly rise and maximum."""
+        import game_presets
+        d = self.__dict__
+        return {
+            'tax_multiplier': float(d.get('tax_multiplier', game_presets.TAX_MULTIPLIER)),
+            'income_tax_start_rate': float(d.get('income_tax_start_rate', game_presets.INCOME_TAX_START_RATE)),
+            'income_tax_rise_per_year': float(d.get('income_tax_rise_per_year', game_presets.INCOME_TAX_RISE_PER_YEAR)),
+            'income_tax_rise_delay_years': int(d.get('income_tax_rise_delay_years', game_presets.INCOME_TAX_RISE_DELAY_YEARS)),
+            'income_tax_max_rate': float(d.get('income_tax_max_rate', game_presets.INCOME_TAX_MAX_RATE)),
+        }
+
+    def income_tax_rate(self, year: int) -> float:
+        """The income tax rate in ``year``: the first-year rate until the timeline's start + the
+        rise delay, then one yearly rise more every year from that year, never above the maximum."""
+        rates = self.tax_rates()
+        try:
+            start = int(self.get_timeline_start_year()) if hasattr(self, 'get_timeline_start_year') else 1830
+        except Exception:
+            start = 1830
+        rises = max(0, int(year) - (start + rates['income_tax_rise_delay_years']) + 1)
+        rate = rates['income_tax_start_rate'] + rates['income_tax_rise_per_year'] * rises
+        return max(0.0, min(rates['income_tax_max_rate'], rate))
     
     def calc_worker_costs(self, player: Player, current_year: int, advance: bool = True):
         """Calculate worker costs; at the year end (``advance``) also advance worker rentals
@@ -698,9 +748,13 @@ class Game:
             targets = getattr(self, '_lobby_gov_attack_targets', None) or (
                 [getattr(self, '_lobby_gov_attack_target', None)] if getattr(self, '_lobby_gov_attack_target', None) is not None else [])
             penalty = getattr(self, '_lobby_gov_attack_penalty', 0)
+            from game_presets import GOV_ATTACK_MAX_SHARE_OF_MONEY
             for target in targets:
                 if target is not None and penalty and not target.is_player_eliminated():
-                    target.deduct_money(penalty)
+                    cap = int(max(0, target.get_money()) * GOV_ATTACK_MAX_SHARE_OF_MONEY)
+                    fine = min(int(penalty), cap)
+                    if fine > 0:
+                        target.deduct_money(fine)
             setattr(self, '_lobby_gov_attack_targets', None)
             setattr(self, '_lobby_gov_attack_target', None)
             setattr(self, '_lobby_gov_attack_penalty', None)

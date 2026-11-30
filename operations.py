@@ -397,6 +397,37 @@ def _ferry_segment_near_water(
     return True
 
 
+def _ferry_segment_follows_street(game_map: Map, x1: float, y1: float, x2: float, y2: float,
+                                  current_year: int) -> bool:
+    """True when a ferry segment runs along a street or bridge (on land or over water): its
+    interior (a quarter, half and three quarters along) all lies on roads or bridges. The ends
+    are not checked, since a terminal may stand on a waterfront street."""
+    preset_name = getattr(game_map, 'map_preset_name', None)
+    if not preset_name:
+        return False
+    from map_preset_loader import (
+        get_preset_is_point_on_bridge, get_preset_is_point_on_road, preset_has_road_support,
+        preset_is_point_in_water,
+    )
+    if not preset_has_road_support(preset_name):
+        return False
+    cy = int(current_year)
+    for t in (0.25, 0.5, 0.75):
+        px = x1 + t * (x2 - x1)
+        py = y1 + t * (y2 - y1)
+        # Over water the only street is a bridge (the road test is too coarse out there: it
+        # matches open river next to a dense street grid); on land, any road.
+        try:
+            wet = bool(preset_is_point_in_water(preset_name, px, py, game_map, skip_osm=True))
+        except Exception:
+            wet = False
+        on_street = (get_preset_is_point_on_bridge(preset_name, px, py, cy, game_map) if wet
+                     else get_preset_is_point_on_road(preset_name, px, py, cy, game_map))
+        if not on_street:
+            return False
+    return True
+
+
 def _ai_land_straight_limit_applies(game_map: Map) -> bool:
     """~1 km straight land limit applies only on presets with street routing (not grid chord maps)."""
     preset_name = getattr(game_map, 'map_preset_name', None)
@@ -890,6 +921,20 @@ def _route_land_segment_follows_street(
     return True
 
 
+def vehicle_speed_source(vehicle):
+    """What sets a vehicle's speed: a train's locomotive, or the vehicle itself for a boat or
+    bus (they have no locomotive). None for anything that cannot move riders."""
+    if vehicle is None:
+        return None
+    loco = getattr(vehicle, 'locomotive', None)
+    if loco is not None:
+        return loco
+    speed = getattr(vehicle, 'average_speed', None)
+    if isinstance(speed, (int, float)) and not isinstance(speed, bool) and speed > 0:
+        return vehicle
+    return None
+
+
 def _grid_segment_length(x1: float, y1: float, x2: float, y2: float) -> float:
     import math
     return math.hypot(float(x2) - float(x1), float(y2) - float(y1))
@@ -1031,6 +1076,9 @@ def _ai_route_off_street_cost_multiplier(
     return float(mult)
 
 
+_OFF_STREET_FRACTION_CACHE: dict = {}  # (map, route, year) -> fraction (the same routes are asked about often)
+
+
 def _route_off_street_length_fraction(
     game_map: Map, route_points: list, current_year: int,
 ) -> float:
@@ -1039,6 +1087,27 @@ def _route_off_street_length_fraction(
     Off-street = any non-water segment that does not follow a street/road polyline.
     Short connectors are exempt from the maintenance surcharge only.
     """
+    if not route_points or len(route_points) < 2:
+        return 0.0
+    try:
+        key = (id(game_map), tuple((float(p[0]), float(p[1])) for p in route_points), int(current_year))
+    except Exception:
+        key = None
+    if key is not None:
+        hit = _OFF_STREET_FRACTION_CACHE.get(key)
+        if hit is not None:
+            return hit
+    value = _route_off_street_length_fraction_uncached(game_map, route_points, current_year)
+    if key is not None:
+        if len(_OFF_STREET_FRACTION_CACHE) > 20000:
+            _OFF_STREET_FRACTION_CACHE.clear()
+        _OFF_STREET_FRACTION_CACHE[key] = value
+    return value
+
+
+def _route_off_street_length_fraction_uncached(
+    game_map: Map, route_points: list, current_year: int,
+) -> float:
     from game_presets import AI_OFF_STREET_FREE_SEGMENT_GRID
 
     if not route_points or len(route_points) < 2:
@@ -1313,12 +1382,29 @@ def _track_population_cost_factor(game_map: Map, x: float, y: float) -> float:
     return low + (1.0 - low) * min(1.0, pop / float(reference))
 
 
+def _weighted_sample(items: list, k: int, weight) -> list:
+    """``k`` distinct items, each picked with probability proportional to ``weight(item)``."""
+    import random
+    keyed = []
+    for item in items:
+        w = max(1e-9, float(weight(item)))
+        keyed.append((random.random() ** (1.0 / w), item))
+    keyed.sort(key=lambda kv: -kv[0])
+    return [item for _key, item in keyed[:max(0, int(k))]]
+
+
 def calc_line_maintenance_with_off_street_surcharge(
     game_map: Map, line, current_year: int,
 ) -> int:
-    """Line maintenance including off-street segment surcharge (short connectors exempt)."""
+    """Line maintenance including off-street segment surcharge (short connectors exempt).
+
+    Bus and ferry lines: see _bus_or_ferry_line_maintenance (no track upkeep except a bus
+    line's off-street stretches)."""
     if not hasattr(line, 'calc_maitnance'):
         return 0
+    from line import Bus as _BusLine, Ferry as _FerryLine
+    if isinstance(line, (_BusLine, _FerryLine)):
+        return _bus_or_ferry_line_maintenance(game_map, line, current_year)
     base = line.calc_maitnance(current_year)
     route = line.get_route() if hasattr(line, 'get_route') else []
     if route and len(route) >= 2 and game_map is not None:
@@ -1328,6 +1414,41 @@ def calc_line_maintenance_with_off_street_surcharge(
             base = int(round(base * (1.0 + float(OFF_STREET_MAINTENANCE_COST_BONUS_PER_FRACTION) * frac)))
     from game_presets import LINE_MAINTENANCE_COST_MULTIPLIER
     return int(round(base * float(LINE_MAINTENANCE_COST_MULTIPLIER)))
+
+
+def _bus_or_ferry_line_maintenance(game_map, line, current_year: int) -> int:
+    """Yearly upkeep of a bus or ferry line: its vehicles' maintenance (vehicle presets, times
+    VEHICLE_MAINTENANCE_COST_MULTIPLIER), its stops or terminals (BUS_STOP_ /
+    FERRY_TERMINAL_MAINTENANCE_PER_YEAR, inflated) and, for a bus line, track upkeep on its
+    off-street stretches only, charged like a railroad's off-street track."""
+    import math
+    from game_presets import (
+        BUS_STOP_MAINTENANCE_PER_YEAR, FERRY_TERMINAL_MAINTENANCE_PER_YEAR, LINE_MAINTENANCE_COST_MULTIPLIER,
+        OFF_STREET_MAINTENANCE_COST_BONUS_PER_FRACTION, VEHICLE_MAINTENANCE_COST_MULTIPLIER,
+    )
+    from inflation_utils import get_inflation_factor
+    from line import Ferry as _FerryLine
+    is_ferry = isinstance(line, _FerryLine)
+    total = 0.0
+    for vehicle in (getattr(line, 'vehicles', None) or []):
+        try:
+            total += float(vehicle.get_maitnance_costs(current_year) or 0) * float(VEHICLE_MAINTENANCE_COST_MULTIPLIER)
+        except Exception:
+            pass
+    stations = len(line.get_stations()) if hasattr(line, 'get_stations') else 0
+    per_station = FERRY_TERMINAL_MAINTENANCE_PER_YEAR if is_ferry else BUS_STOP_MAINTENANCE_PER_YEAR
+    total += stations * per_station * get_inflation_factor(int(current_year), max_factor=5.5)
+    if not is_ferry:
+        route = line.get_route() if hasattr(line, 'get_route') else []
+        if route and len(route) >= 2 and game_map is not None:
+            frac = _route_off_street_length_fraction(game_map, route, current_year)
+            if frac > 0:
+                length = sum(math.hypot(float(b[0]) - float(a[0]), float(b[1]) - float(a[1]))
+                             for a, b in zip(route, route[1:]))
+                per_unit = 50  # railroad track upkeep per grid unit (Line.calc_maitnance)
+                total += (length * frac * per_unit * (1.0 + float(OFF_STREET_MAINTENANCE_COST_BONUS_PER_FRACTION))
+                          * float(LINE_MAINTENANCE_COST_MULTIPLIER))
+    return int(round(total))
 
 
 def _ai_route_fully_follows_streets(
@@ -1409,6 +1530,7 @@ def _validate_land_line_route_for_build_impl(
     human_cost_previewed: bool = False,
     new_segments: tuple | None = None,
     extension_reversed: bool = False,
+    commuter_rail: bool = False,
 ) -> dict:
     """Shared geometry, street, tile, and land-route checks for create and extend."""
     if is_ferry_line or not route_points or len(route_points) < 2:
@@ -1424,13 +1546,20 @@ def _validate_land_line_route_for_build_impl(
         and _ai_land_straight_limit_applies(game_map)
     ):
         # Street rule for every AI land build, fast path included: OSM polylines, connectors
-        # of at most 10 m, longer off-street segments only as water crossings.
-        from ai_street_router import ai_route_rule_error
-        street_err = ai_route_rule_error(
-            game_map, route_points, current_year,
-            allow_water_crossing=not is_bus_line, for_extension=for_extension,
-            segments=new_segments,
-        )
+        # of at most 10 m, longer off-street segments only as water crossings. Commuter rail may
+        # also run straight between towns (its own rules, see ai_commuter_router).
+        if commuter_rail:
+            from ai_commuter_router import commuter_route_rule_error
+            street_err = commuter_route_rule_error(
+                game_map, route_points, current_year, segments=new_segments,
+            )
+        else:
+            from ai_street_router import ai_route_rule_error
+            street_err = ai_route_rule_error(
+                game_map, route_points, current_year,
+                allow_water_crossing=not is_bus_line, for_extension=for_extension,
+                segments=new_segments,
+            )
         if street_err:
             raise ValueError(street_err)
     if player is not None and getattr(player, 'is_ai', False):
@@ -1464,7 +1593,7 @@ def _validate_land_line_route_for_build_impl(
                 is_bus_line=True, is_ferry_line=False,
                 for_extension=for_extension, skip_osm=skip_osm, for_ai=route_for_ai,
             )
-        elif route_for_ai and not is_ferry_line and _ai_land_straight_limit_applies(game_map):
+        elif route_for_ai and not is_ferry_line and not commuter_rail and _ai_land_straight_limit_applies(game_map):
             majority_err = _ai_route_street_water_requirement_error(
                 game_map, route_points, current_year, skip_osm=True, for_extension=for_extension,
             )
@@ -2350,8 +2479,27 @@ def get_game_params_for_preset(preset_name: str) -> dict:
     }
 
 
-def _merge_company_names(name_a: str, name_b: str) -> str:
-    """Combine two company names into one (e.g. Pennsylvania Railroad + Northern Central -> Penn Central)."""
+def _merge_company_names(name_a: str, name_b: str, taken=()) -> str:
+    """Combine two company names into one (e.g. Pennsylvania Railroad + Northern Central -> Penn Central),
+    never the same as either name or any name in ``taken`` (e.g. AI Two + AI Three -> AI Two-Three)."""
+    name = _combine_company_names(name_a, name_b)
+    a, b = (name_a or '').strip(), (name_b or '').strip()
+    if name.lower() in (a.lower(), b.lower()):
+        words_a, words_b = a.split(), b.split()
+        if len(words_a) > 1 and words_b and words_a[0].lower() == words_b[0].lower():
+            name = f"{a}-{words_b[-1]}"          # AI Two + AI Three -> AI Two-Three
+        else:
+            name = f"{a}-{words_b[-1]}" if words_b else f"{a} Merged"
+    used = {str(t).strip().lower() for t in (taken or ()) if t} | {a.lower(), b.lower()}
+    unique, n = name, 2
+    while unique.lower() in used:
+        unique = f"{name} {n}"
+        n += 1
+    return unique
+
+
+def _combine_company_names(name_a: str, name_b: str) -> str:
+    """First word of the acquirer (shortened) and last word of the target."""
     a = (name_a or '').strip()
     b = (name_b or '').strip()
     if not a:
@@ -2384,7 +2532,9 @@ MAP_DISPLAY_MAX_POPULATION_POINTS = 20000
 # Rides simulated per resident; each sampled ride stands for an equal share of all rides.
 RIDERSHIP_SAMPLED_TRIPS_PER_RESIDENT = 48
 # Yearly rides the model counts per resident between served places (the sample is scaled to this).
-RIDERSHIP_TRIPS_PER_RESIDENT_PER_YEAR = 2.0
+RIDERSHIP_TRIPS_PER_RESIDENT_PER_YEAR = 2.0  # (no longer used to scale riders: see calculate_ridership_for_year)
+# Routes a group of riders tries when lines on its best route are full (then it walks or drives).
+RIDERSHIP_REROUTE_ATTEMPTS = 4
 # Wall-clock limit for one ridership pass; past it the trips simulated so far are used.
 RIDERSHIP_TIME_BUDGET_SEC = 20.0
 
@@ -2452,7 +2602,7 @@ def cap_population_points_for_map_display(
 
 class Operations:    
     def __init__(self, player_names: list[str], map_width: int = 100, map_height: int = 100, starting_money: Optional[int] = None, worker_replenishment_rate: float = 1.0, natural_disaster_frequency: float = 1.0, use_osm: bool = False, map_center_lat: float = None, map_center_lon: float = None, marketplace_years_visible: int = None, map_preset_name: str = None, line_build_speed_multiplier: float = None, marketplace_bulk_discount_percent: float = None, marketplace_bulk_discount_threshold: int = None, marketplace_railcars_per_player_factor: float = None, construction_cost_multiplier: float = None, ai_player_indices: list[int] = None,
-        ai_focus_per_player: dict = None, ai_difficulty_per_player: dict = None, random_ai_spawn_enabled: bool = True, merge_enabled: bool = True, merge_ai_ai_enabled: bool = True, merge_ai_human_enabled: bool = True, merge_human_human_enabled: bool = True, inflation_rate: float = 1.0, random_ai_spawn_interval_years: int = 30, default_ai_difficulty_for_spawns: str = 'hard', ai_min_population: int = 100, ai_route_candidate_count: int = 8, game_seed: int = None, merge_ai_healthy_profit_threshold_pct: float = 25.0, merge_ai_reject_chance_pct: float = 90.0, merge_ai_min_turns_to_live_for_accept: int = 10, merge_ai_min_years_before_consider: int = None, merge_ai_auto_fail_first_n_years: int = None,         war_start_chance_per_year: float = None, war_end_chance_per_year: float = None, war_worker_draft_chance_per_year: float = None, war_new_worker_cost_multiplier: float = None, ruleset_name: str = None, idle_human_benchmark_enabled: bool = False, ai_debug_notifications_enabled: bool = True, ai_specialty_per_player: dict = None):
+        ai_focus_per_player: dict = None, ai_difficulty_per_player: dict = None, random_ai_spawn_enabled: bool = True, merge_enabled: bool = True, merge_ai_ai_enabled: bool = True, merge_ai_human_enabled: bool = True, merge_human_human_enabled: bool = True, inflation_rate: float = 1.0, random_ai_spawn_interval_years: int = 30, default_ai_difficulty_for_spawns: str = 'hard', ai_min_population: int = 100, ai_route_candidate_count: int = 8, game_seed: int = None, merge_ai_healthy_profit_threshold_pct: float = 25.0, merge_ai_reject_chance_pct: float = 90.0, merge_ai_min_turns_to_live_for_accept: int = 10, merge_ai_min_years_before_consider: int = None, merge_ai_auto_fail_first_n_years: int = None,         war_start_chance_per_year: float = None, war_end_chance_per_year: float = None, war_worker_draft_chance_per_year: float = None, war_new_worker_cost_multiplier: float = None, ruleset_name: str = None, idle_human_benchmark_enabled: bool = False, ai_debug_notifications_enabled: bool = True, ai_specialty_per_player: dict = None, defer_cache_warming: bool = False):
         """Create Operations (game logic). Game is playable without qt.py.
         
         map_preset_name: Optional preset id - uses
@@ -2495,12 +2645,15 @@ class Operations:
             if _spec in SPECIALTIES and 0 <= int(_idx) < len(_players) and _players[int(_idx)].is_ai:
                 _players[int(_idx)].ai_line_specialty = _spec
         ensure_specialties(self.game)
+        from ai_specialties import give_starting_fleet
+        for _player in self.game.get_players():
+            give_starting_fleet(self.game, _player)  # vehicles that suit each AI's specialties
         # Warm road index, point-area map, AI road features, and population sort caches at init
         # (avoids multi-second cold loads on first year advance / first AI turn).
-        _warm_preset = map_preset_name or getattr(self.game.get_map(), "map_preset_name", None)
-        if _warm_preset:
-            from map_preset_loader import warm_game_start_year_end_caches
-            warm_game_start_year_end_caches(_warm_preset, self.game.get_map())
+        # The game window defers this (``defer_cache_warming``) to its background AI / year-end
+        # threads (warm_start_caches), so pressing Start Game does not freeze the window.
+        if not defer_cache_warming:
+            self.warm_start_caches()
         self.current_player_index = 0
         self.completed_jobs = []
         self._cached_ridership_data = None
@@ -2553,6 +2706,7 @@ class Operations:
             'war_end_chance_per_year': float(getattr(g, 'war_end_chance_per_year', 0.0)),
             'war_worker_draft_chance_per_year': float(getattr(g, 'war_worker_draft_chance_per_year', 0.0)),
             'war_new_worker_cost_multiplier': float(getattr(g, 'war_new_worker_cost_multiplier', 1.0)),
+            **g.tax_rates(),
         }
 
     def apply_runtime_game_settings(self, settings: dict) -> None:
@@ -2629,6 +2783,15 @@ class Operations:
             g.war_worker_draft_chance_per_year = max(0.0, min(1.0, float(settings['war_worker_draft_chance_per_year'])))
         if 'war_new_worker_cost_multiplier' in settings:
             g.war_new_worker_cost_multiplier = max(1.0, min(3.0, float(settings['war_new_worker_cost_multiplier'])))
+        # Tax rates: poll and property tax multiplier (0-10x); income tax first-year rate, yearly
+        # rise and maximum (0-100%).
+        if 'tax_multiplier' in settings:
+            g.tax_multiplier = max(0.0, min(10.0, float(settings['tax_multiplier'])))
+        for key in ('income_tax_start_rate', 'income_tax_rise_per_year', 'income_tax_max_rate'):
+            if key in settings:
+                setattr(g, key, max(0.0, min(1.0, float(settings[key]))))
+        if 'income_tax_rise_delay_years' in settings:
+            g.income_tax_rise_delay_years = max(0, min(100, int(settings['income_tax_rise_delay_years'])))
     
     def get_players(self) -> list[Player]:
         players = self.game.get_players()
@@ -3028,6 +3191,15 @@ class Operations:
             self.enforce_line_schedule_limits(line)
         return {'line_name': line_name}
 
+    def warm_start_caches(self) -> None:
+        """One-time road, area and population caches used by AI turns and the first year end
+        (multi-second cold loads otherwise). Safe to call again: the map remembers it is done."""
+        game_map = self.game.get_map()
+        preset = getattr(game_map, "map_preset_name", None)
+        if preset:
+            from map_preset_loader import warm_game_start_year_end_caches
+            warm_game_start_year_end_caches(preset, game_map)
+
     def get_player_by_id(self, player_id: int) -> Player:
         for p in self.game.get_players():
             if p.get_player_id() == player_id:
@@ -3142,6 +3314,14 @@ class Operations:
                 f"The entrant opened with ${int(spawned.get('money', 0)):,} in capital and immediate expansion signals.",
                 category="Market",
             )
+        for acq, tgt in (payload.get('rescue_mergers') or []):
+            _add(
+                f"Rescue Takeover: {self.get_player_name(acq)} Absorbs {getattr(tgt, '_rescue_merger_name', self.get_player_name(tgt))}",
+                f"Out of money and refused further loans, the company offered itself to the market leader, "
+                f"which took over its lines, trains and crews (worth about "
+                f"${int(getattr(tgt, '_rescue_merger_value', 0)):,} a year).",
+                category="Corporate",
+            )
         for acq, tgt in (payload.get('ai_ai_merges') or []):
             _add(
                 f"Corporate Move: {self.get_player_name(acq)} Acquires {self.get_player_name(tgt)}",
@@ -3252,7 +3432,7 @@ class Operations:
                             leader_name = self.get_player_name(player)
                             break
             body = (
-                "Fifty transit-board seats and the tiebreaker post were filled after the six-year cycle. "
+                "Fifty National Congress seats and the tiebreaker post were filled after the six-year cycle. "
                 "Hidden lobbying results from the prior term were revealed before ballots were counted."
             )
             if leader_name:
@@ -3261,7 +3441,7 @@ class Operations:
                     f"({leader_inf:.1f} weighted influence)."
                 )
             _add(
-                f"Election {new_year}: Transit Board Seated",
+                f"Election {new_year}: National Congress Seated",
                 body,
                 category="Politics",
             )
@@ -3284,7 +3464,7 @@ class Operations:
             else:
                 seat_idx = int(notif.get('seat_index', 0)) + 1
                 _add(
-                    f"Lobbying: {lobbyist} Flips Board Seat {seat_idx}",
+                    f"Lobbying: {lobbyist} Flips Congress Seat {seat_idx}",
                     f"Seat {seat_idx} moved out of {prev_name}'s column following a paid influence campaign.",
                     category="Politics",
                 )
@@ -3462,6 +3642,12 @@ class Operations:
                         category="Venture",
                     )
 
+    def _scale_line_construction_cost(self, cost: int) -> int:
+        """Construction cost of a line or extension: the global construction multiplier and the
+        line construction multiplier (LINE_CONSTRUCTION_COST_MULTIPLIER)."""
+        from game_presets import LINE_CONSTRUCTION_COST_MULTIPLIER
+        return max(1, int(self._scale_construction_cost(cost) * LINE_CONSTRUCTION_COST_MULTIPLIER))
+
     def _scale_construction_cost(self, cost: int) -> int:
         """Apply global construction cost multiplier (line, extension, station, upgrade, ferry)."""
         from game_presets import CONSTRUCTION_COST_MULTIPLIER
@@ -3482,6 +3668,33 @@ class Operations:
         diff = getattr(player, 'ai_difficulty', None) or 'hard'
         mult = AI_DIFFICULTY_MARKETPLACE_MULTIPLIER.get(diff, 1.0)
         return max(1, int(base_price * mult))
+
+    def get_seat_lobby_success_chance(self, player: Player, amount: int, seat_index: int = None) -> float:
+        """Chance that lobbying a National Congress seat succeeds. An unaffiliated seat (no
+        allegiance) is much easier to win than one held by another company: the same money
+        buys about double the chance (LOBBY_UNAFFILIATED_SEAT_POWER_FACTOR). With no seat
+        chosen, the lobby goes after an unaffiliated seat when there is one."""
+        from game_presets import LOBBY_UNAFFILIATED_SEAT_POWER_FACTOR
+        gov = self.game.get_government()
+        unaffiliated = False
+        if gov is not None:
+            seats = list(getattr(gov, '_seats', []) or [])
+            if seat_index is not None and 0 <= seat_index < len(seats):
+                unaffiliated = seats[seat_index] is None
+            elif seat_index is None:
+                unaffiliated = any(s is None for s in seats)
+        option = 'influence_seat'
+        if amount <= 0:
+            return LOBBY_SUCCESS_MIN_CHANCE
+        power = self.get_lobby_power_factor(option)
+        if unaffiliated:
+            power *= LOBBY_UNAFFILIATED_SEAT_POWER_FACTOR
+        ref = 10000.0 * self.get_lobby_inflation_factor() * power * LOBBY_SUCCESS_REF_COST_MULTIPLIER
+        chance = min(0.95, LOBBY_SUCCESS_MIN_CHANCE + 0.80 * min(1.0, amount / ref))
+        if getattr(player, 'is_ai', False):
+            diff = getattr(player, 'ai_difficulty', None) or 'hard'
+            chance += AI_DIFFICULTY_LOBBY_BONUS.get(diff, 0.0)
+        return min(0.95, max(0.05, chance))
 
     def get_lobby_success_chance_for_player(self, player: Player, amount: int, option_id: str = None) -> float:
         """Return lobby success chance for player. Hard AI gets +10% bonus, easy gets -5%."""
@@ -3516,11 +3729,27 @@ class Operations:
         player.aquire_trainset(trainset)
     
     def acquire_locomotive_for_player(self, player: Player, locomotive: Locomotive):
-        """Add a locomotive to player's inventory (stored separately, can be assembled later)"""
+        """Add a locomotive to player's inventory (stored separately, can be assembled later).
+        A self-contained unit (streetcar, EMU, DMU, subway car...) is a trainset by itself, so it
+        becomes one straight away."""
         self._stamp_vehicle_purchase_year(locomotive, self.get_year())
         if not hasattr(player, 'locomotives'):
             player.locomotives = []
         player.locomotives.append(locomotive)
+        self.wrap_self_contained_locomotives(player)
+
+    def wrap_self_contained_locomotives(self, player: Player) -> int:
+        """Turn every spare self-contained unit of ``player`` into its own trainset (no
+        assembling needed). Returns how many were wrapped."""
+        spare = list(getattr(player, 'locomotives', None) or [])
+        units = [loco for loco in spare if not getattr(loco, 'can_have_railcars', True)]
+        for loco in units:
+            player.locomotives.remove(loco)
+            trainset = self.create_trainset(loco, [])
+            if getattr(loco, 'purchase_year', None) is not None and hasattr(trainset, 'purchase_year'):
+                trainset.purchase_year = loco.purchase_year
+            player.aquire_trainset(trainset)
+        return len(units)
     
     def acquire_railcar_for_player(self, player: Player, railcar: Railcar):
         """Add a railcar to player's inventory (stored separately, can be assembled later)"""
@@ -3726,8 +3955,14 @@ class Operations:
         total_capacity_per_trip: int,
         current_year: int = None,
     ) -> int:
-        """Cap ridership separately in each timetable period by that period's trip capacity."""
-        from game_presets import SCHEDULE_PERIOD_YEAR_FRACTIONS, SCHEDULE_PERIODS
+        """Riders a line can carry: only the year's peak limits it.
+
+        The peak's riders (the year's riders x ridership_period_share('peak')), each counted
+        RIDERSHIP_CAPACITY_RIDER_MULTIPLIER times, must fit in the peak trips x seats per trip.
+        If they do not, the line carries that fraction of its riders."""
+        from game_presets import (
+            CAPACITY_PERIOD, RIDERSHIP_CAPACITY_RIDER_MULTIPLIER, SCHEDULE_PERIODS, ridership_period_share,
+        )
 
         passengers_per_year = int(passengers_per_year or 0)
         if passengers_per_year <= 0 or total_capacity_per_trip <= 0:
@@ -3737,12 +3972,13 @@ class Operations:
         )
         if not any(trips_by_period.get(period, 0) for period in SCHEDULE_PERIODS):
             return 0
-        served = 0
-        for period in SCHEDULE_PERIODS:
-            period_demand = passengers_per_year * SCHEDULE_PERIOD_YEAR_FRACTIONS[period]
-            period_capacity = trips_by_period[period] * total_capacity_per_trip
-            served += min(period_demand, period_capacity)
-        return int(served)
+        share_year = int(current_year) if current_year is not None else int(self.get_year())
+        peak_load = (passengers_per_year * ridership_period_share(CAPACITY_PERIOD, share_year)
+                     * RIDERSHIP_CAPACITY_RIDER_MULTIPLIER)
+        peak_capacity = trips_by_period.get(CAPACITY_PERIOD, 0) * total_capacity_per_trip
+        if peak_load <= peak_capacity:
+            return passengers_per_year
+        return int(passengers_per_year * peak_capacity / peak_load)
 
     def _estimate_line_ridership_for_schedule(self, line: Line, year: int) -> int:
         """Ridership input for AI schedule profit estimates (cached sim, prior year, or floor)."""
@@ -3812,7 +4048,7 @@ class Operations:
         quality_multiplier = 1.0 + ((float(getattr(line, 'quality', 1.0) or 1.0) - 1.0) * 0.2)
         sy = self.get_timeline_start_year()
         ey = self.get_timeline_end_year()
-        _, max_acceptable_fare = get_nominal_fare_cap(int(year), start_year=sy, end_year=ey)
+        max_acceptable_fare = self.get_line_max_acceptable_fare(line, int(year))
         effective_fare = min(float(getattr(line, 'fare', 0) or 0), max_acceptable_fare)
         return float(served) * effective_fare * quality_multiplier
 
@@ -3865,8 +4101,11 @@ class Operations:
         """Fare revenue at full service for a given fleet and a fixed yearly demand.
 
         ``vehicles`` replaces the line's fleet for the estimate (to price adding or removing
-        a trainset); ``demand`` holds ridership constant so two fleets are compared fairly.
+        a trainset); ``demand`` is the line's ridership at its current service. Riders care how
+        often trains come in each period (schedule_frequency_factor), so with a different fleet the demand is
+        scaled by the change in that factor between the current timetable and full service.
         """
+        from game_presets import schedule_frequency_factor
         from inflation_utils import get_nominal_fare_cap
 
         if line is None:
@@ -3874,6 +4113,10 @@ class Operations:
         year = int(self.get_year() if year is None else year)
         saved_vehicles = line.vehicles
         saved_schedule = dict(getattr(line, 'schedule', {}) or {})
+        base_factor = schedule_frequency_factor(saved_schedule, year)
+        if base_factor <= 0 and getattr(line, 'vehicles', None):
+            # No timetable yet: compare with the current fleet at full service.
+            base_factor = schedule_frequency_factor(self.line_full_service_schedule(line), year)
         try:
             if vehicles is not None:
                 line.vehicles = list(vehicles)
@@ -3885,6 +4128,8 @@ class Operations:
             if demand is None:
                 demand = self._estimate_line_ridership_for_schedule(line, year)
             line.schedule = self.line_full_service_schedule(line)
+            if base_factor > 0:
+                demand = int(demand or 0) * schedule_frequency_factor(line.schedule, year) / base_factor
             served = self.passengers_served_from_ridership_and_schedule(
                 line, int(demand or 0), self._line_fastest_trainset_speed(line), capacity, current_year=year,
             )
@@ -3897,6 +4142,7 @@ class Operations:
         _, max_fare = get_nominal_fare_cap(
             year, start_year=self.get_timeline_start_year(), end_year=self.get_timeline_end_year(),
         )
+        max_fare = self.get_line_max_acceptable_fare(line, year)
         fare = min(float(getattr(line, 'fare', 0) or 0), max_fare)
         return float(served) * fare * quality_multiplier
 
@@ -3948,6 +4194,18 @@ class Operations:
             if result.get('changed'):
                 results[line_name] = result['changed']
         return results
+
+    def get_line_peak_capacity(self, line: Line) -> int:
+        """Seats the line offers in the year's peak (peak trips x seats per trip): the only
+        capacity riders are checked against."""
+        from game_presets import CAPACITY_PERIOD
+        vehicles = self.get_line_vehicles(line)
+        seats = sum(int(v.get_capacity() or 0) for v in vehicles if v and hasattr(v, 'get_capacity'))
+        speed = self._line_fastest_trainset_speed(line)
+        if seats <= 0 or not speed or speed <= 0:
+            return 0
+        trips = self.get_line_scheduled_trips_by_period(line, speed)
+        return int(trips.get(CAPACITY_PERIOD, 0) or 0) * seats
 
     def get_line_annual_capacity(self, line: Line, schedule: dict = None) -> int:
         """Maximum passengers per year from schedule and assigned trainsets."""
@@ -4755,6 +5013,17 @@ class Operations:
             max_factor=max_factor,
         )
 
+    def get_line_max_acceptable_fare(self, line, year: int = None) -> float:
+        """Highest fare riders accept on this line this year: the year's fare cap times the
+        long-distance multiplier for the line's length (game_presets.long_distance_fare_multiplier)."""
+        from game_presets import long_distance_fare_multiplier
+        _, cap = self.get_nominal_fare_cap(year)
+        try:
+            miles = float(line.route_length_miles()) if hasattr(line, 'route_length_miles') else 0.0
+        except Exception:
+            miles = 0.0
+        return float(cap) * long_distance_fare_multiplier(miles)
+
     def get_nominal_fare_cap(self, year: int = None) -> tuple[float, float]:
         from inflation_utils import get_nominal_fare_cap
         y = int(self.get_year() if year is None else year)
@@ -4826,14 +5095,18 @@ class Operations:
             trainset_maintenance = int(trainset_maintenance * factor)
             line_maintenance = int(line_maintenance * factor)
         
-        poll_tax, property_tax, income_tax = self.game.calc_taxes(player, current_year, player_profit)
         worker_costs, is_on_strike = self.game.calc_worker_costs(player, current_year)
-        
+        poll_tax, property_tax, income_tax = self.game.calc_taxes(player, current_year, player_profit)
+
         grants = laws.get('grants', {})
         is_favored = grants.get(player_id, 0) > 0
-        government_grant = self._compute_transit_subsidy(player, current_year, is_favored)
-        
-        total_deductions = trainset_maintenance + resource_charge + line_maintenance + poll_tax + property_tax + income_tax + worker_costs
+
+        total_deductions = (trainset_maintenance + resource_charge + line_maintenance + poll_tax + property_tax
+                            + income_tax + worker_costs)
+        # No grant for a company whose cash flow is positive without it.
+        government_grant = 0
+        if player_profit - total_deductions <= 0:
+            government_grant = self._compute_transit_subsidy(player, current_year, is_favored)
         net = player_profit - total_deductions + government_grant
         balance_before = player.get_money()
         
@@ -4843,6 +5116,9 @@ class Operations:
                 self.add_player_money(player, net, reason='Year-end finances')
             elif net < 0:
                 self.deduct_player_money(player, -net, reason='Year-end finances')
+        # Remembered for help to struggling companies (grants, lenders): see losing_ai_aid_boost.
+        player.last_year_net = int(net)
+        player.last_year_costs = int(total_deductions)
         
         return {
             'profit': player_profit,
@@ -4859,6 +5135,54 @@ class Operations:
             'is_on_strike': is_on_strike
         }
     
+    def _calc_taxes_read_only(self, player, year: int, player_profit: int) -> tuple:
+        """Game.calc_taxes for forecasts: a one-time lobby tax break is used up only by the real
+        year end, never by a forecast or a Finance tab view."""
+        game = self.game
+        saved = {k: game.__dict__[k] for k in ('_lobby_tax_break_player', '_lobby_tax_break_year') if k in game.__dict__}
+        try:
+            return game.calc_taxes(player, int(year), player_profit)
+        finally:
+            game.__dict__.update(saved)
+
+    def losing_ai_aid_boost(self, player) -> float:
+        """How much more likely help is for an AI company that lost money last year: 1.2 for a
+        small loss up to 1.4 when its losses match its costs (LOSING_AI_AID_BOOST_MIN/MAX); 1.0
+        for everyone else."""
+        from game_presets import LOSING_AI_AID_BOOST_MAX, LOSING_AI_AID_BOOST_MIN
+        if not getattr(player, 'is_ai', False):
+            return 1.0
+        net = int(getattr(player, 'last_year_net', 0) or 0)
+        if net >= 0:
+            return 1.0
+        costs = max(1, int(getattr(player, 'last_year_costs', 0) or 0))
+        severity = min(1.0, -net / float(costs))
+        return LOSING_AI_AID_BOOST_MIN + (LOSING_AI_AID_BOOST_MAX - LOSING_AI_AID_BOOST_MIN) * severity
+
+    def _grant_relief_to_struggling_companies(self, laws: dict, year: int) -> None:
+        """Companies the government does not favour still get its grant with
+        GOVERNMENT_RELIEF_GRANT_CHANCE a year (EARLY_GRANT_CHANCE_MULTIPLIER times that in the
+        game's first EARLY_GRANT_YEARS years); an AI company that is losing money is 20-40% more
+        likely to (losing_ai_aid_boost)."""
+        import random
+        from game_presets import EARLY_GRANT_CHANCE_MULTIPLIER, EARLY_GRANT_YEARS, GOVERNMENT_RELIEF_GRANT_CHANCE
+        if not isinstance(laws, dict):
+            return
+        grants = laws.setdefault('grants', {})
+        base_grant = 2000 + (int(year) - 1830) // 10 * 500
+        for player in self.get_players():
+            if self.is_player_eliminated(player):
+                continue
+            pid = self.get_player_id(player)
+            if grants.get(pid, 0) > 0:
+                continue
+            if int(getattr(player, 'last_year_net', 0) or 0) > 0:
+                continue  # no grants for cash-flow-positive companies
+            early = EARLY_GRANT_CHANCE_MULTIPLIER if int(year) - self.get_timeline_start_year() < EARLY_GRANT_YEARS else 1.0
+            chance = min(1.0, GOVERNMENT_RELIEF_GRANT_CHANCE * early * self.losing_ai_aid_boost(player))
+            if random.random() < chance:
+                grants[pid] = base_grant
+
     def _get_player_transit_km_and_stations(self, player) -> tuple:
         """Return (total_route_km, total_open_stations) for this player. Used for transit subsidy.
         total_route_km is sum of segment lengths (grid units, ~1 unit ≈ 1 km)."""
@@ -4890,7 +5214,8 @@ class Operations:
             return 0
         per_km = 80 + (current_year - 1830) // 10 * 10
         per_station = 40 + (current_year - 1830) // 10 * 5
-        return int(total_km * per_km + num_stations * per_station)
+        from game_presets import GRANT_SIZE_MULTIPLIER
+        return int((total_km * per_km + num_stations * per_station) * GRANT_SIZE_MULTIPLIER)
     
     def estimate_annual_costs_for_player(self, player, next_year: int, extra_workers_estimate: int = 2) -> int:
         """Estimate next year's total costs (taxes, maintenance, workers) without side effects.
@@ -4898,8 +5223,6 @@ class Operations:
         game = self.game
         current_year = int(next_year) - 1
         player_profit = self.calc_player_profit(player, current_year) if hasattr(self, 'calc_player_profit') else 0
-        poll_tax, property_tax, income_tax = game.calc_taxes(player, next_year, player_profit)
-        taxes = poll_tax + property_tax + income_tax
         line_maint = game.calc_maitnance_by_player(player) or 0
         trainset_maint = game.calc_trainset_maintenance(player) or 0
         resource = game.calc_resource_costs(player, next_year) or 0
@@ -4910,13 +5233,17 @@ class Operations:
             if rental:
                 worker_costs += rental.get_yearly_cost(next_year)
         worker_costs += extra_workers_estimate * 600
+        poll_tax, property_tax, income_tax = self._calc_taxes_read_only(player, next_year, player_profit)
+        taxes = poll_tax + property_tax + income_tax
         return taxes + line_maint + trainset_maint + resource + worker_costs
 
-    def get_player_financial_summary(self, player, current_year: int):
+    def get_player_financial_summary(self, player, current_year: int, profit_override: int = None):
         """Get financial summary for a player without modifying player state.
-        Returns dict with all financial calculations (for Finance tab and display)."""
+        Returns dict with all financial calculations (for Finance tab and display).
+        ``profit_override``: line profit to use instead of the year-end cached figures."""
         cy = int(current_year)
-        player_profit = self.calc_player_profit_for_financial_summary(player, cy)
+        player_profit = (self.calc_player_profit_for_financial_summary(player, cy)
+                         if profit_override is None else int(profit_override))
 
         trainset_maintenance = self.calc_player_trainset_maintenance_for_year(player, cy)
         resource_charge = self.game.calc_resource_costs(player, cy)
@@ -4930,15 +5257,19 @@ class Operations:
             trainset_maintenance = int(trainset_maintenance * factor)
             line_maintenance = int(line_maintenance * factor)
 
-        poll_tax, property_tax, income_tax = self.game.calc_taxes(player, cy, player_profit)
         # A summary only reads costs: advancing workers here re-rolled their demands and could
         # start strikes mid-year, without the warning a strike always gets first.
         worker_costs, is_on_strike = self.game.calc_worker_costs(player, cy, advance=False)
+        poll_tax, property_tax, income_tax = self._calc_taxes_read_only(player, cy, player_profit)
 
-        total_deductions = trainset_maintenance + resource_charge + line_maintenance + poll_tax + property_tax + income_tax + worker_costs
+        total_deductions = (trainset_maintenance + resource_charge + line_maintenance + poll_tax + property_tax
+                            + income_tax + worker_costs)
         grants = laws.get('grants', {})
         is_favored = grants.get(player_id, 0) > 0
-        government_grant = self._compute_transit_subsidy(player, cy, is_favored)
+        # No grant for a company whose cash flow is positive without it.
+        government_grant = 0
+        if player_profit - total_deductions <= 0:
+            government_grant = self._compute_transit_subsidy(player, cy, is_favored)
         net = player_profit - total_deductions + government_grant
         
         return {
@@ -4956,6 +5287,102 @@ class Operations:
             'is_on_strike': is_on_strike
         }
     
+    def forecast_player_line_profit(self, player, years_ahead: int = 1) -> int:
+        """Expected line profit the company will be credited at the end of the year ``years_ahead``
+        - 1 from now (1: this year, 2: next year), from today's network.
+
+        A year's lines are settled at its end with the following year's population and fare
+        ceiling, so riders come from the ridership on today's network (current fares, schedules,
+        vehicles and lines) scaled by the map's population growth to that year, and each line's
+        fare counts up to what riders will accept that year (longer lines more). Capacity,
+        quality and events apply as at the real year end."""
+        year_now = int(self.get_year())
+        settle_year = year_now + int(years_ahead)
+        scaled = self._forecast_ridership(int(years_ahead))
+        lines = self.game.get_map().get_lines_by_name()
+        total = 0
+        for line_name in player.get_line_names():
+            line = lines.get(line_name)
+            if line is None:
+                continue
+            saved = {k: line.__dict__[k] for k in ('profit', '_cached_ridership', '_cached_ridership_year')
+                     if k in line.__dict__}
+            try:
+                total += int(self.calculate_line_profit_with_ridership(line, settle_year, scaled) or 0)
+            except Exception:
+                pass
+            finally:
+                for k in ('profit', '_cached_ridership', '_cached_ridership_year'):
+                    if k in saved:
+                        line.__dict__[k] = saved[k]
+                    else:
+                        line.__dict__.pop(k, None)
+        return int(total)
+
+    def _forecast_ridership(self, years_ahead: int) -> dict:
+        """Riders per line at the end of the year ``years_ahead`` - 1 from now, on today's network:
+        the map's population is grown exactly as the coming year end(s) will grow it (stations
+        draw extra growth), the ridership computed on that, and everything put back. Cached
+        until the network changes (invalidate_ridership_cache)."""
+        import random as _random
+        cache = self.__dict__.setdefault('_forecast_ridership_cache', {})
+        key = (int(self.get_year()), int(years_ahead))
+        if key in cache:
+            return cache[key]
+        gm = self.game.get_map()
+        year_now = int(self.get_year())
+        saved_pop = dict(gm.population)
+        saved_attrs = {k: gm.__dict__[k] for k in ('_special_location_shares', '_special_locations_year')
+                       if k in gm.__dict__}
+        if '_special_location_shares' in saved_attrs:
+            saved_attrs['_special_location_shares'] = dict(saved_attrs['_special_location_shares'] or {})
+        saved_turned = dict(getattr(self, 'last_turned_away_riders', {}) or {})
+        saved_sample = getattr(self, 'last_ridership_sample_size', None)
+        rng_state = _random.getstate()
+        try:
+            _random.seed((int(getattr(self.game, '_ai_rng_seed', 0) or 0) * 31 + year_now) & 0xFFFFFFFF)
+            settle_year = year_now
+            for k in range(1, int(years_ahead) + 1):
+                settle_year = year_now + k
+                effects = self.game.event_system.get_combined_effects(settle_year) if getattr(
+                    self.game, 'event_system', None) else {}
+                gm.update_population_over_time(
+                    settle_year, -float(effects.get('population_reduction', 0.0) or 0.0),
+                    area_population_changes=effects.get('area_population_changes') or {},
+                )
+            riders = dict(self.calculate_ridership_for_year(settle_year) or {})
+        except Exception as e:
+            print(f"Ridership forecast failed: {e}")
+            riders = {}
+        finally:
+            gm.population = saved_pop
+            for k in ('_special_location_shares', '_special_locations_year'):
+                if k in saved_attrs:
+                    gm.__dict__[k] = saved_attrs[k]
+                else:
+                    gm.__dict__.pop(k, None)
+            _random.setstate(rng_state)
+            self.last_turned_away_riders = saved_turned
+            if saved_sample is not None:
+                self.last_ridership_sample_size = saved_sample
+        cache[key] = riders
+        return riders
+
+    def get_player_financial_forecast(self, player, years_ahead: int = 1) -> dict:
+        """Finance tab forecast for this year (1) or next year (2): the financial summary of the
+        year being settled with line profit from forecast_player_line_profit, and the loan
+        payments still due then."""
+        year = int(self.get_year()) + int(years_ahead) - 1
+        profit = self.forecast_player_line_profit(player, years_ahead)
+        summary = dict(self.get_player_financial_summary(player, year + 1, profit_override=profit))
+        due = 0
+        for loan in self.get_player_loans(player):
+            payments_left = int(loan.get('years', 0) or 0) - int(loan.get('payments_made', 0) or 0)
+            if payments_left >= int(years_ahead):
+                due += int(loan['payment'])
+        summary['loan_payments'] = due
+        return summary
+
     def process_end_of_year(self, current_year: int):
         """Process end of year operations"""
         self.game.process_end_of_year(current_year)
@@ -4964,6 +5391,28 @@ class Operations:
         """Check engineer availability and unassign trainsets if needed"""
         self.game.check_and_unassign_trainsets_for_engineers(player, current_year)
     
+    def check_last_survivor_winner(self):
+        """When only one company is left of a game that had several, it wins and the game is
+        over (no more companies join). Returns the winner, or None while the game goes on."""
+        winner = getattr(self.game, 'winner', None)
+        if winner is not None:
+            return winner
+        players = self.get_players()
+        if len(players) < 2:
+            return None
+        active = [p for p in players if not self.is_player_eliminated(p)]
+        if len(active) != 1:
+            return None
+        self.game.winner = active[0]
+        self.game.game_over = True
+        return active[0]
+
+    def get_winner(self):
+        return getattr(self.game, 'winner', None)
+
+    def is_game_over(self) -> bool:
+        return bool(getattr(self.game, 'game_over', False))
+
     def check_and_eliminate_player(self, player, balance_before: int = None, net_change: int = None):
         """Eliminate only when final balance after net change is below $0."""
         return self.game.check_and_eliminate_player(
@@ -5177,6 +5626,28 @@ class Operations:
             'player_id': self.get_player_id(player),
         }
 
+    def raise_fares_with_inflation(self, old_year: int, new_year: int) -> None:
+        """Every line's fare rises each year with inflation (the game's inflation from
+        ``old_year`` to ``new_year``). Fares are shown in 5-cent steps, so each line keeps its exact
+        fare and small yearly rises add up; a fare its owner changed starts again from there."""
+        from inflation_utils import get_inflation_factor, round_fare_to_quarter
+        start, end = self.get_timeline_start_year(), self.get_timeline_end_year()
+        before = get_inflation_factor(int(old_year), start_year=start, end_year=end)
+        after = get_inflation_factor(int(new_year), start_year=start, end_year=end)
+        if before <= 0 or after <= before:
+            return
+        ratio = after / before
+        for line in (self.get_map_lines() or {}).values():
+            fare = getattr(line, 'fare', None)
+            if fare is None or float(fare) <= 0:
+                continue
+            exact = line.__dict__.get('_exact_fare')
+            if exact is None or round_fare_to_quarter(exact) != round_fare_to_quarter(fare):
+                exact = float(fare)
+            exact *= ratio
+            line._exact_fare = exact
+            line.fare = round_fare_to_quarter(exact)
+
     def set_line_fare(self, line, fare: float):
         """Set the fare for a line (rounded to nearest $0.25)."""
         from inflation_utils import round_fare_to_quarter
@@ -5368,9 +5839,10 @@ class Operations:
             return 0
         fastest_speed = 0
         for vehicle in line.vehicles:
-            if vehicle and hasattr(vehicle, 'locomotive') and vehicle.locomotive:
-                if vehicle.locomotive.average_speed > fastest_speed:
-                    fastest_speed = vehicle.locomotive.average_speed
+            source = vehicle_speed_source(vehicle)
+            if source is not None:
+                if float(getattr(source, 'average_speed', 0) or 0) > fastest_speed:
+                    fastest_speed = float(getattr(source, 'average_speed', 0) or 0)
         if fastest_speed == 0:
             return 0
         return self.get_line_effective_service_frequency_per_year(line, fastest_speed)
@@ -5831,6 +6303,19 @@ class Operations:
             return {'price': price, 'new_money': player.get_money(), 'item_type': 'locomotive'}
         raise ValueError(f"Unknown item_type: {item_type!r}")
 
+    def player_winning_dominance(self, player) -> float:
+        """0.0-1.0: how far the company leads. 0 at or below its fair share of all active
+        companies' money; 1 when it holds all of it."""
+        active = [p for p in self.get_players() if not self.is_player_eliminated(p)]
+        if len(active) < 2 or player not in active:
+            return 0.0
+        total = sum(max(0, int(self.get_player_money(p))) for p in active)
+        if total <= 0:
+            return 0.0
+        fair = 1.0 / len(active)
+        share = max(0, int(self.get_player_money(player))) / float(total)
+        return max(0.0, min(1.0, (share - fair) / (1.0 - fair)))
+
     def get_player_government_retention_bonus(self, player, prior_year: int) -> float:
         """Return 0.0-1.0: higher = government less likely to change in election year.
         Based on: no worker strikes, paying workers well, not losing lawsuits."""
@@ -5862,7 +6347,23 @@ class Operations:
         if gov:
             # Apply pending seat lobbies (queued during the turn; take effect at end of turn)
             pending = getattr(self.game, '_pending_seat_lobbies', [])
-            for action, seat_idx, player_id in pending:
+            players_by_id = {self.get_player_id(p): p for p in self.get_players()}
+            for entry in pending:
+                action, seat_idx, player_id = entry[0], entry[1], entry[2]
+                amount = entry[3] if len(entry) > 3 else None  # (games saved before chances applied)
+                lobbyist = players_by_id.get(player_id)
+                if amount is not None and lobbyist is not None:
+                    if action == 'tiebreaker':
+                        chance = self.get_lobby_success_chance_for_player(lobbyist, amount, 'influence_tiebreaker')
+                    else:
+                        if seat_idx is None or seat_idx < 0:
+                            # Any seat: the lobby goes after an unaffiliated one first (easier).
+                            seat_idx = gov.pick_seat_to_lobby(player_id)
+                            if seat_idx is None:
+                                continue
+                        chance = self.get_seat_lobby_success_chance(lobbyist, amount, seat_idx)
+                    if random.random() >= chance:
+                        continue  # the money was spent; the seat (or leader) did not move
                 if action == 'tiebreaker':
                     prev_tb = gov._tiebreaker
                     gov.lobby_flip_tiebreaker(player_id)
@@ -5901,14 +6402,28 @@ class Operations:
             for p in self.get_players():
                 if not self.is_player_eliminated(p):
                     retention[self.get_player_id(p)] = self.get_player_government_retention_bonus(p, old_year)
+            # The government leans away from whoever is winning.
+            seat_weights = {}
+            for p in self.get_players():
+                if self.is_player_eliminated(p):
+                    continue
+                pid = self.get_player_id(p)
+                dominance = self.player_winning_dominance(p)
+                if dominance > 0:
+                    from game_presets import GOVERNMENT_WINNER_RETENTION_PENALTY, GOVERNMENT_WINNER_SEAT_WEIGHT_MIN
+                    seat_weights[pid] = 1.0 - (1.0 - GOVERNMENT_WINNER_SEAT_WEIGHT_MIN) * dominance
+                    if pid in retention:
+                        retention[pid] = max(0.0, retention[pid] - GOVERNMENT_WINNER_RETENTION_PENALTY * dominance)
             election_held = bool(
                 gov.hold_election(
                     new_year,
                     player_retention_bonuses=retention,
                     eliminated_player_ids=eliminated_ids,
+                    seat_weights=seat_weights,
                 )
             )
             self.game._government_laws = gov.pass_annual_laws(new_year, eliminated_player_ids=eliminated_ids)
+            self._grant_relief_to_struggling_companies(self.game._government_laws, new_year)
             new_government_laws = []
             random_effects = gov.pass_random_government_laws(new_year, eliminated_player_ids=eliminated_ids)
             if random_effects:
@@ -5927,6 +6442,7 @@ class Operations:
             event_population_change = population_event.change_percent
         self.advance_turn(event_population_change)
         new_year = self.get_year()
+        self.raise_fares_with_inflation(old_year, new_year)
         self.invalidate_ridership_cache()
         natural_disaster = self.event_system_check_and_create_natural_disaster(new_year)
         natural_disaster_info = None
@@ -5955,8 +6471,10 @@ class Operations:
         game_map = self.game.get_map()
         has_stations = hasattr(game_map, 'stations') and game_map.stations and len(game_map.stations) > 0
         map_lines = self.get_map_lines()
+        turned_away = {}
         if has_stations:
             ridership_data = self.get_ridership_data_for_year(new_year)
+            turned_away = dict(getattr(self, 'last_turned_away_riders', {}) or {})
             # Pre-calculate and cache profit for all lines now that ridership is available
             # This ensures get_line_stats and process_player_finances use cache only (no calculations)
             for _line_name, line in map_lines.items():
@@ -6010,6 +6528,16 @@ class Operations:
                         'demanded_multiplier': engineer_rental.demanded_multiplier
                     })
 
+        # Share prices at the year's end: each company's value moved by the economy.
+        try:
+            import stocks
+            stocks.record_year_end(self, old_year, {
+                pf['player']: int(pf['finances'].get('net', 0) or 0) - int(pf['finances'].get('loan_payments', 0) or 0)
+                for pf in player_finances if pf['player'] in self.get_players()
+            })
+        except Exception as e:
+            print(f"Could not record share prices for {old_year}: {e}")
+
         # Before eliminating bankrupt players, allow doomed AIs a last-chance merger so two failing AIs
         # can combine instead of both being eliminated.
         if getattr(self.game, 'merge_enabled', False):
@@ -6023,6 +6551,18 @@ class Operations:
         self._complete_law_drafts(new_year)
 
         # Eliminate only after all year-end money changes (finances, funding, lobby penalties).
+        # An AI company that has just gone broke first tries a rescue loan.
+        from ai import ai_emergency_loan
+        rescue_mergers = []
+        for player in all_players:
+            if getattr(player, 'is_ai', False) and not self.is_player_eliminated(player) \
+                    and int(self.get_player_money(player)) <= 0:
+                ai_emergency_loan(self, player)
+                if int(self.get_player_money(player)) <= 0:
+                    # No loan: offer the company to the winning AI instead of going under.
+                    merged = self.try_ai_rescue_merger(player, new_year)
+                    if merged:
+                        rescue_mergers.append(merged)
         eliminated_players = []
         for player in all_players:
             if not self.is_player_eliminated(player):
@@ -6035,8 +6575,9 @@ class Operations:
         self._replenish_lawyer_supply(new_year)
 
         # Random AI spawn: add new AI every 50-100 years if enabled
+        winner = self.check_last_survivor_winner()  # one company left of several: it has won
         new_ai_spawned = None
-        if getattr(self.game, 'random_ai_spawn_enabled', False):
+        if winner is None and getattr(self.game, 'random_ai_spawn_enabled', False):
             next_spawn = getattr(self.game, '_next_random_ai_spawn_year', None)
             if next_spawn is not None and new_year >= next_spawn:
                 new_ai_spawned = self._try_spawn_random_ai(new_year)
@@ -6081,6 +6622,12 @@ class Operations:
             'government_funding': government_funding,
             'war_events': war_events,
             'eliminated_players': eliminated_players,
+            'winner': winner,
+            'game_over': self.is_game_over(),
+            # {line name: riders its full trains turned away} (they rerouted, walked or drove)
+            'turned_away_riders': turned_away,
+            # [(acquirer, target)] broke AIs taken over by the winning AI instead of going bankrupt
+            'rescue_mergers': rescue_mergers,
         }
         result['news_articles'] = self._generate_news_articles_for_year(new_year, result)
         return result
@@ -6205,7 +6752,8 @@ class Operations:
             # Use Operations wrappers so AI money log records this transfer.
             self.add_player_money(acquirer, cash, reason=f"Merger: acquired cash from {target.get_name()}")
             self.deduct_player_money(target, cash, reason=f"Merger: cash transferred to {acquirer.get_name()}")
-        merged_name = _merge_company_names(acquirer.get_name(), target.get_name())
+        others = [p.get_name() for p in (self.get_players() or []) if p is not acquirer]
+        merged_name = _merge_company_names(acquirer.get_name(), target.get_name(), taken=others)
         acquirer.rename(merged_name)
         target_eliminated_name = target.get_name()
         target_is_human = not target_is_ai
@@ -6218,6 +6766,49 @@ class Operations:
             target.line_names.clear()
             target.trainsets.clear()
         return {'success': True, 'acquirer': acquirer, 'target': target, 'target_name': target_eliminated_name}
+
+    def ai_merger_value_per_year(self, acquirer, target, year: int) -> int:
+        """What the target's network would add to the acquirer's yearly net: its lines' profit
+        last year, less their line maintenance, the target's vehicle maintenance and its workers."""
+        lines = self.get_map_lines()
+        profit = 0
+        line_upkeep = 0
+        for name in target.get_line_names() or []:
+            line = lines.get(name)
+            if line is None:
+                continue
+            try:
+                profit += int(self.get_line_profit_for_year(line, int(year) - 1) or 0)
+            except Exception:
+                profit += int(getattr(line, '_cached_profit', 0) or 0)
+            line_upkeep += int(calc_line_maintenance_with_off_street_surcharge(self.game.get_map(), line, int(year)) or 0)
+        vehicle_upkeep = int(self.game.calc_trainset_maintenance(target) or 0)
+        workers, _strike = self.game.calc_worker_costs(target, int(year), advance=False)
+        return int(profit - line_upkeep - vehicle_upkeep - int(workers or 0))
+
+    def try_ai_rescue_merger(self, target, year: int):
+        """A broke AI company (its rescue loan failed) proposes a merger to the company that becomes
+        last place without it (the poorest AI still playing), which accepts when the target's lines would add to its yearly net
+        (ai_merger_value_per_year > 0). Returns (acquirer, target) when it happens, else None."""
+        if not getattr(target, 'is_ai', False) or self.is_player_eliminated(target):
+            return None
+        rivals = [p for p in self.get_players()
+                  if p is not target and getattr(p, 'is_ai', False) and not self.is_player_eliminated(p)
+                  and int(self.get_player_money(p)) > 0]
+        if not rivals:
+            return None
+        # Offered to the company that is last once this one is gone (the poorest AI still playing).
+        winner = min(rivals, key=lambda p: int(self.get_player_money(p)))
+        value = self.ai_merger_value_per_year(winner, target, year)
+        if value <= 0:
+            return None
+        target_name = self.get_player_name(target)
+        result = self.merge_players(winner, target)
+        if not result.get('success'):
+            return None
+        target._rescue_merger_value = int(value)
+        target._rescue_merger_name = target_name
+        return (winner, target)
 
     def _process_ai_doomed_merges(self) -> list:
         """Before elimination, merge pairs of AIs that are effectively bankrupt.
@@ -6371,8 +6962,13 @@ class Operations:
         map_preset = getattr(self.get_map(), 'map_preset_name', None)
         name = get_transit_company_name(existing_names, map_preset_name=map_preset)
         player_id = max((p.get_player_id() for p in self.get_players()), default=-1) + 1
-        # Late-joining AIs get 50% of starting money
-        starting_money = max(5000, STARTING_MONEY // 2)
+        # A late-joining AI starts with the average money of the companies still playing.
+        others = [p for p in self.get_players()
+                  if not self.is_player_eliminated(p) and not getattr(p, 'is_public_ta', False)]
+        if others:
+            starting_money = max(5000, int(sum(int(self.get_player_money(p)) for p in others) / len(others)))
+        else:
+            starting_money = max(5000, STARTING_MONEY // 2)
         default_diff = getattr(self.game, 'default_ai_difficulty_for_spawns', 'hard')
         new_player = create_single_ai_player(player_id, name, starting_money, ai_difficulty=default_diff)
         from player_colors import next_available_color_index, assign_player_color_index
@@ -6383,8 +6979,9 @@ class Operations:
         except Exception:
             new_player._ai_join_game_year = current_year
         self.game.add_player(new_player)
-        from ai_specialties import assign_specialty
+        from ai_specialties import assign_specialty, give_starting_fleet
         assign_specialty(self.game, new_player)
+        give_starting_fleet(self.game, new_player)
         return {'player': new_player, 'name': name, 'money': starting_money}
 
     def _apply_random_government_law_effects(self, year: int, effects: list[dict]) -> None:
@@ -6613,26 +7210,34 @@ class Operations:
                 if gov._seats[seat_index] == player_id:
                     return {'success': True, 'message': 'That seat was already favorable to you.'}
                 pending = getattr(self.game, '_pending_seat_lobbies', [])
-                pending.append(('seat', seat_index, player_id))
+                pending.append(('seat', seat_index, player_id, int(amount)))
                 self.game._pending_seat_lobbies = pending
-                return {'success': True, 'message': 'Lobby submitted. Takes effect at end of turn; results revealed at next election.'}
+                chance = self.get_seat_lobby_success_chance(player, amount, seat_index)
+                return {'success': True, 'chance': chance, 'message': (
+                    f'Lobby submitted ({chance * 100:.0f}% chance). Decided at the end of the turn; '
+                    'results revealed at the next election.')}
             # Random seat - check if any unfavorable
             unfavorable = [i for i, s in enumerate(gov._seats) if s != player_id]
             if not unfavorable:
                 return {'success': True, 'message': 'All seats already favorable to you.'}
             pending = getattr(self.game, '_pending_seat_lobbies', [])
-            pending.append(('seat', -1, player_id))
+            pending.append(('seat', -1, player_id, int(amount)))
             self.game._pending_seat_lobbies = pending
-            return {'success': True, 'message': 'Lobby submitted. Takes effect at end of turn; results revealed at next election.'}
+            chance = self.get_seat_lobby_success_chance(player, amount, None)
+            return {'success': True, 'chance': chance, 'message': (
+                f'Lobby submitted ({chance * 100:.0f}% chance). Decided at the end of the turn; '
+                'results revealed at the next election.')}
 
         if option_id == 'influence_tiebreaker' and gov:
             player_id = self.get_player_id(player)
             if gov._tiebreaker == player_id:
                 return {'success': True, 'message': 'The tiebreaker was already favorable to you.'}
             pending = getattr(self.game, '_pending_seat_lobbies', [])
-            pending.append(('tiebreaker', None, player_id))
+            pending.append(('tiebreaker', None, player_id, int(amount)))
             self.game._pending_seat_lobbies = pending
-            return {'success': True, 'message': 'Lobby submitted. Takes effect at end of turn; results revealed at next election.'}
+            return {'success': True, 'chance': chance, 'message': (
+                f'Lobby submitted ({chance * 100:.0f}% chance). Decided at the end of the turn; '
+                'results revealed at the next election.')}
 
         if random.random() >= chance:
             return {'success': False, 'message': f'Lobbying failed. Your ${amount} did not sway the government.'}
@@ -6679,7 +7284,10 @@ class Operations:
             return {'success': True, 'message': f'Lobbying succeeded! Area protections delay lawsuit checks against you for {duration} years.'}
 
         if option_id == 'gov_attack':
-            penalty = self.get_government_funding_amount()
+            # The fine scales with what was paid for it (at most the government's yearly funding),
+            # and Game.apply_lobby_effects never takes more than a share of a target's money.
+            from game_presets import GOV_ATTACK_PENALTY_PER_LOBBY_DOLLAR
+            penalty = int(min(self.get_government_funding_amount(), amount * GOV_ATTACK_PENALTY_PER_LOBBY_DOLLAR))
             self.game._lobby_gov_attack_targets = targets
             self.game._lobby_gov_attack_penalty = penalty
             self.game._lobby_gov_attack_year = self.get_year() + 1
@@ -7017,6 +7625,11 @@ class Operations:
         active = [p for p in active if p not in blocked_set]
         if not active:
             return None
+        # No grants for cash-flow-positive companies (judged on last year's results).
+        active = [p for p in active if int(getattr(p, 'last_year_net', 0) or 0) <= 0]
+        if not active:
+            self._government_funding_recipient = None
+            return None
         recipient = self._government_funding_recipient
         if recipient is None or recipient not in active or self.is_player_eliminated(recipient) or recipient in blocked_set:
             recipient = random.choice(active)
@@ -7194,6 +7807,35 @@ class Operations:
             return list(_WATER_SEGMENT_ELEVATIONS), 'above_ground'
         return list(_LAND_SEGMENT_ELEVATIONS), 'street'
 
+    def get_street_level_rejected_segments(self, points: list, *, is_bus_line: bool = False) -> set:
+        """Indices of the route's land segments that do not follow streets, so a street-aligned
+        level (street or above ground) would be rejected there: only underground is allowed."""
+        if not points or len(points) < 2:
+            return set()
+        try:
+            return set(_invalid_street_aligned_segment_indices(
+                [(float(p[0]), float(p[1])) for p in points], self.game.get_map(), self.get_year(),
+                is_bus_line=is_bus_line, elevation_levels=['street'] * (len(points) - 1),
+            ))
+        except Exception:
+            return set()
+
+    def get_route_segment_elevation_options(self, points: list, *, is_bus_line: bool = False) -> list:
+        """(allowed elevations, default) for every segment of a route: only the levels the route
+        validation would accept there. Over open water: above ground or underground; on land off
+        the streets: underground only (street-aligned levels would be rejected)."""
+        off_street = self.get_street_level_rejected_segments(points, is_bus_line=is_bus_line)
+        options = []
+        for i in range(len(points) - 1):
+            choices, default = self.get_segment_elevation_options(points[i], points[i + 1], is_bus_line=is_bus_line)
+            if i in off_street:
+                allowed = [c for c in choices if not _segment_elevation_requires_street_alignment(c)]
+                if allowed:
+                    choices = allowed
+                    default = default if default in allowed else allowed[0]
+            options.append((choices, default))
+        return options
+
     def get_line_creation_elevation_specs(self, points: list) -> list:
         """One elevation spec per segment for a new line."""
         specs = []
@@ -7321,7 +7963,7 @@ class Operations:
             # Calling _validate_ferry_route here blocks the UI for minutes on OSM maps.
             ferry_cost = max(15, int(total_length * FERRY_LENGTH_COST_PER_UNIT * LINE_COST_MULTIPLIER))
             return {
-                'cost': self._scale_construction_cost(ferry_cost),
+                'cost': self._scale_line_construction_cost(ferry_cost),
                 'length': total_length,
                 'points_count': len(points),
                 'elevation_levels': list(elevation_levels)
@@ -7331,7 +7973,7 @@ class Operations:
             # Use the road base cost and apply the bus discount.
             bus_cost = max(15, int(total_length * road_cost_per_unit * 0.5 * LINE_COST_MULTIPLIER))
             return {
-                'cost': self._scale_construction_cost(bus_cost),
+                'cost': self._scale_line_construction_cost(bus_cost),
                 'length': total_length,
                 'points_count': len(points),
                 'elevation_levels': list(elevation_levels)
@@ -7501,7 +8143,7 @@ class Operations:
             total_cost = max(15, int(total_cost * 0.75))
             
             return {
-                'cost': self._scale_construction_cost(total_cost),
+                'cost': self._scale_line_construction_cost(total_cost),
                 'length': total_length,
                 'points_count': len(points),
                 'elevation_levels': list(elevation_levels)
@@ -7534,6 +8176,12 @@ class Operations:
                 raise ValueError(
                     f"Ferry routes must stay within {max_m}m of water. Segment {i + 1} from ({x1:.1f}, {y1:.1f}) to "
                     f"({x2:.1f}, {y2:.1f}) is too far from water."
+                )
+            # Boats sail open water: a ferry may not follow a street, even over water (a bridge).
+            if _ferry_segment_follows_street(game_map, x1, y1, x2, y2, self.get_year()):
+                raise ValueError(
+                    f"Ferry routes cannot follow streets or bridges. Segment {i + 1} from ({x1:.1f}, {y1:.1f}) to "
+                    f"({x2:.1f}, {y2:.1f}) runs along a street."
                 )
 
         return {'success': True}
@@ -7770,50 +8418,52 @@ class Operations:
         if not existing_routes:
             return 1.0
 
-        def _pt_seg_dist(px, py, ax, ay, bx, by):
-            dx = bx - ax
-            dy = by - ay
-            dist_sq = dx * dx + dy * dy
-            if dist_sq < 1e-20:
-                return math.hypot(px - ax, py - ay)
-            t = max(0.0, min(1.0, ((px - ax) * dx + (py - ay) * dy) / dist_sq))
-            nx = ax + t * dx
-            ny = ay + t * dy
-            return math.hypot(px - nx, py - ny)
+        # All sample points against all existing segments at once (numpy): this ran once per
+        # sample per segment in Python, and grew with every line the companies built.
+        import numpy as np
 
-        def _min_dist_to_routes(px, py):
-            best = float('inf')
-            for route in existing_routes:
-                for i in range(len(route) - 1):
-                    a, b = route[i], route[i + 1]
-                    ax = float(a[0]) if isinstance(a, (list, tuple)) else float(getattr(a, 'x', 0))
-                    ay = float(a[1]) if isinstance(a, (list, tuple)) else float(getattr(a, 'y', 0))
-                    bx = float(b[0]) if isinstance(b, (list, tuple)) else float(getattr(b, 'x', 0))
-                    by = float(b[1]) if isinstance(b, (list, tuple)) else float(getattr(b, 'y', 0))
-                    best = min(best, _pt_seg_dist(px, py, ax, ay, bx, by))
-            return best
+        def _xy(p):
+            return ((float(p[0]), float(p[1])) if isinstance(p, (list, tuple))
+                    else (float(getattr(p, 'x', 0)), float(getattr(p, 'y', 0))))
+
+        seg_a, seg_b = [], []
+        for route in existing_routes:
+            pts = [_xy(p) for p in route]
+            seg_a.extend(pts[:-1])
+            seg_b.extend(pts[1:])
+        if not seg_a:
+            return 1.0
+        seg_a = np.array(seg_a)
+        seg_d = np.array(seg_b) - seg_a
+        seg_len_sq = (seg_d ** 2).sum(axis=1)
 
         sample_step = max(0.01, max_d * 0.5)
+        samples, chunks = [], []
         total_len = 0.0
-        parallel_len = 0.0
         for i in range(len(route_points) - 1):
-            a, b = route_points[i], route_points[i + 1]
-            ax = float(a[0]) if isinstance(a, (list, tuple)) else float(getattr(a, 'x', 0))
-            ay = float(a[1]) if isinstance(a, (list, tuple)) else float(getattr(a, 'y', 0))
-            bx = float(b[0]) if isinstance(b, (list, tuple)) else float(getattr(b, 'x', 0))
-            by = float(b[1]) if isinstance(b, (list, tuple)) else float(getattr(b, 'y', 0))
+            (ax, ay), (bx, by) = _xy(route_points[i]), _xy(route_points[i + 1])
             seg_len = math.hypot(bx - ax, by - ay)
             if seg_len <= 0:
                 continue
             total_len += seg_len
             n_samples = max(1, int(math.ceil(seg_len / sample_step)))
-            chunk = seg_len / n_samples
             for j in range(n_samples):
                 t = (j + 0.5) / n_samples
-                px = ax + t * (bx - ax)
-                py = ay + t * (by - ay)
-                if _min_dist_to_routes(px, py) <= max_d:
-                    parallel_len += chunk
+                samples.append((ax + t * (bx - ax), ay + t * (by - ay)))
+                chunks.append(seg_len / n_samples)
+        parallel_len = 0.0
+        if samples:
+            pts = np.array(samples)
+            near = np.zeros(len(pts), dtype=bool)
+            for lo in range(0, len(pts), 256):  # bounded memory: 256 samples x all segments
+                p = pts[lo:lo + 256]
+                rel = p[:, None, :] - seg_a[None, :, :]
+                with np.errstate(divide='ignore', invalid='ignore'):
+                    t = np.where(seg_len_sq > 1e-20, (rel * seg_d[None]).sum(axis=2) / seg_len_sq, 0.0)
+                t = np.clip(t, 0.0, 1.0)
+                gap = rel - t[:, :, None] * seg_d[None]
+                near[lo:lo + 256] = (np.hypot(gap[..., 0], gap[..., 1]) <= max_d).any(axis=1)
+            parallel_len = float(np.array(chunks)[near].sum())
         if total_len <= 0:
             return 1.0
         parallel_fraction = parallel_len / total_len
@@ -7829,9 +8479,18 @@ class Operations:
         route_points: list = None,
         player: Player = None,
     ) -> float:
-        """Conservative annual revenue potential (no construction cost) for endpoint demand vs length."""
+        """Conservative annual revenue potential (no construction cost) for endpoint demand vs length.
+
+        With the planned route known, its riders come from the same trip matrix as the real
+        ridership (ridership_matrix.estimate_planned_route_riders: the people near its stops,
+        split between walking/driving, the existing lines and this one); otherwise from a rough
+        population formula."""
         if route_length <= 0:
             return 0.0
+        if route_points and len(route_points) >= 2:
+            matrix_revenue = self._planned_line_revenue_from_trip_matrix(route_points, int(current_year), player)
+            if matrix_revenue is not None:
+                return matrix_revenue
         p1 = float(max(0, pop1))
         p2 = float(max(0, pop2))
         interior = float(max(0, int(interior_max_pop)))
@@ -7840,6 +8499,9 @@ class Operations:
         if interior > 0:
             prod = max(prod, interior * max(p1, p2, max(1.0, interior * 0.25)))
         connection_value = prod / max(0.1, float(route_length))
+        # Only part of the population makes a trip in a year (as in the real ridership).
+        from game_presets import early_rides_multiplier, trip_making_share
+        connection_value *= trip_making_share(int(current_year)) * early_rides_multiplier(int(current_year))
         sy = self.get_timeline_start_year()
         ey = self.get_timeline_end_year()
         span = max(1, ey - sy)
@@ -7867,6 +8529,37 @@ class Operations:
             comp = self._ai_parallel_corridor_competition_factor(route_points)
             base *= comp
         return float(base)
+
+    def _planned_line_revenue_from_trip_matrix(self, route_points: list, current_year: int, player=None):
+        """Yearly fare revenue of a planned line from the trip matrix (None if it cannot be
+        estimated): its riders at the fare riders accept that year, plus what joining other
+        lines at its ends brings in."""
+        try:
+            import ridership_matrix
+            spacing = None
+            try:
+                import ai as _ai
+                from ai_specialties import stop_spacing_grid
+                spacing = stop_spacing_grid(getattr(_ai, '_AI_TURN_SPECIALTY', None), self.get_map())
+            except Exception:
+                spacing = None
+            from inflation_utils import get_nominal_fare_cap
+            _, fare = get_nominal_fare_cap(int(current_year), start_year=self.get_timeline_start_year(),
+                                           end_year=self.get_timeline_end_year())
+            riders = ridership_matrix.estimate_planned_route_riders(
+                self, route_points, int(current_year), stop_spacing=spacing, fare=float(fare),
+            )
+        except Exception:
+            return None
+        try:
+            em = float(self.game.event_system.get_combined_effects(int(current_year)).get("profit_multiplier", 1.0))
+        except Exception:
+            em = 1.0
+        revenue = float(riders) * float(fare) * min(1.0, em)
+        p0, p1 = route_points[0], route_points[-1]
+        revenue += self._ai_planned_transfer_revenue_at_endpoint(float(p0[0]), float(p0[1]), int(current_year), player)
+        revenue += self._ai_planned_transfer_revenue_at_endpoint(float(p1[0]), float(p1[1]), int(current_year), player)
+        return revenue
 
     @staticmethod
     def _nimby_line_elevation_chance_multiplier(
@@ -7945,7 +8638,7 @@ class Operations:
         first = self.first_bus_year()
         return first is not None and int(self.get_year() if year is None else year) >= first
 
-    def create_line_complete(self, name: str, points: list, player: Player, elevation_levels: list = None, is_ferry_line: bool = False, is_bus_line: bool = False, cost_info: dict = None, use_fast_path: bool = False) -> dict:
+    def create_line_complete(self, name: str, points: list, player: Player, elevation_levels: list = None, is_ferry_line: bool = False, is_bus_line: bool = False, cost_info: dict = None, use_fast_path: bool = False, commuter_rail: bool = False) -> dict:
         """Complete line creation operation. Returns dict with result info.
         
         Args:
@@ -7958,6 +8651,8 @@ class Operations:
             is_bus_line: If True, creates a BusLine instead of a regular Line.
             cost_info: Pre-computed cost (skips calculate_line_cost). Required when use_fast_path=True.
             use_fast_path: Skip water/terrain/road checks and tile pre-cache. For AI only. Requires cost_info.
+            commuter_rail: An AI commuter rail line: it may run straight between towns, checked by
+                ai_commuter_router's rules instead of the street-only rule.
         """
         
         # OPTIMIZATION: Early validation - check inputs first before expensive operations
@@ -8001,6 +8696,7 @@ class Operations:
                 ai_fast=ai_fast, skip_osm=skip_osm_recheck, for_extension=False,
                 elevation_levels=elevation_levels, cost_info=cost_info,
                 use_fast_path=use_fast_path, human_cost_previewed=human_cost_previewed,
+                commuter_rail=bool(commuter_rail and getattr(player, 'is_ai', False) and not is_bus_line),
             )
             if not street_check.get('success'):
                 return {
@@ -8079,6 +8775,10 @@ class Operations:
                 is_ferry_line=is_ferry_line
             )
         base_cost = cost_info['cost']
+        if use_fast_path:
+            # The AI's own estimate does not include the line construction multiplier.
+            from game_presets import LINE_CONSTRUCTION_COST_MULTIPLIER
+            base_cost = int(base_cost * LINE_CONSTRUCTION_COST_MULTIPLIER)
         effective_cost = self.get_effective_cost_for_player(player, base_cost)
         required = len(points) - 1
         elev = (elevation_levels if elevation_levels and len(elevation_levels) >= required else
@@ -8598,7 +9298,7 @@ class Operations:
             # Fast cost preview — full ferry validation runs in extend_line_complete.
             ferry_cost = max(15, int(total_length * FERRY_LENGTH_COST_PER_UNIT * LINE_COST_MULTIPLIER))
             return {
-                'cost': self._scale_construction_cost(ferry_cost),
+                'cost': self._scale_line_construction_cost(ferry_cost),
                 'length': total_length,
                 'points_count': len(additional_points),
                 'elevation_levels': list(elevation_levels),
@@ -8606,7 +9306,7 @@ class Operations:
         if is_bus_line:
             bus_cost = max(15, int(total_length * road_cost_per_unit * 0.5 * LINE_COST_MULTIPLIER))
             return {
-                'cost': self._scale_construction_cost(bus_cost),
+                'cost': self._scale_line_construction_cost(bus_cost),
                 'length': total_length,
                 'points_count': len(additional_points),
                 'elevation_levels': list(elevation_levels),
@@ -8727,7 +9427,7 @@ class Operations:
 
             total_cost = max(15, total_cost)
             return {
-                'cost': self._scale_construction_cost(total_cost),
+                'cost': self._scale_line_construction_cost(total_cost),
                 'length': total_length,
                 'points_count': len(additional_points),
                 'elevation_levels': list(elevation_levels),
@@ -8778,7 +9478,11 @@ class Operations:
         else:
             cost_info = self.calculate_extend_cost(line_name, additional_points, extend_from_end, elevation_levels)
         elevation_levels = list(cost_info['elevation_levels'])  # copy; never mutate caller preview
-        effective_cost = self.get_effective_cost_for_player(player, cost_info['cost'])
+        extend_cost = cost_info['cost']
+        if use_fast_path:
+            from game_presets import LINE_CONSTRUCTION_COST_MULTIPLIER
+            extend_cost = int(extend_cost * LINE_CONSTRUCTION_COST_MULTIPLIER)
+        effective_cost = self.get_effective_cost_for_player(player, extend_cost)
         
         if self.get_player_money(player) < effective_cost:
             raise ValueError(f"Extending costs ${effective_cost} but you have ${self.get_player_money(player)}")
@@ -8850,6 +9554,20 @@ class Operations:
         
         construction_workers = self.get_player_construction_worker_count(player)
         
+        # Build jobs first: an extension that would queue nothing must not be paid for.
+        extension_batches = _batch_polyline_segments_for_build(additional_points, elevation_levels)
+        if not extension_batches and additional_points:
+            # One new point: the job is the single segment joining it to the line's end (it was
+            # paid for and announced, but queued nothing, so it never got built).
+            extension_batches = [{
+                'points': [_normalize_route_point(additional_points[0])],
+                'segment_index': 0,
+                'total_segments': 1,
+                'elevation_levels': list(elevation_levels[:1]) if elevation_levels else None,
+            }]
+        if not extension_batches:
+            raise ValueError("The extension has no new points to build.")
+
         # Deduct money immediately (AI difficulty applies)
         self.deduct_player_money(player, effective_cost, reason='Line extension')
         self.invalidate_ridership_cache()
@@ -8864,7 +9582,7 @@ class Operations:
         
         # Split extension into batched segments for progressive building
         extension_order = self._next_pending_line_extension_order(line_name)
-        batches = _batch_polyline_segments_for_build(additional_points, elevation_levels)
+        batches = extension_batches
         for batch in batches:
             batch_elev = batch.get('elevation_levels')
             segment_elevation = (
@@ -9005,17 +9723,23 @@ class Operations:
         cache = getattr(self, '_route_portions_cache', None)
         if cache is None:
             cache = self._route_portions_cache = {}
-        key = None
-        if route_key is not None:
-            key = (
+        def make_key():
+            return (
                 id(line), line_name, route_key,
                 tuple(id(b) for b in bq),
                 frozenset(getattr(line, '_destroyed_edges', None) or ()),
                 frozenset(getattr(line, '_built_long_edges', None) or ()),
             )
+        key = None
+        if route_key is not None:
+            key = make_key()
             hit = cache.get(key)
             if hit is not None:
                 return [list(portion) for portion in hit]
+        # (Only on a cache miss: this is asked hundreds of thousands of times per AI turn.)
+        self._count_complete_long_edges_as_built(line, line_name, route)
+        if route_key is not None:
+            key = make_key()
         blocked_edges = self._blocked_line_edges_for_line(line_name, line)
         portions = _split_route_into_connected_portions(
             route, blocked_edges=blocked_edges,
@@ -9026,6 +9750,18 @@ class Operations:
                 cache.clear()
             cache[key] = [list(portion) for portion in portions]
         return portions
+
+    def _count_complete_long_edges_as_built(self, line, line_name: str, route: list) -> None:
+        """A line with no construction left in the queue is complete: every long straight edge
+        of its route counts as built (and is remembered), however far apart its points are. Only
+        a line still under construction can have gaps between separately built pieces.
+        """
+        if line is None or not route or not line_name:
+            return
+        for build in self.get_build_queue():
+            if build.get('type') == 'line' and (build.get('data') or {}).get('name') == line_name:
+                return  # still being built: long edges count once their own segment is done
+        _record_built_long_edges(line, route)
 
     def line_is_operationally_split(self, line) -> bool:
         """True when incomplete construction leaves multiple operational route portions."""
@@ -9118,7 +9854,7 @@ class Operations:
 
         if not portion or len(portion) < 2 or not trainset:
             return 0.0
-        loco = getattr(trainset, 'locomotive', None)
+        loco = vehicle_speed_source(trainset)  # (a boat or bus moves at its own speed)
         if not loco:
             return 0.0
         speed = float(getattr(loco, 'average_speed', 0) or 0)
@@ -9390,6 +10126,8 @@ class Operations:
                 return
             damaged = _get_line_destroyed_edges(line)
             pending = self._incomplete_line_edges_for_line(line_name) if not abandoned else set()
+            if not abandoned:
+                self._count_complete_long_edges_as_built(line, line_name, route)
             built_long = getattr(line, '_built_long_edges', None) or set()
             limit = _max_connected_route_edge_length()
 
@@ -10716,6 +11454,13 @@ class Operations:
             self.game.build_queue = bq
         return bq
     
+    @staticmethod
+    def build_needs_construction_workers(build) -> bool:
+        """Stations are put up without construction workers: they finish at the next year end.
+        Every other job (lines, extensions, upgrades, repairs) needs workers to progress."""
+        build_type = build.get('type') if isinstance(build, dict) else build
+        return build_type != 'station'
+
     def process_build_queue(self):
         """Process the build queue, completing builds that are ready
         Construction workers actively work on builds each turn, reducing remaining time.
@@ -10723,6 +11468,7 @@ class Operations:
         Speed: N workers = 1/N time (1 worker = 6 turns, 2 workers = 3 turns, 3 workers = 2 turns)"""
         import math
         completed_builds = []
+        station_builds = []
 
         # Performance: avoid O(n^2) scanning of build_queue to compute assigned workers.
         # Precompute total assigned workers per player once.
@@ -10730,6 +11476,9 @@ class Operations:
         for b in self.game.build_queue:
             p = b.get('player')
             if not p:
+                continue
+            if not self.build_needs_construction_workers(b):
+                b['assigned_workers'] = 0  # (games saved before stations stopped needing workers)
                 continue
             aw = b.get('assigned_workers', 0)
             if aw is None:
@@ -10743,6 +11492,9 @@ class Operations:
         
         for build in self.game.build_queue:
             player = build['player']
+            if not self.build_needs_construction_workers(build):
+                station_builds.append(build)  # no workers needed: decided after the line jobs
+                continue
             # Get assigned workers for this specific build
             # assigned_workers should always be set (0 or more), never None after initialization
             assigned_workers = build.get('assigned_workers', 0)
@@ -10800,6 +11552,9 @@ class Operations:
         # finishing first would be joined to the wrong point of the route. Hold such a job
         # (finished, zero work left) until the pieces before it are done.
         completed_builds = self._hold_out_of_order_route_builds(completed_builds)
+        # Stations finish at the year end without workers, after the line jobs finishing now,
+        # but a stop on a line that is still only queued waits until that line is (partly) built.
+        completed_builds.extend(self._station_builds_ready_to_open(station_builds, completed_builds))
 
         # Complete finished builds
         if completed_builds:
@@ -11042,6 +11797,26 @@ class Operations:
             )
         return None
 
+    def station_build_waiting_for_lines(self, build, finishing_builds=()) -> list:
+        """The lines a queued station is waiting for: queued, not yet on the map, and not finishing
+        with ``finishing_builds``."""
+        map_lines = self.game.get_map().get_lines_by_name()
+        finishing = {(b.get('data') or {}).get('name') for b in finishing_builds if b.get('type') == 'line'}
+        queued = {(b.get('data') or {}).get('name') for b in self.game.build_queue if b.get('type') == 'line'}
+        return [
+            ln for ln in ((build.get('data') or {}).get('line_names') or [])
+            if ln not in map_lines and ln in queued and ln not in finishing
+        ]
+
+    def _station_builds_ready_to_open(self, station_builds: list, finishing_builds: list) -> list:
+        ready = []
+        for build in station_builds:
+            build['work_remaining'] = 0.0
+            build['turns_remaining'] = 1
+            if not self.station_build_waiting_for_lines(build, finishing_builds):
+                ready.append(build)
+        return ready
+
     def _hold_out_of_order_route_builds(self, completed_builds: list) -> list:
         done = {id(b) for b in completed_builds}
         ordered = sorted(
@@ -11158,6 +11933,10 @@ class Operations:
         
         build = self.game.build_queue[build_index]
         player = build['player']
+        if not self.build_needs_construction_workers(build):
+            build['assigned_workers'] = 0
+            build['turns_remaining'] = 1
+            return
         
         # Get total rented construction workers for this player
         total_rented = self.get_player_construction_worker_count(player)
@@ -11292,6 +12071,8 @@ class Operations:
         # Start with 0 assigned workers - will be auto-assigned after adding to queue
         # Calculate initial turns_remaining assuming 0 workers (will be recalculated after auto-assign)
         initial_turns = int(math.ceil(work_remaining))
+        if not self.build_needs_construction_workers(build_type):
+            work_remaining, initial_turns = 0.0, 1  # finished at the next year end, no workers
         
         # Create build entry - initially no workers assigned (will be auto-assigned)
         build_entry = {
@@ -11320,6 +12101,9 @@ class Operations:
         total_assigned = 0
         player_builds = []
         for build in self.game.build_queue:
+            if build['player'] == player and not self.build_needs_construction_workers(build):
+                build['assigned_workers'] = 0
+                continue
             if build['player'] == player:
                 assigned = build.get('assigned_workers', 0) if build.get('assigned_workers') is not None else 0
                 total_assigned += assigned
@@ -11366,6 +12150,9 @@ class Operations:
         # Recompute turns_remaining for each of this player's builds
         for build in self.game.build_queue:
             if build['player'] != player:
+                continue
+            if not self.build_needs_construction_workers(build):
+                build['turns_remaining'] = 1
                 continue
             nw = build.get('assigned_workers', 0) if build.get('assigned_workers') is not None else 0
             wr = build.get('work_remaining', self._calculate_base_work(build))
@@ -11425,7 +12212,7 @@ class Operations:
         return memo[key]
 
     def _calculate_train_route_time(self, start_station, end_station, line, trainset) -> float:
-        if not trainset or not hasattr(trainset, 'locomotive') or not trainset.locomotive:
+        if vehicle_speed_source(trainset) is None:
             return None
 
         line_stations = line.get_stations()
@@ -11483,10 +12270,12 @@ class Operations:
             return (num_stations_between / (total_on_portion - 1)) * full_portion_time
         return full_portion_time
     
-    def find_fastest_route(self, origin: tuple, destination: tuple) -> dict:
+    def find_fastest_route(self, origin: tuple, destination: tuple, excluded_lines=None) -> dict:
         """Find the best route from origin to destination based on time and cost.
         Returns dict with 'method' ('walk', 'train', 'car', 'train_transfer'), 'time' (hours), 
-        'cost' (fare), 'line' (if train), 'transfers' (list of transfer stations if multi-line), etc."""
+        'cost' (fare), 'line' (if train), 'transfers' (list of transfer stations if multi-line), etc.
+        ``excluded_lines``: names of lines not to use (full ones, in the ridership simulation)."""
+        excluded = set(excluded_lines or ())
         current_year = self.game.get_year()
         
         walking_distance = self.calculate_walking_distance(origin, destination)
@@ -11541,14 +12330,18 @@ class Operations:
         all_lines = game_map.get_lines_by_name()
         
         for origin_station, origin_line, origin_walk_dist in origin_stations:
+            if excluded and getattr(origin_line, 'name', None) in excluded:
+                continue
             for dest_station, dest_line, dest_walk_dist in dest_stations:
+                if excluded and getattr(dest_line, 'name', None) in excluded:
+                    continue
                 if origin_line is dest_line:
                     line = origin_line
                     fastest_trainset = None
                     fastest_time = None
                     
                     for trainset in line.get_vehicles():
-                        if not trainset or not hasattr(trainset, 'locomotive'):
+                        if vehicle_speed_source(trainset) is None:
                             continue
                         route_time = self.calculate_train_route_time(origin_station, dest_station, line, trainset)
                         if route_time is not None:
@@ -11636,7 +12429,7 @@ class Operations:
             fastest_trainset1 = None
             fastest_time1 = None
             for trainset in origin_line.get_vehicles():
-                if not trainset or not hasattr(trainset, 'locomotive'):
+                if vehicle_speed_source(trainset) is None:
                     continue
                 route_time = self.calculate_train_route_time(origin_station, transfer_station, origin_line, trainset)
                 if route_time is not None:
@@ -11647,7 +12440,7 @@ class Operations:
             fastest_trainset2 = None
             fastest_time2 = None
             for trainset in dest_line.get_vehicles():
-                if not trainset or not hasattr(trainset, 'locomotive'):
+                if vehicle_speed_source(trainset) is None:
                     continue
                 route_time = self.calculate_train_route_time(dest_line_station_at_transfer, dest_station, dest_line, trainset)
                 if route_time is not None:
@@ -11696,6 +12489,9 @@ class Operations:
         """Invalidate cached ridership data (call when year advances or lines change)"""
         self._cached_ridership_data = None
         self._cached_ridership_year = None
+        self.__dict__.pop('_forecast_ridership_cache', None)
+        self.__dict__.pop('_station_times_cache', None)
+        self.__dict__.pop('_planned_estimate_cache', None)
     
     def _ridership_served_points(self, population: dict, max_walk: float = 5.0) -> list:
         """Populated points within walking distance of a line's station (find_stations_near_point).
@@ -11716,9 +12512,46 @@ class Operations:
     def calculate_ridership_for_year(self, current_year: int) -> dict:
         """Riders per line for the year: {line_name: passengers}.
 
-        Each resident makes one trip a year, between two points drawn by population. A trip can only ride a line when both ends are within walking
-        distance of a station, so the simulated sample is drawn among those "served" points
-        and each simulated trip stands for its share of all such trips.
+        Each resident makes one trip a year, to a place picked in proportion to its population.
+        A trip can only ride a line when both ends are within walking distance of a station.
+        Computed from the trip matrix between those points with numpy (ridership_matrix): the
+        expected numbers of the old random-trip simulation, without drawing or routing trips
+        one at a time.
+        """
+        import ridership_matrix
+
+        game_map = self.game.get_map()
+        self.last_turned_away_riders = {}
+        if not getattr(game_map, 'stations', None):
+            return {}
+        population = {pt: pop for pt, pop in game_map.population.items() if pop > 0}
+        if len(population) < 2:
+            return {}
+        served = self._ridership_served_points(population)
+        if len(served) < 2:
+            return {}
+        # Nothing about the network changes during the calculation: station-to-station times and
+        # each station's route portion are computed once.
+        self._sim_route_time_cache = {}
+        self._sim_portion_index_cache = {}
+        self._sim_transfer_pairs_cache = {}
+        try:
+            for line in (game_map.get_lines_by_name() or {}).values():
+                if getattr(line, '_quality_updated_year', None) != current_year:
+                    line.update_quality()
+                    line._quality_updated_year = current_year
+            line_passengers, turned_away = ridership_matrix.calculate(self, current_year, population, served)
+        finally:
+            self._sim_route_time_cache = None
+            self._sim_portion_index_cache = None
+            self._sim_transfer_pairs_cache = None
+        self.last_ridership_sample_size = ridership_sample_size(sum(population.values()))
+        self.last_turned_away_riders = turned_away
+        return line_passengers
+
+    def _calculate_ridership_for_year_sampled(self, current_year: int) -> dict:
+        """The former calculation (random trips routed one by one, within a time budget), kept
+        to check the trip-matrix numbers against.
         """
         import random
         import time
@@ -11777,48 +12610,127 @@ class Operations:
         # counts as drawing the trips one by one, at a cost that does not grow with the number
         # of trips. Origins go in random order so a pass cut short by the time budget is still
         # a fair sample.
-        origin_counts = _multinomial_counts(rng, sample_size, weights)
-        origins = [i for i in range(n) if origin_counts[i] > 0]
-        rng.shuffle(origins)
+        # One simulation per timetable period (peak, off-peak, night). Each period's pass draws that
+        # period's share of the trips (ridership_period_share); riders in it are more likely to take
+        # a line the more often it comes in that period (frequency_ridership_factor). Lines fill up
+        # only at the peak: each simulated peak ride stands for the map's whole population divided
+        # by the rides simulated, counted RIDERSHIP_CAPACITY_RIDER_MULTIPLIER times against the
+        # line's peak seats (peak trips x seats per trip). Riders who do not fit try another route.
+        from game_presets import (
+            CAPACITY_PERIOD, RIDERSHIP_CAPACITY_RIDER_MULTIPLIER, SCHEDULE_PERIODS, frequency_ridership_factor,
+            ridership_period_share,
+        )
+        period_weights = {p: ridership_period_share(p) for p in SCHEDULE_PERIODS}
+        weight_total = sum(period_weights.values()) or 1.0
+        # Only trips with both ends near a station are simulated: they are served_share squared
+        # of everyone's trips (destinations are picked by population over the whole map).
+        served_trips = total_population * served_share * served_share
+        real_per_trip = served_trips / max(1, sample_size) * RIDERSHIP_CAPACITY_RIDER_MULTIPLIER
+        line_capacity = {}
+        for line in (game_map.get_lines_by_name() or {}).values():
+            try:
+                line_capacity[line.name] = float(self.get_line_peak_capacity(line) or 0)
+            except Exception:
+                line_capacity[line.name] = 0.0
+        line_load = {}  # line name -> peak seats taken so far
+        full_lines = set()
+        turned_away = {}  # line name -> simulated riders a full line could not take
+        riders = {}  # line name -> riders among the simulated trips (all periods)
         simulated = 0
-        riders = {}  # line name -> expected riders among the simulated trips
-        for origin_idx in origins:
-            if time.time() - start_time > RIDERSHIP_TIME_BUDGET_SEC:
-                break
-            count = origin_counts[origin_idx]
-            if count < n:
-                destinations = Counter(rng.choices(draw_table, k=count)).items()
-            else:
-                destinations = enumerate(_multinomial_counts(rng, count, weights))
-            origin_cell = served[origin_idx]
-            for dest_idx, trips in destinations:
-                if not trips or dest_idx == origin_idx:
-                    continue  # a trip that goes nowhere rides nothing
-                # People live and work all over a cell, not at its centre: each pair of cells
-                # travels between spots spread across the two cells (walks to stations differ).
-                ox, oy = _CELL_SPREAD_OFFSETS[rng.randrange(len(_CELL_SPREAD_OFFSETS))]
-                dx, dy = _CELL_SPREAD_OFFSETS[rng.randrange(len(_CELL_SPREAD_OFFSETS))]
-                origin = (origin_cell[0] + ox, origin_cell[1] + oy)
-                destination = (served[dest_idx][0] + dx, served[dest_idx][1] + dy)
-                lines_used = route_memo.get((origin, destination))
-                if lines_used is None:
-                    route = self.find_fastest_route(origin, destination)
-                    lines_used = (
-                        tuple(route.get('lines') or ())
-                        if route['method'] in ('train', 'train_transfer') else ()
-                    )
-                    route_memo[(origin, destination)] = lines_used
-                for line in lines_used:
-                    share = min(1.0, max(0.0, 0.5 + (line.quality - 1.0) * 0.15))  # take the train
-                    riders[line.name] = riders.get(line.name, 0.0) + trips * share
-            simulated += count
-            time.sleep(0)  # let the UI thread run (the switch interval does the rest)
+        # The peak first: it is the busiest and the only one limited by capacity.
+        periods = [CAPACITY_PERIOD] + [p for p in SCHEDULE_PERIODS if p != CAPACITY_PERIOD]
+        for period in periods:
+            planned = int(round(sample_size * period_weights[period] / weight_total))
+            if planned <= 0:
+                continue
+            capacity_applies = period == CAPACITY_PERIOD
+            origin_counts = _multinomial_counts(rng, planned, weights)
+            origins = [i for i in range(n) if origin_counts[i] > 0]
+            rng.shuffle(origins)
+            period_riders = {}
+            period_turned = {}
+            period_simulated = 0
+            for origin_idx in origins:
+                if time.time() - start_time > RIDERSHIP_TIME_BUDGET_SEC:
+                    break
+                count = origin_counts[origin_idx]
+                if count < n:
+                    destinations = Counter(rng.choices(draw_table, k=count)).items()
+                else:
+                    destinations = enumerate(_multinomial_counts(rng, count, weights))
+                origin_cell = served[origin_idx]
+                for dest_idx, trips in destinations:
+                    if not trips or dest_idx == origin_idx:
+                        continue  # a trip that goes nowhere rides nothing
+                    # People live and work all over a cell, not at its centre: each pair of cells
+                    # travels between spots spread across the two cells (walks to stations differ).
+                    ox, oy = _CELL_SPREAD_OFFSETS[rng.randrange(len(_CELL_SPREAD_OFFSETS))]
+                    dx, dy = _CELL_SPREAD_OFFSETS[rng.randrange(len(_CELL_SPREAD_OFFSETS))]
+                    origin = (origin_cell[0] + ox, origin_cell[1] + oy)
+                    destination = (served[dest_idx][0] + dx, served[dest_idx][1] + dy)
+                    remaining = float(trips)
+                    # First the route riders would pick anyway (a full line on it turns them away),
+                    # then routes that avoid the full lines.
+                    excluded = frozenset()
+                    for _attempt in range(RIDERSHIP_REROUTE_ATTEMPTS):
+                        memo_key = (origin, destination, excluded)
+                        lines_used = route_memo.get(memo_key)
+                        if lines_used is None:
+                            route = self.find_fastest_route(origin, destination, excluded_lines=excluded)
+                            lines_used = (
+                                tuple(route.get('lines') or ())
+                                if route['method'] in ('train', 'train_transfer') else ()
+                            )
+                            route_memo[memo_key] = lines_used
+                        if not lines_used:
+                            break  # no (more) room on any line: the rest walk or drive
+                        # Take the train: more likely on a better line, and on one that comes
+                        # often in this period.
+                        shares = [
+                            min(1.0, max(0.0, 0.5 + (line.quality - 1.0) * 0.15))
+                            * frequency_ridership_factor((getattr(line, 'schedule', None) or {}).get(period, 0))
+                            for line in lines_used
+                        ]
+                        fit = remaining
+                        if capacity_applies:
+                            for line, share in zip(lines_used, shares):
+                                per_trip = real_per_trip * share
+                                if per_trip > 0:
+                                    room = line_capacity.get(line.name, 0.0) - line_load.get(line.name, 0.0)
+                                    fit = min(fit, max(0.0, room) / per_trip)
+                        for line, share in zip(lines_used, shares):
+                            period_riders[line.name] = period_riders.get(line.name, 0.0) + fit * share
+                            if capacity_applies:
+                                line_load[line.name] = line_load.get(line.name, 0.0) + fit * share * real_per_trip
+                                if line_load[line.name] >= line_capacity.get(line.name, 0.0) - 1e-6:
+                                    full_lines.add(line.name)
+                        if remaining - fit > 1e-9:
+                            # The rest did not fit: count them against the lines that were full.
+                            for line, share in zip(lines_used, shares):
+                                if line.name in full_lines:
+                                    period_turned[line.name] = period_turned.get(line.name, 0.0) + (remaining - fit) * share
+                        remaining -= fit
+                        if remaining <= 1e-9:
+                            break
+                        excluded = frozenset(full_lines | {l.name for l in lines_used if l.name in full_lines})
+                period_simulated += count
+                time.sleep(0)  # let the UI thread run (the switch interval does the rest)
+            # A pass cut short by the time budget stands for all of its period's trips.
+            stretch = planned / max(1, period_simulated) if period_simulated else 0.0
+            for k, v in period_riders.items():
+                riders[k] = riders.get(k, 0.0) + v * stretch
+            for k, v in period_turned.items():
+                turned_away[k] = turned_away.get(k, 0.0) + v * stretch
+            simulated += period_simulated
 
         self.last_ridership_sample_size = simulated  # trips simulated (the time budget may cut it)
-        # Each simulated trip stands for an equal share of the year's trips between served points.
-        trips_between_served_points = total_population * served_share ** 2 * RIDERSHIP_TRIPS_PER_RESIDENT_PER_YEAR
-        scale_factor = trips_between_served_points / max(1, simulated)
+        # Each simulated trip stands for its share of the trips between places near stations.
+        scale_factor = served_trips / max(1, sample_size)
         line_passengers = {k: int(v * scale_factor) for k, v in riders.items() if v > 0}
+        # Riders full trains turned away this year (they took another route, walked or drove).
+        self.last_turned_away_riders = {
+            k: int(v * scale_factor) for k, v in turned_away.items() if int(v * scale_factor) > 0
+        }
 
         self._route_stations_cache = None
         self._sim_route_time_cache = None
@@ -11881,6 +12793,8 @@ class Operations:
         _, max_acceptable_fare = get_nominal_fare_cap(
             int(current_year), start_year=sy, end_year=ey,
         )
+        # Riders on longer lines accept up to 5x the year's cap.
+        max_acceptable_fare = self.get_line_max_acceptable_fare(line, int(current_year))
         effective_fare = min(line.fare, max_acceptable_fare)
         
         # Calculate total capacity across all trainsets
@@ -11898,9 +12812,10 @@ class Operations:
         fastest_trainset = None
         fastest_speed = 0
         for vehicle in line.vehicles:
-            if vehicle and hasattr(vehicle, 'locomotive') and vehicle.locomotive:
-                if vehicle.locomotive.average_speed > fastest_speed:
-                    fastest_speed = vehicle.locomotive.average_speed
+            source = vehicle_speed_source(vehicle)
+            if source is not None:
+                if float(getattr(source, 'average_speed', 0) or 0) > fastest_speed:
+                    fastest_speed = float(getattr(source, 'average_speed', 0) or 0)
                     fastest_trainset = vehicle
         
         if not fastest_trainset:
@@ -11953,6 +12868,25 @@ class Operations:
         line.profit = int(total_profit)
         return line.profit
     
+    def _disaster_top_half_players(self) -> set:
+        """ids of the richer half (rounded up) of the companies still playing."""
+        active = [p for p in self.get_players() if not self.is_player_eliminated(p)]
+        active.sort(key=lambda p: -int(self.get_player_money(p)))
+        return {id(p) for p in active[:(len(active) + 1) // 2]}
+
+    def _disaster_weight(self, owner, top_half: set) -> float:
+        from game_presets import DISASTER_TOP_HALF_TARGET_WEIGHT
+        return float(DISASTER_TOP_HALF_TARGET_WEIGHT) if owner is not None and id(owner) in top_half else 1.0
+
+    def _disaster_maintenance_factor(self, line) -> float:
+        """Maintenance workers on a line keep it in better repair: each makes a disaster
+        DISASTER_MAINTENANCE_WORKER_REDUCTION less likely to hit it, down to
+        DISASTER_MAINTENANCE_MIN_FACTOR of the usual chance."""
+        from game_presets import DISASTER_MAINTENANCE_MIN_FACTOR, DISASTER_MAINTENANCE_WORKER_REDUCTION
+        workers = max(0, int(getattr(line, 'maintenance_workers', 0) or 0))
+        factor = (1.0 - float(DISASTER_MAINTENANCE_WORKER_REDUCTION)) ** workers
+        return max(float(DISASTER_MAINTENANCE_MIN_FACTOR), factor)
+
     def apply_natural_disaster_damage(self, disaster_event, current_year: int):
         """Apply natural disaster damage to infrastructure (lines and stations)
         This method contains all game logic for disaster damage."""
@@ -11977,8 +12911,13 @@ class Operations:
         if all_line_list:
             # Calculate number of lines to damage
             num_lines_to_damage = max(1, int(len(all_line_list) * damage_percent))
-            # Randomly select lines to damage
-            lines_to_damage = random.sample(all_line_list, min(num_lines_to_damage, len(all_line_list)))
+            # Randomly select lines to damage (the richer half of the companies are hit more often)
+            top_half = self._disaster_top_half_players()
+            lines_to_damage = _weighted_sample(
+                all_line_list, min(num_lines_to_damage, len(all_line_list)),
+                lambda ln: (self._disaster_weight(self.get_line_owner(ln), top_half)
+                            * self._disaster_maintenance_factor(ln)),
+            )
             
             for line in lines_to_damage:
                 # Damage line by adding damaged segments back to build queue
@@ -12014,7 +12953,20 @@ class Operations:
         if hasattr(game_map, 'stations') and game_map.stations:
             all_stations = game_map.stations
             num_stations_to_damage = max(1, int(len(all_stations) * damage_percent))
-            stations_to_damage = random.sample(all_stations, min(num_stations_to_damage, len(all_stations)))
+            top_half = self._disaster_top_half_players()
+            lines_by_name = self.get_map_lines()
+
+            def station_owner(st):
+                for ln in (getattr(st, 'line_names', None) or []):
+                    line = lines_by_name.get(ln)
+                    if line is not None:
+                        return self.get_line_owner(line)
+                return None
+
+            stations_to_damage = _weighted_sample(
+                all_stations, min(num_stations_to_damage, len(all_stations)),
+                lambda st: self._disaster_weight(station_owner(st), top_half),
+            )
             
             for station in stations_to_damage:
                 if not hasattr(station, '_disaster_damaged'):

@@ -455,19 +455,38 @@ def population_at_station_site_geographic(
         qlat, qlon = _grid_to_latlon(float(px), float(py), game_map, bounds)
     except Exception:
         return 0
+    # Only cells within ``cap`` metres can count, and grid -> lat/lon is linear: look in the
+    # window of cells that close (with a cell of margin) instead of over the whole map.
+    try:
+        b = _get_bounds(game_map, bounds)
+        w, h = max(1, game_map.width), max(1, game_map.height)
+        lat_rad = math.radians(max(abs(b['min_lat']), abs(b['max_lat'])))
+        m_per_x = abs(b['max_lon'] - b['min_lon']) / w * 111320.0 * max(0.05, math.cos(lat_rad))
+        m_per_y = abs(b['max_lat'] - b['min_lat']) / h * 110540.0
+        reach_x = int(math.ceil(cap / max(1e-6, m_per_x))) + 1
+        reach_y = int(math.ceil(cap / max(1e-6, m_per_y))) + 1
+    except Exception:
+        reach_x = reach_y = None
+    if reach_x is None or (2 * reach_x + 1) * (2 * reach_y + 1) > len(pop_map):
+        cells = pop_map.items()
+    else:
+        cx, cy = int(round(float(px))), int(round(float(py)))
+        cells = (((gx, gy), pop_map[(gx, gy)])
+                 for gx in range(cx - reach_x, cx + reach_x + 1)
+                 for gy in range(cy - reach_y, cy + reach_y + 1) if (gx, gy) in pop_map)
     best = 0
-    for (gx, gy), p in pop_map.items():
+    for (gx, gy), p in cells:
         try:
             pv = int(p or 0)
         except (TypeError, ValueError):
             continue
-        if pv <= 0:
+        if pv <= best:
             continue
         try:
             plat, plon = _grid_to_latlon(float(gx), float(gy), game_map, bounds)
         except Exception:
             continue
-        if _haversine_distance_m(qlat, qlon, plat, plon) <= cap and pv > best:
+        if _haversine_distance_m(qlat, qlon, plat, plon) <= cap:
             best = pv
     return best
 
@@ -1873,6 +1892,46 @@ def _closest_location_on_polyline(
     return best
 
 
+_POLYLINE_ARRAYS: dict = {}  # id(polyline) -> (polyline, starts, deltas, lengths sq, cumulative, bbox)
+
+
+def _polyline_arrays(poly: list):
+    """Numpy form of a road polyline (cached: the same polylines are asked about very often)."""
+    import numpy as np
+    hit = _POLYLINE_ARRAYS.get(id(poly))
+    if hit is not None and hit[0] is poly:
+        return hit
+    pts = np.array([(float(p[0]), float(p[1])) for p in poly], dtype=np.float64)
+    starts = pts[:-1]
+    deltas = pts[1:] - starts
+    len_sq = (deltas ** 2).sum(axis=1)
+    seg_len = np.sqrt(len_sq)
+    cumulative = np.concatenate(([0.0], np.cumsum(seg_len)[:-1]))
+    bbox = (pts[:, 0].min(), pts[:, 1].min(), pts[:, 0].max(), pts[:, 1].max())
+    entry = (poly, starts, deltas, len_sq, cumulative, seg_len, bbox)
+    if len(_POLYLINE_ARRAYS) > 200000:
+        _POLYLINE_ARRAYS.clear()
+    _POLYLINE_ARRAYS[id(poly)] = entry
+    return entry
+
+
+def _closest_location_on_polyline_fast(px: float, py: float, poly: list, max_d: float):
+    """(distance, cumulative arclength) of the closest point on ``poly`` like
+    _closest_location_on_polyline, or None when the polyline's box is farther than max_d."""
+    import numpy as np
+    _poly, starts, deltas, len_sq, cumulative, seg_len, (x0, y0, x1, y1) = _polyline_arrays(poly)
+    if px < x0 - max_d or px > x1 + max_d or py < y0 - max_d or py > y1 + max_d:
+        return None
+    rel_x = px - starts[:, 0]
+    rel_y = py - starts[:, 1]
+    with np.errstate(divide='ignore', invalid='ignore'):
+        t = np.where(len_sq >= 1e-20, (rel_x * deltas[:, 0] + rel_y * deltas[:, 1]) / len_sq, 0.0)
+    t = np.clip(t, 0.0, 1.0)
+    dist = np.hypot(rel_x - t * deltas[:, 0], rel_y - t * deltas[:, 1])
+    i = int(np.argmin(dist))  # first of equal distances, as the loop
+    return float(dist[i]), float(cumulative[i] + t[i] * seg_len[i])
+
+
 def route_segment_is_osm_polyline_edge(
     game_map,
     x1: float,
@@ -1911,10 +1970,13 @@ def route_segment_is_osm_polyline_edge(
     for poly in polylines:
         if len(poly) < 2:
             continue
-        dist_a, arc_a, _si_a, _t_a = _closest_location_on_polyline(ax, ay, poly)
-        dist_b, arc_b, _si_b, _t_b = _closest_location_on_polyline(bx, by, poly)
-        if dist_a > max_d or dist_b > max_d:
+        near_a = _closest_location_on_polyline_fast(ax, ay, poly, max_d)
+        if near_a is None or near_a[0] > max_d:
             continue
+        near_b = _closest_location_on_polyline_fast(bx, by, poly, max_d)
+        if near_b is None or near_b[0] > max_d:
+            continue
+        arc_a, arc_b = near_a[1], near_b[1]
         path_len = abs(arc_b - arc_a)
         if path_len <= 1e-9:
             continue
@@ -1949,7 +2011,7 @@ def is_point_on_road_at_year(x: float, y: float, current_year: int, game_map, bo
             px, py, polylines, max_distance=on_road_max_d,
         ) <= on_road_max_d
     _POINT_ON_ROAD_CACHE[cache_key] = found
-    if len(_POINT_ON_ROAD_CACHE) > 8192:
+    if len(_POINT_ON_ROAD_CACHE) > 200000:
         _POINT_ON_ROAD_CACHE.clear()
     return found
 

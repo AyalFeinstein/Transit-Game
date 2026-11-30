@@ -236,7 +236,8 @@ class Line(RightOfWay):
             return 0.0
 
         round_trip_hours = (2.0 * one_way_hours) + (TERMINAL_TURNAROUND_MINUTES / 60.0)
-        return num_trains / round_trip_hours
+        from game_presets import round_schedule_frequency
+        return round_schedule_frequency(num_trains / round_trip_hours)
 
     def round_trip_hours(self, trainset_avg_speed=30, current_year=1830, time_period='off_peak'):
         """Hours for one full round trip including turnaround."""
@@ -288,8 +289,9 @@ class Line(RightOfWay):
         """Set schedule frequency for a time period.
         Frequency is capped at the physical limit from the assigned trainsets.
         Clearing profit cache ensures next profit calculation uses the new schedule."""
+        from game_presets import normalize_schedule_frequency
         max_frequency = self.get_max_frequency_per_hour(time_period)
-        self.schedule[time_period] = max(0.0, min(float(frequency), max_frequency))
+        self.schedule[time_period] = normalize_schedule_frequency(frequency, max_frequency)
         if hasattr(self, '_cached_profit'):
             delattr(self, '_cached_profit')
         if hasattr(self, '_cached_profit_year'):
@@ -373,7 +375,7 @@ class Line(RightOfWay):
         except:
             pass
         
-        # Calculate max acceptable fare: $2 floor, timeline cap up to $15 (not inflation-scaled).
+        # Calculate max acceptable fare: $0.10 floor, timeline cap up to $15 (not inflation-scaled).
         from inflation_utils import get_nominal_fare_cap
         _, max_acceptable_fare = get_nominal_fare_cap(int(current_year))
         
@@ -682,14 +684,16 @@ class Bus(Line):
             busway_capacity = self.num_busways * TRACK_CAPACITY_TRAINS_PER_HOUR_BASE
         else:
             busway_capacity = 15.0
-        return min(busway_capacity, max_by_buses)
+        from game_presets import round_schedule_frequency
+        return round_schedule_frequency(min(busway_capacity, max_by_buses))
     
     def set_schedule_frequency(self, time_period: str, frequency: float):
         """Set schedule frequency for a time period.
         Frequency is capped at physical feasible limit.
         Clearing profit cache ensures next profit calculation uses the new schedule."""
+        from game_presets import normalize_schedule_frequency
         max_frequency = self.get_max_frequency_per_hour(time_period)
-        self.schedule[time_period] = max(0.0, min(frequency, max_frequency))
+        self.schedule[time_period] = normalize_schedule_frequency(frequency, max_frequency)
         if hasattr(self, '_cached_profit'):
             delattr(self, '_cached_profit')
         if hasattr(self, '_cached_profit_year'):

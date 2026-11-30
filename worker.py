@@ -31,15 +31,16 @@ class WorkerType:
         return int(self.base_salary * inflation_factor * self.salary_multiplier)
 
 # Base yearly salary per worker type (1830 money, before inflation and the salary multiplier).
+# Tripled from 281.25 / 281.25 / 70.3125 / 562.5, raised 20% twice, cut to 3/4, then halved three times.
 BASE_SALARIES = {
-    "Engineer": 281.25,
-    "Construction Worker": 281.25,
-    "Maintenance Worker": 70.3125,
-    "Lawyer": 562.5,
+    "Engineer": 1845.28125,
+    "Construction Worker": 1845.28125,
+    "Maintenance Worker": 461.3203125,
+    "Lawyer": 3690.5625,
 }
 
 ENGINEER = WorkerType("Engineer", base_salary=BASE_SALARIES["Engineer"], description="Required to operate trainsets")
-CONSTRUCTION_WORKER = WorkerType("Construction Worker", base_salary=BASE_SALARIES["Construction Worker"], description="Required to build lines and stations")
+CONSTRUCTION_WORKER = WorkerType("Construction Worker", base_salary=BASE_SALARIES["Construction Worker"], description="Required to build lines (stations need none)")
 MAINTENANCE_WORKER = WorkerType("Maintenance Worker", base_salary=BASE_SALARIES["Maintenance Worker"], description="Improves quality of lines and stations")
 LAWYER = WorkerType("Lawyer", base_salary=BASE_SALARIES["Lawyer"], description="Helps win lawsuits")
 

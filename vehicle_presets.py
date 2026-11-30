@@ -147,8 +147,8 @@ horizon_passenger = Railcar("Siemens Venture Car", 2, 74, maitnance_costs=110, b
 horse_omnibus = Locomotive(name="Horse-Drawn Omnibus", object_id=14, fuel=Food(), miles_per_unit=0.02, top_speed=8, average_speed=5, capacity=20, maitnance_costs=15, year_introduced=1827, can_have_railcars=False, quality=1.0, base_price=150)
 horse_omnibus.year_introduced = 1827
 
-horse_streetcar = Locomotive(name="Horse-Drawn Streetcar", object_id=15, fuel=Food(), miles_per_unit=0.03, top_speed=10, average_speed=6, capacity=30, maitnance_costs=20, year_introduced=1832, can_have_railcars=False, quality=1.2, base_price=180)
-horse_streetcar.year_introduced = 1832
+horse_streetcar = Locomotive(name="Horse-Drawn Streetcar", object_id=15, fuel=Food(), miles_per_unit=0.03, top_speed=10, average_speed=6, capacity=30, maitnance_costs=20, year_introduced=1830, can_have_railcars=False, quality=1.2, base_price=180)
+horse_streetcar.year_introduced = 1830  # available from the start of the game
 
 # Horse-drawn carriage (pre-rail era) - early passenger transport, runs on Food resource
 horse_carriage = Locomotive(name="Horse-Drawn Carriage", object_id=16, fuel=Food(), miles_per_unit=0.015, top_speed=12, average_speed=7, capacity=8, maitnance_costs=10, year_introduced=1800, can_have_railcars=False, quality=0.8, base_price=100)
@@ -157,20 +157,20 @@ horse_carriage.year_introduced = 1800
 """ Ferry Vehicles """
 
 # Early ferry (pre-1830) - basic passenger ferry
-early_ferry = Ferry(name="Early Ferry", object_id=17, fuel=Wood(), miles_per_unit=0.1, top_speed=8, average_speed=5, capacity=100, maitnance_costs=25, year_introduced=1800, quality=1.0, base_price=200)
+early_ferry = Ferry(name="Early Ferry", object_id=17, fuel=Wood(), miles_per_unit=0.1, top_speed=8, average_speed=5, capacity=100, maitnance_costs=75, year_introduced=1800, quality=1.0, base_price=200)
 
 # Steam ferry (1830s-1900s) - steam-powered ferry
-steam_ferry = Ferry(name="Steamboat", object_id=18, fuel=Coal(), miles_per_unit=0.15, top_speed=12, average_speed=8, capacity=200, maitnance_costs=40, year_introduced=1840, quality=1.5, base_price=300)
+steam_ferry = Ferry(name="Steamboat", object_id=18, fuel=Coal(), miles_per_unit=0.15, top_speed=12, average_speed=8, capacity=200, maitnance_costs=120, year_introduced=1840, quality=1.5, base_price=300)
 
 # Modern ferry (1900s+) - diesel/electric powered ferry
-deisel_ferry = Ferry(name="Deisel Ferry", object_id=19, fuel=Oil(), miles_per_unit=0.4, top_speed=20, average_speed=15, capacity=400, maitnance_costs=60, year_introduced=1900, quality=2.5, base_price=400)
+deisel_ferry = Ferry(name="Deisel Ferry", object_id=19, fuel=Oil(), miles_per_unit=0.4, top_speed=20, average_speed=15, capacity=400, maitnance_costs=180, year_introduced=1900, quality=2.5, base_price=400)
 
-gas_ferry = Ferry(name="Gas Ferry", object_id=19, fuel=Oil(), miles_per_unit=0.5, top_speed=30, average_speed=20, capacity=450, maitnance_costs=70, year_introduced=1960, quality=3.5, base_price=600)
+gas_ferry = Ferry(name="Gas Ferry", object_id=19, fuel=Oil(), miles_per_unit=0.5, top_speed=30, average_speed=20, capacity=450, maitnance_costs=210, year_introduced=1960, quality=3.5, base_price=600)
 
-catamaran_ferry = Ferry(name="Large Catamaran", object_id=19, fuel=Oil(), miles_per_unit=0.6, top_speed=40, average_speed=22, capacity=600, maitnance_costs=70, year_introduced=1980, quality=3.5, base_price=600)
+catamaran_ferry = Ferry(name="Large Catamaran", object_id=19, fuel=Oil(), miles_per_unit=0.6, top_speed=40, average_speed=22, capacity=600, maitnance_costs=210, year_introduced=1980, quality=3.5, base_price=600)
 
 # High-speed ferry (1980s+) - fast passenger ferry
-high_speed_ferry = Ferry(name="High-Speed Ferry", object_id=20, fuel=Oil(), miles_per_unit=0.6, top_speed=45, average_speed=25, capacity=300, maitnance_costs=80, year_introduced=1990, quality=5.0, base_price=500)
+high_speed_ferry = Ferry(name="High-Speed Ferry", object_id=20, fuel=Oil(), miles_per_unit=0.6, top_speed=45, average_speed=25, capacity=300, maitnance_costs=240, year_introduced=1990, quality=5.0, base_price=500)
 
 """ Bus Vehicles """
 early_motor_bus = Bus(name="Early Motor Bus", object_id=21, fuel=Gasoline(), miles_per_unit=0.1, top_speed=15, average_speed=10, capacity=25, maitnance_costs=20, year_introduced=1895, quality=1.5, base_price=180)
@@ -188,6 +188,21 @@ hybrid_bus = Bus(name="Hybrid Bus", object_id=26, fuel=Gasoline(), miles_per_uni
 electric_bus = Bus(name="Electric Bus", object_id=27, fuel=Electricity(), miles_per_unit=1.5, top_speed=50, average_speed=28, capacity=90, maitnance_costs=65, year_introduced=2010, quality=4.5, base_price=420)
 
 brt_bus = Bus(name="BRT Bus", object_id=28, fuel=Gasoline(), miles_per_unit=0.4, top_speed=55, average_speed=30, capacity=150, maitnance_costs=70, year_introduced=2010, quality=5.0, base_price=450)
+
+
+def _apply_vehicle_price_multiplier() -> None:
+    """Catalog prices above are times VEHICLE_PRICE_MULTIPLIER (purchase price, resale value
+    and fleet value all follow base_price)."""
+    from game_presets import VEHICLE_PRICE_MULTIPLIER
+    seen = set()
+    for value in list(globals().values()):
+        if isinstance(value, (Locomotive, Railcar, Ferry, Bus)) and id(value) not in seen:
+            seen.add(id(value))
+            if value.base_price is not None:
+                value.base_price = int(round(value.base_price * VEHICLE_PRICE_MULTIPLIER))
+
+
+_apply_vehicle_price_multiplier()
 
 class VehicleRegistry:
     """Dynamic registry that automatically discovers all vehicles from a module"""

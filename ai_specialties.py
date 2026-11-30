@@ -35,7 +35,7 @@ LABELS = {
 # Service types decide stop spacing (see ai._get_ai_station_spacing) and the timetable shape.
 #   commuter      long gaps between stops (heavy rail)
 #   local         medium gaps (in-city rail)
-#   light         very short gaps (trolleys, horse cars)
+#   light         short gaps (trolleys, horse cars), a little shorter than local
 #   express       longer bus gaps
 #   commuter_bus  stops clustered at both ends, long run between the clusters
 PEAK_SERVICE_TYPES = ('commuter', 'commuter_bus')
@@ -49,11 +49,21 @@ COMMUTER_BUS_CLUSTER_SHARE = 0.25
 
 # Once profitable, this share of new lines is still of the company's own specialty.
 OWN_SPECIALTY_SHARE_WHEN_EXPANDED = 0.65
+# Games with fewer AI companies than this give each AI two specialties; it alternates between them.
+SMALL_GAME_AI_COUNT = 4
 
 PROFILES = {
+    # Commuter rail: a few long, high-capacity lines between major population centres (a city
+    # core and a distant city or large suburb), with few stops between them. Distances are in
+    # real miles, converted with the map's scale (see route_length_bounds).
     COMMUTER_RAIL: {
         'mode': 'rail', 'service': 'commuter', 'vehicle': 'heavy',
-        'min_route': 2.5, 'max_route': 12.0, 'top_population_fraction': None,
+        'min_route': None, 'max_route': None,
+        'min_route_miles': 6.0, 'max_route_miles': 25.0,
+        # Endpoints: the most populous 2% of qualifying places (see ai._try_build_commuter_rail_line).
+        'top_population_fraction': 0.02,
+        'stop_spacing_miles': 3.0,
+        'max_lines': 3,
         'extensions_before_new_line': None,
     },
     CITY_RAIL: {
@@ -123,9 +133,16 @@ def map_allowed_specialties(preset_name: Optional[str]) -> tuple:
         listed = get_preset_ai_line_specialties(preset_name)
     except Exception:
         listed = None
-    if not listed:
-        return SPECIALTIES
-    return tuple(s for s in SPECIALTIES if s in listed)
+    allowed = SPECIALTIES if not listed else tuple(s for s in SPECIALTIES if s in listed)
+    # A ferry company needs water to sail on.
+    try:
+        from map_preset_loader import preset_has_water_areas
+        has_water = bool(preset_name) and bool(preset_has_water_areas(preset_name))
+    except Exception:
+        has_water = False
+    if not has_water:
+        allowed = tuple(s for s in allowed if s != FERRY) or allowed
+    return allowed
 
 
 def _game_preset_name(game) -> Optional[str]:
@@ -134,32 +151,57 @@ def _game_preset_name(game) -> Optional[str]:
 
 
 def specialty_of(player) -> Optional[str]:
+    """The company's (first) specialty."""
     spec = getattr(player, 'ai_line_specialty', None)
     return spec if spec in SPECIALTIES else None
 
 
+def specialties_of(player) -> tuple:
+    """All the company's specialties: one, or two in small games (see SMALL_GAME_AI_COUNT)."""
+    first = specialty_of(player)
+    if first is None:
+        return ()
+    second = getattr(player, 'ai_second_line_specialty', None)
+    return (first, second) if second in SPECIALTIES and second != first else (first,)
+
+
+def _ai_player_count(game) -> int:
+    return sum(1 for p in ((game.get_players() if game is not None else []) or []) if getattr(p, 'is_ai', False))
+
+
 def assign_specialty(game, player, rng: random.Random = None) -> Optional[str]:
-    """Give an AI player a specialty its map allows, preferring ones no other AI has yet."""
+    """Give an AI player a specialty its map allows, preferring ones no other AI has yet. In a
+    game with fewer than SMALL_GAME_AI_COUNT AI companies it gets a second, different one."""
     if not getattr(player, 'is_ai', False):
         return None
     allowed = map_allowed_specialties(_game_preset_name(game))
-    current = specialty_of(player)
-    if current in allowed:
-        return current
     if rng is None:
-        seed = int(getattr(game, 'game_seed', 0) or 0) * 7919 + int(getattr(player, 'player_id', 0) or 0)
+        # The game's own seed (random for every new game unless one is chosen), so specialties differ.
+        seed = int(getattr(game, '_ai_rng_seed', 0) or 0) * 7919 + int(getattr(player, 'player_id', 0) or 0)
         rng = random.Random(seed)
     taken = {}
     for other in (game.get_players() if game is not None else []) or []:
         if other is player:
             continue
-        spec = specialty_of(other)
-        if spec:
+        for spec in specialties_of(other):
             taken[spec] = taken.get(spec, 0) + 1
-    fewest = min(taken.get(s, 0) for s in allowed)
-    pool = [s for s in allowed if taken.get(s, 0) == fewest]
-    player.ai_line_specialty = rng.choice(pool)
-    return player.ai_line_specialty
+
+    def pick(exclude=()):
+        options = [s for s in allowed if s not in exclude]
+        if not options:
+            return None
+        fewest = min(taken.get(s, 0) for s in options)
+        return rng.choice([s for s in options if taken.get(s, 0) == fewest])
+
+    if specialty_of(player) not in allowed:
+        player.ai_line_specialty = pick()
+    first = player.ai_line_specialty
+    second = getattr(player, 'ai_second_line_specialty', None)
+    if second is not None and (second not in allowed or second == first):
+        player.ai_second_line_specialty = second = None
+    if second is None and first is not None and _ai_player_count(game) < SMALL_GAME_AI_COUNT:
+        player.ai_second_line_specialty = pick(exclude=(first,))
+    return first
 
 
 def ensure_specialties(game) -> None:
@@ -169,6 +211,48 @@ def ensure_specialties(game) -> None:
     for player in game.get_players() or []:
         if getattr(player, 'is_ai', False):
             assign_specialty(game, player)
+
+
+STARTING_FLEET_SIZE = 3  # vehicles an AI company starts with
+
+
+def _starting_vehicle(specialty: str):
+    """One new starting vehicle suited to a specialty: ('trainset', Trainset) or ('ferry', Ferry)."""
+    import copy
+    from vehicle import Railcar, Trainset
+    import vehicle_presets as vp
+    mode = (PROFILES.get(specialty) or {}).get('mode')
+    if mode == 'ferry':
+        return 'ferry', copy.deepcopy(vp.early_ferry)
+    if mode == 'bus':
+        return 'trainset', Trainset(locomotive=copy.deepcopy(vp.horse_omnibus), cars=[])
+    if specialty == LIGHT_RAIL:
+        return 'trainset', Trainset(locomotive=copy.deepcopy(vp.horse_streetcar), cars=[])
+    earliest_car = vp.get_vehicle_registry().get_earliest_railcar()
+    car = Railcar("Standard Passenger", 0, earliest_car.capacity, earliest_car.maitnance_costs)
+    return 'trainset', Trainset(locomotive=copy.deepcopy(vp.rocket_coal), cars=[car])
+
+
+def give_starting_fleet(game, player) -> None:
+    """Replace a new AI company's starting vehicles with ones suited to its specialties: steam
+    locomotive and coach for commuter and in-city rail, horse-drawn omnibuses for buses,
+    horse-drawn streetcars for light rail, boats for ferries. With two specialties the first gets
+    two of the three vehicles and the second one. Runs once, before the company has any lines."""
+    if not getattr(player, 'is_ai', False) or getattr(player, 'ai_starting_fleet_given', False):
+        return
+    if player.get_line_names():
+        return
+    own = specialties_of(player)
+    if not own:
+        return
+    plan = [own[0]] * (STARTING_FLEET_SIZE - (1 if len(own) > 1 else 0)) + list(own[1:2])
+    trainsets, ferries = [], []
+    for spec in plan:
+        kind, vehicle = _starting_vehicle(spec)
+        (ferries if kind == 'ferry' else trainsets).append(vehicle)
+    player.trainsets = trainsets
+    player.ferries = list(getattr(player, 'ferries', None) or []) + ferries
+    player.ai_starting_fleet_given = True
 
 
 def is_profitable(ops, player) -> bool:
@@ -193,14 +277,31 @@ def is_profitable(ops, player) -> bool:
 
 
 def allowed_specialties(ops, player) -> tuple:
-    """What the company may build now: its own specialty, plus the map's others once profitable."""
-    own = specialty_of(player)
-    if own is None:
-        return ()
-    if is_profitable(ops, player):
-        preset = getattr(ops.get_map(), 'map_preset_name', None)
-        return (own,) + tuple(s for s in map_allowed_specialties(preset) if s != own)
-    return (own,)
+    """What the company may build: only its own specialties, profitable or not (a company with a
+    line-type focus always builds that kind of line)."""
+    return specialties_of(player)
+
+
+def lines_started(ops, player) -> int:
+    """Lines the company owns or has queued (counts which of its specialties comes next)."""
+    names = set(player.get_line_names() or [])
+    try:
+        for build in ops.get_build_queue() or []:
+            if build.get('player') is player and build.get('type') == 'line':
+                name = (build.get('data') or {}).get('name')
+                if name:
+                    names.add(name)
+    except Exception:
+        pass
+    return len(names)
+
+
+def next_own_specialty(ops, player) -> Optional[str]:
+    """The company's specialty for its next line: with two, they take turns line by line."""
+    own = specialties_of(player)
+    if not own:
+        return None
+    return own[lines_started(ops, player) % len(own)]
 
 
 def choose_build_specialty(ops, player, rng: random.Random) -> Optional[str]:
@@ -208,9 +309,11 @@ def choose_build_specialty(ops, player, rng: random.Random) -> Optional[str]:
     allowed = allowed_specialties(ops, player)
     if not allowed:
         return None
-    if len(allowed) == 1 or rng.random() < OWN_SPECIALTY_SHARE_WHEN_EXPANDED:
-        return allowed[0]
-    return rng.choice(allowed[1:])
+    own = specialties_of(player)
+    others = [s for s in allowed if s not in own]
+    if not others or rng.random() < OWN_SPECIALTY_SHARE_WHEN_EXPANDED:
+        return next_own_specialty(ops, player)
+    return rng.choice(others)
 
 
 def build_mode(specialty: Optional[str], buses_available: bool) -> Optional[str]:
@@ -237,9 +340,52 @@ def schedule_shares(service: Optional[str]) -> dict:
     return dict(PEAK_FOCUSED_SCHEDULE if service in PEAK_SERVICE_TYPES else FULL_DAY_SCHEDULE)
 
 
-def route_length_bounds(specialty: Optional[str]) -> tuple:
+def miles_per_grid_unit(game_map) -> float:
+    """Real miles per grid unit on this map (1.0 when the map has no geography)."""
+    preset = getattr(game_map, 'map_preset_name', None) if game_map is not None else None
+    try:
+        from map_preset_loader import get_preset_miles_per_grid_unit
+        value = float(get_preset_miles_per_grid_unit(preset))
+    except Exception:
+        value = 1.0
+    return value if value > 0 else 1.0
+
+
+def route_length_bounds(specialty: Optional[str], game_map=None) -> tuple:
+    """(shortest, longest) line for the specialty in grid units; None where it sets no limit.
+
+    Lengths given in miles follow the map's scale and are kept within the map's size, so a small
+    map can still hold a line."""
     profile = PROFILES.get(specialty or '') or {}
-    return profile.get('min_route'), profile.get('max_route')
+    lo, hi = profile.get('min_route'), profile.get('max_route')
+    lo_mi, hi_mi = profile.get('min_route_miles'), profile.get('max_route_miles')
+    if lo_mi is None and hi_mi is None:
+        return lo, hi
+    mpg = miles_per_grid_unit(game_map)
+    lo = float(lo_mi) / mpg if lo_mi is not None else lo
+    hi = float(hi_mi) / mpg if hi_mi is not None else hi
+    width = float(getattr(game_map, 'width', 0) or 0) if game_map is not None else 0.0
+    height = float(getattr(game_map, 'height', 0) or 0) if game_map is not None else 0.0
+    if width > 0 and height > 0:
+        if lo is not None:
+            lo = min(lo, 0.35 * min(width, height))
+        if hi is not None:
+            hi = min(hi, 0.75 * (width ** 2 + height ** 2) ** 0.5)
+    if lo is not None and hi is not None:
+        hi = max(hi, lo + 1.0)
+    return lo, hi
+
+
+def stop_spacing_grid(specialty: Optional[str], game_map) -> Optional[float]:
+    """Least gap between stops the specialty wants, in grid units (None: no own spacing)."""
+    miles = (PROFILES.get(specialty or '') or {}).get('stop_spacing_miles')
+    return float(miles) / miles_per_grid_unit(game_map) if miles else None
+
+
+def max_lines(specialty: Optional[str]) -> Optional[int]:
+    """Most lines of this specialty a company runs (None: no limit)."""
+    value = (PROFILES.get(specialty or '') or {}).get('max_lines')
+    return int(value) if value else None
 
 
 def _rail_vehicle_class(trainset) -> str:
@@ -280,7 +426,8 @@ def vehicle_score(wanted_class: str, vehicle, price: float) -> float:
         return -price + capacity * 0.5
     match = 10_000 if _rail_vehicle_class(vehicle) == wanted_class else 0
     if wanted_class == 'heavy':
-        return match + capacity * 2 + speed * 2 - price / 50.0
+        # Commuter trains: as many seats as possible, then speed for the long runs.
+        return match + capacity * 4 + speed * 2 - price / 50.0
     if wanted_class == 'light':
         return match - price  # cheap and plentiful
     return match + capacity * 2 - price / 50.0

@@ -4,6 +4,31 @@ from map_preset_loader import load_map_preset, is_map_preset, get_map_bounds, ge
 from map_presets import OSM_SETTINGS  # settings shared by every map
 
 
+
+def population_target_for_year(targets: dict, year: int) -> float:
+    """The map's total population in ``year`` from its milestone targets {year: population}.
+
+    Between two milestones the population changes by the same proportion every year (steady
+    percentage growth), not by the same number of people: a straight line would grow fast right
+    after a milestone and slowly before the next.
+    """
+    years = sorted(targets.keys())
+    if year <= years[0]:
+        return float(targets[years[0]])
+    if year >= years[-1]:
+        return float(targets[years[-1]])
+    y_lo = years[0]
+    for y_hi in years[1:]:
+        if year <= y_hi:
+            lo, hi = float(targets[y_lo]), float(targets[y_hi])
+            t = (year - y_lo) / (y_hi - y_lo)
+            if lo <= 0 or hi <= 0:
+                return lo * (1 - t) + hi * t
+            return lo * (hi / lo) ** t
+        y_lo = y_hi
+    return float(targets[years[-1]])
+
+
 class Map:
     def __init__(self,
                  grid: dict = dict(),
@@ -223,6 +248,14 @@ class Map:
 
         # Points removed in edit mode - never show or use these (persists for session)
         self._deleted_population_points = set()
+        # The map's uninhabited land and special locations (airports, landmark towers...).
+        if self.map_preset_name:
+            try:
+                from special_locations import apply_map_population_features
+                apply_map_population_features(self, int(getattr(self, 'start_year', 1830) or 1830))
+            except Exception as e:
+                import warnings
+                warnings.warn(f"Special locations failed for {self.map_preset_name}: {e}")
 
         # Cache for OSM rights of way
         self._osm_rights_of_way = None
@@ -320,6 +353,34 @@ class Map:
         rate = max(0.0, min(1.0, float(rate)))
         return int(pop * rate)
     
+    def population_settings(self) -> dict:
+        """The map preset's population settings (growth targets...), else the defaults."""
+        pop_settings = get_default_population_settings()
+        if self.map_preset_name:
+            preset = load_map_preset(self.map_preset_name)
+            if preset:
+                for attr in dir(preset):
+                    if attr.endswith('_population_settings') and callable(getattr(preset, attr, None)):
+                        try:
+                            return getattr(preset, attr)()
+                        except Exception:
+                            pass
+        return pop_settings
+
+    def population_growth_factor(self, from_year: int, to_year: int) -> float:
+        """How much the map's total population grows from one year to another (its milestone
+        targets when it has them, else steady growth at its growth rate)."""
+        if int(to_year) == int(from_year):
+            return 1.0
+        settings = self.population_settings()
+        targets = settings.get('population_targets_by_year')
+        if targets:
+            a = population_target_for_year(targets, int(from_year))
+            b = population_target_for_year(targets, int(to_year))
+            return b / a if a > 0 else 1.0
+        rate = float(settings.get('population_growth_rate', 0.02) or 0.0)
+        return (1.0 + rate) ** (int(to_year) - int(from_year))
+
     def update_population_over_time(self, current_year: int, event_population_change: float = 0.0,
                                     area_population_changes: dict = None):
         """Update population levels based on the current year.
@@ -342,6 +403,11 @@ class Map:
                         except Exception:
                             pass
         
+        # Special locations follow their own schedule: out before growth, back in at the end.
+        from special_locations import add_special_location_population, apply_uninhabited_areas, \
+            remove_special_location_population
+        remove_special_location_population(self)
+
         # Base year for population growth
         base_year = pop_settings['base_year']
         years_passed = current_year - base_year
@@ -360,17 +426,7 @@ class Map:
                 # target_curr = interpolated target for current_year
                 # growth_factor = target_curr / target_prev
                 def target_at_year(y):
-                    if y <= years[0]:
-                        return targets[years[0]]
-                    if y >= years[-1]:
-                        return targets[years[-1]]
-                    y_lo = years[0]
-                    for y_hi in years[1:]:
-                        if y <= y_hi:
-                            t = (y - y_lo) / (y_hi - y_lo)
-                            return targets[y_lo] * (1 - t) + targets[y_hi] * t
-                        y_lo = y_hi
-                    return targets[years[-1]]
+                    return population_target_for_year(targets, y)
                 target_prev = target_at_year(current_year - 1)
                 target_curr = target_at_year(current_year)
                 growth_factor = target_curr / target_prev if target_prev > 0 else 1.0
@@ -512,21 +568,7 @@ class Map:
             if pop_settings.get('population_targets_by_year'):
                 targets = pop_settings['population_targets_by_year']
                 years = sorted(targets.keys())
-                if current_year <= years[0]:
-                    target = targets[years[0]]
-                elif current_year >= years[-1]:
-                    target = targets[years[-1]]
-                else:
-                    # Interpolate linearly between surrounding years
-                    y_lo = years[0]
-                    for y_hi in years[1:]:
-                        if current_year <= y_hi:
-                            t = (current_year - y_lo) / (y_hi - y_lo)
-                            target = int(targets[y_lo] * (1 - t) + targets[y_hi] * t)
-                            break
-                        y_lo = y_hi
-                    else:
-                        target = targets[years[-1]]
+                target = int(population_target_for_year(targets, current_year))
                 scale_factor = target / current_total
             elif (self.map_preset_name == DEFAULT_PRESET_NAME or not self.map_preset_name):
                 # Scale by map size: reference 100x75; total proportional to area
@@ -546,6 +588,8 @@ class Map:
                         if max_pop_int is not None:
                             new_val = min(max_pop_int, new_val)
                         self.population[(x, y)] = new_val
+        apply_uninhabited_areas(self)
+        add_special_location_population(self, current_year)
     
     def get_lines_by_name(self):
         return self.lines
