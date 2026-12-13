@@ -8862,6 +8862,7 @@ class MainWindow(QMainWindow):
             QTimer.singleShot(300, self._refresh_after_ai_turns)
             return
         self._refresh_map_overlays()
+        self.update_status_bar()   # (AI lawsuits, fines and purchases change companies' money)
         self.DisplayFinanceTab()
 
     def _ai_turns_running(self) -> bool:
@@ -11054,7 +11055,8 @@ class MainWindow(QMainWindow):
             for dx in range(-2, 3):
                 tx, ty = (cx + dx) % (2 ** zoom), cy + dy
                 if 0 <= ty < (2 ** zoom):
-                    url = f"https://tile.openstreetmap.org/{zoom}/{tx}/{ty}.png"
+                    url = (f"https://server.arcgisonline.com/ArcGIS/rest/services/Canvas/World_Light_Gray_Base/"
+                           f"MapServer/tile/{zoom}/{ty}/{tx}")   # (no POI symbols)
                     tiles.append(f'<img src="{url}" width="256" height="256" style="display:block;float:left;">')
         tiles_html = "".join(tiles)
         return f"""<!DOCTYPE html>
@@ -12592,6 +12594,8 @@ Static map (PyQt6-WebEngine not available). Run: poetry install && poetry run py
             if not result.get('success'):
                 QMessageBox.warning(dlg, "Error", result.get('message', 'Unknown error.'))
                 return
+            # Damages, reparations and court costs are paid at once: show both companies' new money.
+            self.update_status_bar()
 
             r = result
             QMessageBox.warning(
@@ -12606,10 +12610,13 @@ Static map (PyQt6-WebEngine not available). Run: poetry install && poetry run py
             QMessageBox.information(self, "Lawsuit Result", r['result_message'])
             dlg.close()
 
-            self.DisplayLawInfo(plaintiff)
+            for company in (plaintiff, defendant):
+                if company is not None and not getattr(company, 'is_ai', False):
+                    self.DisplayLawInfo(company)
+                    self.DisplayLinesControls(company)
+                    self.DisplayWorkersControls(company)
             self.DisplayMarketplaceInfo()
-            self.DisplayLinesControls(plaintiff)
-            self.DisplayWorkersControls(plaintiff)
+            self.update_status_bar()
 
         file_btn.clicked.connect(do_file)
         cancel_btn.clicked.connect(dlg.close)
