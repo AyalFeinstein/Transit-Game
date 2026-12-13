@@ -20,14 +20,19 @@ sio.attach(app)
 game_sessions: Dict[str, Dict] = {}  # session_id -> {game, ui: Operations, players: {sid: player_id}, ...}
 
 # Game settings (shared across all clients)
+from game_presets import STARTING_MONEY as _STARTING_MONEY
+
 game_settings = {
     'map_width': 100,
     'map_height': 75,
     'player_count': 2,
     'player_names': ['Player1', 'Player2'],
-    'starting_money': 50000,
+    'starting_money': _STARTING_MONEY,
     'worker_replenishment_rate': 1.0
 }
+# True once a client has changed a lobby setting. Until then a connecting client keeps its own
+# setup and sends it to the server, instead of being reset to these defaults.
+settings_customized = False
 
 
 def serialize_game_state(game: Game, ui: Operations = None, year_end_result: dict = None) -> dict:
@@ -191,8 +196,8 @@ async def connect(sid, environ, auth=None):
         cid = uuid.uuid4().hex
     client_ids[sid] = cid
     await sio.emit('connected', {'message': 'Connected to GoCommuter server', 'client_id': cid}, room=sid)
-    # Send current game settings to new client
-    await sio.emit('settings_updated', game_settings, room=sid)
+    # Send current game settings to new client (it keeps its own setup while nobody has changed them)
+    await sio.emit('settings_updated', dict(game_settings, _customized=settings_customized), room=sid)
     await _seat_returning_client(sid)
 
 
@@ -227,6 +232,12 @@ async def _start_for_connected_clients(sid, player_names: list, operations_kwarg
     clients = [c for c in connected_clients if c not in seated]
     if not clients:
         await sio.emit('error', {'message': 'No players connected'}, room=sid)
+        return
+    if seat_count == 0:
+        await sio.emit('error', {
+            'message': 'A networked game needs at least one human seat. To watch an all-AI game, '
+                       'start it as a local game.',
+        }, room=sid)
         return
     if len(clients) > seat_count:
         await sio.emit('error', {
@@ -378,6 +389,9 @@ async def player_action(sid, data):
         
         else:
             result = {'success': False, 'message': f'Unknown action type: {action_type}'}
+        # Which client's action this answers (it holds back older broadcasts until then).
+        if isinstance(result, dict) and isinstance(data.get('client_seq'), int):
+            result = dict(result, client_seq=data['client_seq'], client_id=client_ids.get(sid))
         
         # Everyone gets the new state after every action (even a failed one: the state is still
         # the latest); the acting client is also told about a failure.
@@ -489,6 +503,8 @@ def advance_year_now(ui, game):
 
     def on_progress(name, description):
         ai_actions.append((name, description))
+    if ui.is_game_over():
+        return {'success': False, 'message': 'The game is over.'}
     try:
         old_year = game.get_year()
         from ai import (
@@ -637,11 +653,13 @@ async def chat(sid, data):
 @sio.event
 async def update_setting(sid, data):
     """Handle setting change from client and broadcast to all"""
+    global settings_customized
     setting_name = data.get('setting')
     value = data.get('value')
     
     if setting_name in game_settings:
         game_settings[setting_name] = value
+        settings_customized = True
         # Broadcast to all connected clients
         await sio.emit('settings_updated', {setting_name: value}, room=None)
         print(f"Setting {setting_name} updated to {value} by {sid}")
@@ -658,7 +676,7 @@ async def start_game(sid, data):
             'map_preset_name': get_new_game_default_preset(),
             'map_width': game_settings.get('map_width', 100),
             'map_height': game_settings.get('map_height', 75),
-            'starting_money': game_settings.get('starting_money', 50000),
+            'starting_money': game_settings.get('starting_money', _STARTING_MONEY),
             'worker_replenishment_rate': game_settings.get('worker_replenishment_rate', 1.0),
         }
         if 'ai_player_indices' in data:

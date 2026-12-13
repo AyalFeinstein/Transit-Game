@@ -3,7 +3,7 @@
   "locomotives": [
     {
       "kind": "locomotive",
-      "name": "ACS-64",
+      "name": "Siemens ACS-64",
       "object_id": 7,
       "fuel": "Electricity",
       "miles_per_unit": 2.4,
@@ -23,7 +23,7 @@
     },
     {
       "kind": "locomotive",
-      "name": "AEM-7",
+      "name": "EMD AEM-7",
       "object_id": 7,
       "fuel": "Electricity",
       "miles_per_unit": 2.1,
@@ -43,7 +43,7 @@
     },
     {
       "kind": "locomotive",
-      "name": "4-4-0 American Standered Coal",
+      "name": "Baldwin 4-4-0 American",
       "object_id": 4,
       "fuel": "Coal",
       "miles_per_unit": 0.03,
@@ -63,7 +63,7 @@
     },
     {
       "kind": "locomotive",
-      "name": "4-4-0 American Standered Wood",
+      "name": "Rogers 4-4-0 American",
       "object_id": 4,
       "fuel": "Wood",
       "miles_per_unit": 0.03,
@@ -83,7 +83,7 @@
     },
     {
       "kind": "locomotive",
-      "name": "Avelia Horizon",
+      "name": "Alstom Avelia Horizon",
       "object_id": 9,
       "fuel": "Electricity",
       "miles_per_unit": 6.5,
@@ -94,7 +94,7 @@
       "needs_overhead_wire": true,
       "can_have_railcars": true,
       "max_cars": 11,
-      "associated_railcar_name": "Avelia Horizon additional car",
+      "associated_railcar_name": "Alstom Avelia Horizon Trailer",
       "quality": 10.0,
       "maitnance_costs": 150,
       "year_introduced": 2027,
@@ -103,7 +103,7 @@
     },
     {
       "kind": "locomotive",
-      "name": "Birney Safety Streetcar",
+      "name": "Brill Birney Safety Car",
       "object_id": 5,
       "fuel": "Electricity",
       "miles_per_unit": 2.0,
@@ -123,7 +123,7 @@
     },
     {
       "kind": "locomotive",
-      "name": "GM Boxcab Switcher",
+      "name": "ALCO-GE-IR Boxcab",
       "object_id": 7,
       "fuel": "Oil",
       "miles_per_unit": 0.3,
@@ -143,7 +143,7 @@
     },
     {
       "kind": "locomotive",
-      "name": "2-2-2 Coal",
+      "name": "Stephenson 2-2-2 Patentee",
       "object_id": 1,
       "fuel": "Coal",
       "miles_per_unit": 0.05,
@@ -163,7 +163,7 @@
     },
     {
       "kind": "locomotive",
-      "name": "Contemporary Subway Car",
+      "name": "Kawasaki R62 Subway Car",
       "object_id": 13,
       "fuel": "Electricity",
       "miles_per_unit": 3.5,
@@ -172,18 +172,19 @@
       "capacity": 220,
       "needs_third_rail": true,
       "needs_overhead_wire": false,
-      "can_have_railcars": false,
+      "can_have_railcars": true,
       "max_cars": 11,
-      "associated_railcar_name": null,
+      "associated_railcar_name": "Bombardier R62A Subway Car",
       "quality": 1.0,
       "maitnance_costs": 90,
       "year_introduced": 1980,
       "base_price": 326,
-      "obsolete_by": null
+      "obsolete_by": null,
+      "category": "Subway Cars"
     },
     {
       "kind": "locomotive",
-      "name": "Diesel Railcar",
+      "name": "EMC Doodlebug",
       "object_id": 7,
       "fuel": "Oil",
       "miles_per_unit": 0.6,
@@ -203,7 +204,7 @@
     },
     {
       "kind": "locomotive",
-      "name": "EMD F-40PH",
+      "name": "EMD F40PH",
       "object_id": 7,
       "fuel": "Oil",
       "miles_per_unit": 1.4,
@@ -223,7 +224,7 @@
     },
     {
       "kind": "locomotive",
-      "name": "Diesel Multiple Unit",
+      "name": "Budd RDC-1",
       "object_id": 10,
       "fuel": "Oil",
       "miles_per_unit": 0.8,
@@ -234,7 +235,7 @@
       "needs_overhead_wire": false,
       "can_have_railcars": true,
       "max_cars": 3,
-      "associated_railcar_name": "Diesel Multiple Unit additional car",
+      "associated_railcar_name": "Budd RDC-9",
       "quality": 1.0,
       "maitnance_costs": 65,
       "year_introduced": 1950,
@@ -263,7 +264,7 @@
     },
     {
       "kind": "locomotive",
-      "name": "PRR G5",
+      "name": "PRR G5s",
       "object_id": 4,
       "fuel": "Coal",
       "miles_per_unit": 0.03,
@@ -283,7 +284,7 @@
     },
     {
       "kind": "locomotive",
-      "name": "Gate Stock Subway Car",
+      "name": "Jackson & Sharp Gate Car",
       "object_id": 11,
       "fuel": "Electricity",
       "miles_per_unit": 1.5,
@@ -294,16 +295,17 @@
       "needs_overhead_wire": false,
       "can_have_railcars": true,
       "max_cars": 9,
-      "associated_railcar_name": "Gate Stock Subway additional car",
+      "associated_railcar_name": "Jackson & Sharp Gate Trailer",
       "quality": 3.0,
       "maitnance_costs": 25,
       "year_introduced": 1890,
       "base_price": 200,
-      "obsolete_by": null
+      "obsolete_by": null,
+      "category": "Subway Cars"
     },
     {
       "kind": "locomotive",
-      "name": "GG-1",
+      "name": "PRR GG1",
       "object_id": 7,
       "fuel": "Electricity",
       "miles_per_unit": 1.4,
@@ -323,7 +325,7 @@
     },
     {
       "kind": "locomotive",
-      "name": "Gibbs Subway Car",
+      "name": "ACF Gibbs Hi-V",
       "object_id": 11,
       "fuel": "Electricity",
       "miles_per_unit": 1.5,
@@ -334,12 +336,13 @@
       "needs_overhead_wire": false,
       "can_have_railcars": true,
       "max_cars": 9,
-      "associated_railcar_name": "Gibbs Subway additional car",
+      "associated_railcar_name": "ACF Hi-V Trailer",
       "quality": 3.0,
       "maitnance_costs": 50,
       "year_introduced": 1904,
       "base_price": 230,
-      "obsolete_by": null
+      "obsolete_by": null,
+      "category": "Subway Cars"
     },
     {
       "kind": "locomotive",
@@ -363,47 +366,7 @@
     },
     {
       "kind": "locomotive",
-      "name": "Horse-Drawn Carriage",
-      "object_id": 16,
-      "fuel": "Food",
-      "miles_per_unit": 0.015,
-      "top_speed": 12,
-      "average_speed": 7,
-      "capacity": 8,
-      "needs_third_rail": false,
-      "needs_overhead_wire": false,
-      "can_have_railcars": false,
-      "max_cars": null,
-      "associated_railcar_name": null,
-      "quality": 0.8,
-      "maitnance_costs": 10,
-      "year_introduced": 1800,
-      "base_price": 100,
-      "obsolete_by": null
-    },
-    {
-      "kind": "locomotive",
-      "name": "Horse-Drawn Omnibus",
-      "object_id": 14,
-      "fuel": "Food",
-      "miles_per_unit": 0.02,
-      "top_speed": 8,
-      "average_speed": 5,
-      "capacity": 20,
-      "needs_third_rail": false,
-      "needs_overhead_wire": false,
-      "can_have_railcars": false,
-      "max_cars": null,
-      "associated_railcar_name": null,
-      "quality": 1.0,
-      "maitnance_costs": 15,
-      "year_introduced": 1827,
-      "base_price": 150,
-      "obsolete_by": null
-    },
-    {
-      "kind": "locomotive",
-      "name": "Horse-Drawn Streetcar",
+      "name": "John Stephenson Horsecar",
       "object_id": 15,
       "fuel": "Food",
       "miles_per_unit": 0.03,
@@ -423,7 +386,7 @@
     },
     {
       "kind": "locomotive",
-      "name": "Interurban Car",
+      "name": "Niles Interurban Car",
       "object_id": 6,
       "fuel": "Electricity",
       "miles_per_unit": 1.8,
@@ -434,7 +397,7 @@
       "needs_overhead_wire": true,
       "can_have_railcars": true,
       "max_cars": null,
-      "associated_railcar_name": "Interurban additional car",
+      "associated_railcar_name": "Niles Interurban Trailer",
       "quality": 3.5,
       "maitnance_costs": 30,
       "year_introduced": 1900,
@@ -443,7 +406,7 @@
     },
     {
       "kind": "locomotive",
-      "name": "Metropolitan M1 Commuter",
+      "name": "Budd M1 Metropolitan",
       "object_id": 8,
       "fuel": "Electricity",
       "miles_per_unit": 4.0,
@@ -454,7 +417,7 @@
       "needs_overhead_wire": false,
       "can_have_railcars": true,
       "max_cars": 9,
-      "associated_railcar_name": "Metropolitan M1 additional car",
+      "associated_railcar_name": "Budd M1A Metropolitan",
       "quality": 7.5,
       "maitnance_costs": 75,
       "year_introduced": 1968,
@@ -463,7 +426,7 @@
     },
     {
       "kind": "locomotive",
-      "name": "Metropolitan M1 Commuter",
+      "name": "Bombardier M7",
       "object_id": 8,
       "fuel": "Electricity",
       "miles_per_unit": 5.0,
@@ -474,7 +437,7 @@
       "needs_overhead_wire": false,
       "can_have_railcars": true,
       "max_cars": 11,
-      "associated_railcar_name": "Metropolitan M7 additional car",
+      "associated_railcar_name": "Bombardier M7A",
       "quality": 8.0,
       "maitnance_costs": 90,
       "year_introduced": 1999,
@@ -483,7 +446,7 @@
     },
     {
       "kind": "locomotive",
-      "name": "Metropolitan M9 Commuter",
+      "name": "Kawasaki M9",
       "object_id": 8,
       "fuel": "Electricity",
       "miles_per_unit": 6.0,
@@ -494,7 +457,7 @@
       "needs_overhead_wire": false,
       "can_have_railcars": true,
       "max_cars": 13,
-      "associated_railcar_name": "Metropolitan M9 additional car",
+      "associated_railcar_name": "Kawasaki M9A",
       "quality": 8.5,
       "maitnance_costs": 100,
       "year_introduced": 2019,
@@ -503,7 +466,7 @@
     },
     {
       "kind": "locomotive",
-      "name": "Modern Subway Car",
+      "name": "ACF R1 Subway Car",
       "object_id": 12,
       "fuel": "Electricity",
       "miles_per_unit": 2.5,
@@ -512,18 +475,19 @@
       "capacity": 180,
       "needs_third_rail": true,
       "needs_overhead_wire": false,
-      "can_have_railcars": false,
+      "can_have_railcars": true,
       "max_cars": 10,
-      "associated_railcar_name": null,
+      "associated_railcar_name": "ACF R4 Subway Car",
       "quality": 1.0,
       "maitnance_costs": 50,
       "year_introduced": 1930,
       "base_price": 226,
-      "obsolete_by": null
+      "obsolete_by": null,
+      "category": "Subway Cars"
     },
     {
       "kind": "locomotive",
-      "name": "0-6-0 Tank Coal",
+      "name": "Baldwin 0-6-0 Switcher",
       "object_id": 3,
       "fuel": "Coal",
       "miles_per_unit": 0.04,
@@ -543,7 +507,7 @@
     },
     {
       "kind": "locomotive",
-      "name": "PCC Streetcar",
+      "name": "St. Louis Car PCC Streetcar",
       "object_id": null,
       "fuel": "Electricity",
       "miles_per_unit": 2.2,
@@ -563,7 +527,7 @@
     },
     {
       "kind": "locomotive",
-      "name": "Pioneer Zephyr",
+      "name": "Budd Pioneer Zephyr",
       "object_id": 10,
       "fuel": "Oil",
       "miles_per_unit": 0.8,
@@ -574,7 +538,7 @@
       "needs_overhead_wire": false,
       "can_have_railcars": true,
       "max_cars": 2,
-      "associated_railcar_name": "Pioneer Zephyr Additional Car",
+      "associated_railcar_name": "Budd Zephyr Coach-Observation Car",
       "quality": 1.0,
       "maitnance_costs": 65,
       "year_introduced": 1934,
@@ -583,7 +547,7 @@
     },
     {
       "kind": "locomotive",
-      "name": "Rocket Coal",
+      "name": "Stephenson's Rocket",
       "object_id": 0,
       "fuel": "Coal",
       "miles_per_unit": 0.08,
@@ -599,11 +563,11 @@
       "maitnance_costs": 30,
       "year_introduced": 1829,
       "base_price": 250,
-      "obsolete_by": "2-2-2 Coal"
+      "obsolete_by": "Stephenson 2-2-2 Patentee"
     },
     {
       "kind": "locomotive",
-      "name": "Seimans SD LRV",
+      "name": "Siemens-Duewag U2",
       "object_id": 5,
       "fuel": "Electricity",
       "miles_per_unit": 2.0,
@@ -623,7 +587,7 @@
     },
     {
       "kind": "locomotive",
-      "name": "Siemens Charger",
+      "name": "Siemens Charger SC-44",
       "object_id": 7,
       "fuel": "Oil",
       "miles_per_unit": 2.0,
@@ -654,7 +618,7 @@
       "needs_overhead_wire": true,
       "can_have_railcars": true,
       "max_cars": 11,
-      "associated_railcar_name": "Stadler KISS additional car",
+      "associated_railcar_name": "Stadler KISS Intermediate Car",
       "quality": 10.0,
       "maitnance_costs": 120,
       "year_introduced": 2008,
@@ -663,7 +627,7 @@
     },
     {
       "kind": "locomotive",
-      "name": "Modern EMU",
+      "name": "GE Silverliner IV",
       "object_id": 8,
       "fuel": "Electricity",
       "miles_per_unit": 3.0,
@@ -674,7 +638,7 @@
       "needs_overhead_wire": true,
       "can_have_railcars": true,
       "max_cars": 4,
-      "associated_railcar_name": "Modern EMU additional car",
+      "associated_railcar_name": "GE Silverliner IV Married-Pair Car",
       "quality": 1.0,
       "maitnance_costs": 75,
       "year_introduced": 1970,
@@ -683,7 +647,7 @@
     },
     {
       "kind": "locomotive",
-      "name": "2-2-2 Wood",
+      "name": "Norris 4-2-0 Lafayette",
       "object_id": 2,
       "fuel": "Wood",
       "miles_per_unit": 0.05,
@@ -705,7 +669,7 @@
   "railcars": [
     {
       "kind": "railcar",
-      "name": "Avelia Horizon additional car",
+      "name": "Alstom Avelia Horizon Trailer",
       "object_id": 22,
       "capacity": 105,
       "maitnance_costs": 150,
@@ -727,7 +691,7 @@
     },
     {
       "kind": "railcar",
-      "name": "BU Passenger Car",
+      "name": "Barney & Smith Coach",
       "object_id": 2,
       "capacity": 80,
       "maitnance_costs": 15,
@@ -738,7 +702,7 @@
     },
     {
       "kind": "railcar",
-      "name": "Diesel Multiple Unit additional car",
+      "name": "Budd RDC-9",
       "object_id": 20,
       "capacity": 100,
       "maitnance_costs": 65,
@@ -749,7 +713,7 @@
     },
     {
       "kind": "railcar",
-      "name": "Modern EMU additional car",
+      "name": "GE Silverliner IV Married-Pair Car",
       "object_id": 21,
       "capacity": 150,
       "maitnance_costs": 75,
@@ -760,7 +724,7 @@
     },
     {
       "kind": "railcar",
-      "name": "Gate Stock Subway additional car",
+      "name": "Jackson & Sharp Gate Trailer",
       "object_id": 21,
       "capacity": 60,
       "maitnance_costs": 25,
@@ -771,7 +735,7 @@
     },
     {
       "kind": "railcar",
-      "name": "Gibbs Subway additional car",
+      "name": "ACF Hi-V Trailer",
       "object_id": 21,
       "capacity": 250,
       "maitnance_costs": 40,
@@ -782,7 +746,7 @@
     },
     {
       "kind": "railcar",
-      "name": "Harriman First Class Car",
+      "name": "Harriman Parlor Car",
       "object_id": 2,
       "capacity": 45,
       "maitnance_costs": 10,
@@ -804,7 +768,7 @@
     },
     {
       "kind": "railcar",
-      "name": "Horizon First Class Car",
+      "name": "Bombardier Horizon Club Car",
       "object_id": 2,
       "capacity": 50,
       "maitnance_costs": 70,
@@ -826,7 +790,7 @@
     },
     {
       "kind": "railcar",
-      "name": "Crackerbox Passenger Car",
+      "name": "Wason Wooden Coach",
       "object_id": 1,
       "capacity": 80,
       "maitnance_costs": 9,
@@ -837,7 +801,7 @@
     },
     {
       "kind": "railcar",
-      "name": "Interurban additional car",
+      "name": "Niles Interurban Trailer",
       "object_id": 21,
       "capacity": 150,
       "maitnance_costs": 75,
@@ -859,7 +823,7 @@
     },
     {
       "kind": "railcar",
-      "name": "Metropolitan M1 additional car",
+      "name": "Budd M1A Metropolitan",
       "object_id": 21,
       "capacity": 120,
       "maitnance_costs": 75,
@@ -870,7 +834,7 @@
     },
     {
       "kind": "railcar",
-      "name": "Metropolitan M7 additional car",
+      "name": "Bombardier M7A",
       "object_id": 21,
       "capacity": 116,
       "maitnance_costs": 88,
@@ -881,7 +845,7 @@
     },
     {
       "kind": "railcar",
-      "name": "Metropolitan M9 additional car",
+      "name": "Kawasaki M9A",
       "object_id": 21,
       "capacity": 116,
       "maitnance_costs": 100,
@@ -903,7 +867,7 @@
     },
     {
       "kind": "railcar",
-      "name": "Pioneer Zephyr Additional Car",
+      "name": "Budd Zephyr Coach-Observation Car",
       "object_id": 20,
       "capacity": 77,
       "maitnance_costs": 65,
@@ -914,7 +878,7 @@
     },
     {
       "kind": "railcar",
-      "name": "Pullman Gallery Car",
+      "name": "Pullman-Standard Gallery Car",
       "object_id": 3,
       "capacity": 150,
       "maitnance_costs": 150,
@@ -925,7 +889,7 @@
     },
     {
       "kind": "railcar",
-      "name": "Stadler KISS additional car",
+      "name": "Stadler KISS Intermediate Car",
       "object_id": 22,
       "capacity": 120,
       "maitnance_costs": 120,
@@ -936,7 +900,7 @@
     },
     {
       "kind": "railcar",
-      "name": "Wooden Coach Car",
+      "name": "Imlay Coach Car",
       "object_id": 0,
       "capacity": 60,
       "maitnance_costs": 5,
@@ -947,7 +911,7 @@
     },
     {
       "kind": "railcar",
-      "name": "Suburban Passenger Car",
+      "name": "Pullman Heavyweight Coach",
       "object_id": 2,
       "capacity": 100,
       "maitnance_costs": 15,
@@ -958,7 +922,7 @@
     },
     {
       "kind": "railcar",
-      "name": "Superliner First Class Car",
+      "name": "Superliner Sleeping Car",
       "object_id": 3,
       "capacity": 74,
       "maitnance_costs": 135,
@@ -966,12 +930,34 @@
       "year_introduced": 1979,
       "base_price": 69,
       "obsolete_by": null
+    },
+    {
+      "kind": "railcar",
+      "name": "ACF R4 Subway Car",
+      "object_id": 23,
+      "capacity": 180,
+      "maitnance_costs": 45,
+      "quality": 1.0,
+      "year_introduced": 1930,
+      "base_price": 100,
+      "obsolete_by": null
+    },
+    {
+      "kind": "railcar",
+      "name": "Bombardier R62A Subway Car",
+      "object_id": 24,
+      "capacity": 220,
+      "maitnance_costs": 80,
+      "quality": 1.0,
+      "year_introduced": 1980,
+      "base_price": 140,
+      "obsolete_by": null
     }
   ],
   "ferries": [
     {
       "kind": "ferry",
-      "name": "Early Ferry",
+      "name": "Fulton Steam Ferry",
       "object_id": 17,
       "fuel": "Wood",
       "miles_per_unit": 0.1,
@@ -986,7 +972,7 @@
     },
     {
       "kind": "ferry",
-      "name": "High-Speed Ferry",
+      "name": "Incat Wave-Piercing Catamaran",
       "object_id": 20,
       "fuel": "Oil",
       "miles_per_unit": 0.6,
@@ -1001,7 +987,7 @@
     },
     {
       "kind": "ferry",
-      "name": "Modern Ferry",
+      "name": "Steel Electric-class Ferry",
       "object_id": 19,
       "fuel": "Oil",
       "miles_per_unit": 0.4,
@@ -1016,7 +1002,7 @@
     },
     {
       "kind": "ferry",
-      "name": "Steam Ferry",
+      "name": "Walking-Beam Sidewheel Ferry",
       "object_id": 18,
       "fuel": "Coal",
       "miles_per_unit": 0.15,
@@ -1033,7 +1019,7 @@
   "buses": [
     {
       "kind": "bus",
-      "name": "Articulated Bus",
+      "name": "Twin Coach Super Twin",
       "object_id": 24,
       "fuel": "Gasoline",
       "miles_per_unit": 0.3,
@@ -1048,7 +1034,7 @@
     },
     {
       "kind": "bus",
-      "name": "BRT Bus",
+      "name": "Van Hool Exqui.City",
       "object_id": 28,
       "fuel": "Gasoline",
       "miles_per_unit": 0.4,
@@ -1063,7 +1049,7 @@
     },
     {
       "kind": "bus",
-      "name": "Double-Decker Bus",
+      "name": "AEC K-type Double-Decker",
       "object_id": 22,
       "fuel": "Gasoline",
       "miles_per_unit": 0.2,
@@ -1078,7 +1064,7 @@
     },
     {
       "kind": "bus",
-      "name": "Early Motor Bus",
+      "name": "Benz Motor Omnibus",
       "object_id": 21,
       "fuel": "Gasoline",
       "miles_per_unit": 0.1,
@@ -1093,7 +1079,7 @@
     },
     {
       "kind": "bus",
-      "name": "Electric Bus",
+      "name": "Proterra EcoRide BE35",
       "object_id": 27,
       "fuel": "Electricity",
       "miles_per_unit": 1.5,
@@ -1108,7 +1094,7 @@
     },
     {
       "kind": "bus",
-      "name": "Hybrid Bus",
+      "name": "Orion VII Hybrid",
       "object_id": 26,
       "fuel": "Gasoline",
       "miles_per_unit": 0.5,
@@ -1123,7 +1109,7 @@
     },
     {
       "kind": "bus",
-      "name": "Modern Low-Floor Bus",
+      "name": "New Flyer D40LF",
       "object_id": 25,
       "fuel": "Gasoline",
       "miles_per_unit": 0.35,
@@ -1138,7 +1124,7 @@
     },
     {
       "kind": "bus",
-      "name": "Standard City Bus",
+      "name": "Twin Coach Model 40",
       "object_id": 23,
       "fuel": "Gasoline",
       "miles_per_unit": 0.25,
@@ -1149,6 +1135,36 @@
       "maitnance_costs": 40,
       "year_introduced": 1930,
       "base_price": 250,
+      "obsolete_by": null
+    },
+    {
+      "kind": "bus",
+      "name": "Hackney Carriage",
+      "object_id": 16,
+      "fuel": "Food",
+      "miles_per_unit": 0.015,
+      "top_speed": 12,
+      "average_speed": 7,
+      "capacity": 8,
+      "quality": 0.8,
+      "maitnance_costs": 10,
+      "year_introduced": 1800,
+      "base_price": 100,
+      "obsolete_by": null
+    },
+    {
+      "kind": "bus",
+      "name": "Abbot-Downing Omnibus",
+      "object_id": 14,
+      "fuel": "Food",
+      "miles_per_unit": 0.02,
+      "top_speed": 8,
+      "average_speed": 5,
+      "capacity": 20,
+      "quality": 1.0,
+      "maitnance_costs": 15,
+      "year_introduced": 1827,
+      "base_price": 150,
       "obsolete_by": null
     }
   ]

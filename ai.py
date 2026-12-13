@@ -24,6 +24,7 @@ import time
 from typing import Optional
 
 from game_presets import FERRY_LENGTH_COST_PER_UNIT, AI_BOOTSTRAP_TURNS, AI_DEFAULT_DIFFICULTY, AI_DEFAULT_FOCUS, AI_EARLY_GROWTH_YEARS, AI_EARLY_PAYBACK_YEARS, AI_FOCUSES, AI_MAX_STRAIGHT_LAND_SEGMENT_GRID, AI_SECOND_LINE_BUILD_CHANCE_MIN, AI_SECOND_LINE_BUILD_CHANCE_MAX, AI_SUSTAINED_PROFIT_PAYBACK_YEARS, STARTING_MONEY
+from money_format import fmt_money
 
 logger = logging.getLogger(__name__)
 
@@ -972,6 +973,31 @@ def get_preferred_section_for_player(player, game_map, ops=None) -> tuple:
 
 # Line specialty (ai_specialties) the AI whose turn is running builds this turn; None outside turns.
 _AI_TURN_SPECIALTY: Optional[str] = None
+# Share of a new line's length that may run alongside existing lines this turn (None: the
+# usual AI_ROUTE_MAX_SHARED_SHARE). Raised for a company playing to win after turns in which it
+# found nowhere to build (see _ai_overlap_share_for).
+_AI_TURN_OVERLAP_SHARE: Optional[float] = None
+
+
+def _ai_line_jobs(ops, player) -> int:
+    """The company's lines plus its new lines in the build queue."""
+    try:
+        queued = sum(1 for b in (ops.get_build_queue() or [])
+                     if b.get('player') is player and b.get('type') == 'line')
+    except Exception:
+        queued = 0
+    return len(player.get_line_names() or []) + queued
+
+
+def _ai_overlap_share_for(player) -> Optional[float]:
+    """This turn's overlap allowance: the usual share, plus AI_DRY_TURN_OVERLAP_STEP for each
+    turn in a row a company playing to win ended with idle cash and no new line (up to 1: any
+    route)."""
+    if not ai_plays_to_win(player):
+        return None
+    from game_presets import AI_ROUTE_MAX_SHARED_SHARE, AI_DRY_TURN_OVERLAP_STEP
+    dry = int(getattr(player, '_ai_dry_turns', 0) or 0)
+    return min(1.0, float(AI_ROUTE_MAX_SHARED_SHARE) + float(AI_DRY_TURN_OVERLAP_STEP) * dry)
 # Map of the AI turn in progress (its scale turns the specialties' distances in miles into grid units).
 _AI_TURN_MAP = None
 
@@ -1064,14 +1090,38 @@ def _ai_specialty_line_limit_reached(ops, player) -> bool:
 
 
 def run_ai_turn(ops, player, progress_callback=None, deadline_sec=None, *, _street_index_retry=False):
+    """One AI company's turn. It plans with its own rules (operations.ai_plan_checks: following
+    streets, stop spacing, no doubling back...), stricter than the game's, and changes the game
+    only by submitting moves, which the game checks by the rules every company plays by."""
+    from operations import ai_plan_checks
+    with ai_plan_checks():
+        return _run_ai_turn_impl(ops, player, progress_callback, deadline_sec,
+                                 _street_index_retry=_street_index_retry)
+
+
+def _run_ai_turn_impl(ops, player, progress_callback=None, deadline_sec=None, *, _street_index_retry=False):
     """Execute one AI turn (see ``_run_ai_turn``) building lines of the company's specialty."""
-    global _AI_TURN_SPECIALTY, _AI_TURN_MAP
+    global _AI_TURN_SPECIALTY, _AI_TURN_MAP, _AI_TURN_OVERLAP_SHARE
     previous = _AI_TURN_SPECIALTY
     previous_map = _AI_TURN_MAP
+    previous_overlap = _AI_TURN_OVERLAP_SHARE
+    _AI_TURN_OVERLAP_SHARE = _ai_overlap_share_for(player)
+    jobs_before = _ai_line_jobs(ops, player) if ops is not None else 0
+    # A company with no line (built or being built) builds one at once: any route will do, however
+    # much of it other lines already run along (and see _try_build_ferry_line, and the retry with
+    # its other specialty below).
+    lineless = (not _street_index_retry and ops is not None and _player_is_ai(player) and jobs_before == 0)
+    if lineless:
+        _AI_TURN_OVERLAP_SHARE = 1.0
     try:
         _AI_TURN_MAP = ops.get_map() if ops is not None and hasattr(ops, 'get_map') else None
     except Exception:
         _AI_TURN_MAP = None
+    try:
+        if ops is not None and hasattr(ops, 'sync_line_job_owners'):
+            ops.sync_line_job_owners()
+    except Exception:
+        pass
     try:
         from ai_specialties import assign_specialty, choose_build_specialty
         if getattr(player, 'is_ai', False) and ops is not None:
@@ -1091,32 +1141,340 @@ def run_ai_turn(ops, player, progress_callback=None, deadline_sec=None, *, _stre
             loan_actions = _ai_manage_loans(ops, player)
         except Exception:
             loan_actions = []
+    planning = not _street_index_retry and ops is not None and getattr(player, 'is_ai', False)
+    if planning:
+        ops._ai_schedule_plan = {}   # schedule changes wait for the end of the turn
     try:
-        actions = _run_ai_turn(
-            ops, player, progress_callback=progress_callback, deadline_sec=deadline_sec,
-            _street_index_retry=_street_index_retry,
-        )
+        try:
+            actions = _run_ai_turn(
+                ops, player, progress_callback=progress_callback, deadline_sec=deadline_sec,
+                _street_index_retry=_street_index_retry,
+            )
+            no_line_error = None
+        except AIStreetComplianceError as exc:
+            if not lineless:
+                raise
+            actions, no_line_error = [], exc
+        if lineless and _ai_line_jobs(ops, player) == 0:
+            # Still no line: try the company's other specialty before giving up.
+            from ai_specialties import specialties_of
+            tried = _AI_TURN_SPECIALTY
+            for alternative in specialties_of(player):
+                if alternative == tried or _ai_line_jobs(ops, player) > 0:
+                    continue
+                _AI_TURN_SPECIALTY = alternative
+                try:
+                    more = _run_ai_turn(
+                        ops, player, progress_callback=progress_callback, deadline_sec=deadline_sec,
+                        _street_index_retry=_street_index_retry,
+                    )
+                    actions = list(actions or []) + list(more or [])
+                    no_line_error = None
+                except AIStreetComplianceError as exc:
+                    no_line_error = exc
+        if no_line_error is not None and _ai_line_jobs(ops, player) == 0:
+            raise no_line_error
+        if planning:
+            # Whatever the turn did: repairs get workers, and every completed line runs vehicles.
+            upkeep = []
+            try:
+                upkeep += ai_staff_line_repairs(ops, player)
+                enacted = ai_enact_schedules_on_ready_lines(ops, player)
+                if enacted:
+                    upkeep.append(('set_schedule', {'lines': enacted}))
+            except Exception:
+                pass
+            if upkeep:
+                actions = list(actions or []) + upkeep
+            # Each line's schedule changes at most once, right before the turn ends.
+            applied = _ai_apply_schedule_plan(ops, player)
+            if applied:
+                actions = [a for a in (actions or []) if not (isinstance(a, tuple) and a and a[0] == 'set_schedule')]
+                actions.append(('set_schedule', {'lines': applied}))
+                if progress_callback:
+                    progress_callback(player.get_name(), _format_ai_action('set_schedule', {'lines': applied}))
+            # Last: with this turn's spending and timetables settled, borrow if the year end
+            # would leave the company (almost) broke.
+            try:
+                survival = ai_year_end_survival_loan(ops, player)
+            except Exception:
+                survival = None
+            if survival:
+                actions = list(actions or []) + [('take_loan', survival)]
+                if progress_callback:
+                    progress_callback(player.get_name(), _format_ai_action('take_loan', survival))
         return loan_actions + list(actions or []) if loan_actions else actions
     finally:
+        if planning and isinstance(getattr(ops, '_ai_schedule_plan', None), dict):
+            try:
+                _ai_apply_schedule_plan(ops, player)   # (a turn that stopped early)
+            except Exception:
+                ops._ai_schedule_plan = None
         _AI_TURN_SPECIALTY = previous
         _AI_TURN_MAP = previous_map
+        _AI_TURN_OVERLAP_SHARE = previous_overlap
         if not _street_index_retry and ops is not None:
             ops._ai_turn_search = None  # searches outside a turn have no limits
+            # A company playing to win that ends a turn with idle cash, nothing under
+            # construction and no new line counts a dry turn (it may share more track next time).
+            try:
+                if ai_plays_to_win(player):
+                    queued = _ai_line_jobs(ops, player) - len(player.get_line_names() or [])
+                    if _ai_line_jobs(ops, player) > jobs_before or queued > 0 or not _ai_cash_expansion_lines(ops, player):
+                        player._ai_dry_turns = 0
+                    else:
+                        player._ai_dry_turns = int(getattr(player, '_ai_dry_turns', 0) or 0) + 1
+            except Exception:
+                pass
         try:
             if getattr(player, 'is_ai', False) and ops is not None:
                 ops.auto_assign_maintenance_workers(player)  # put rented maintenance crews to work
         except Exception:
             pass
+        try:
+            if not _street_index_retry and getattr(player, 'is_ai', False) and ops is not None:
+                _ai_serve_every_line(ops, player)
+        except Exception:
+            pass
+        try:
+            if not _street_index_retry and ai_plays_to_win(player) and ops is not None:
+                ai_put_idle_vehicles_on_lines(ops, player)
+        except Exception:
+            pass
+        try:
+            if not _street_index_retry and getattr(player, 'is_ai', False) and ops is not None:
+                _ai_settle_engineers(ops, player)
+        except Exception:
+            pass
+        try:   # (after the engineers are settled: trains no engineer drives are idle)
+            if not _street_index_retry and getattr(player, 'is_ai', False) and ops is not None:
+                ai_sell_unprofitable_idle_trainsets(ops, player)
+        except Exception:
+            pass
+        try:
+            if not _street_index_retry and getattr(player, 'is_ai', False) and ops is not None:
+                _ai_release_idle_construction_workers(ops, player)
+        except Exception:
+            pass
+
+
+def _ai_release_idle_construction_workers(ops, player) -> int:
+    """End of an AI turn: let go of construction workers it has no line work for (wages are paid
+    for every worker still rented at the year end, and hiring again later costs nothing extra).
+    Keeps as many as its queued line, extension and repair jobs use, at least one per job.
+    Returns how many were let go."""
+    from worker import CONSTRUCTION_WORKER
+    if not hasattr(ops, 'fire_workers'):
+        return 0
+    have = int(player.get_construction_worker_count() or 0)
+    if have <= 0:
+        return 0
+    jobs = [b for b in (ops.get_build_queue() or []) if b.get('player') is player
+            and b.get('type') in ('line', 'line_extension', 'line_repair')]
+    assigned = sum(int(b.get('assigned_workers', 0) or 0) for b in jobs)
+    keep = max(assigned, len(jobs))
+    idle = have - keep
+    if hasattr(ops, 'get_max_fireable_workers'):
+        idle = min(idle, int(ops.get_max_fireable_workers(player, CONSTRUCTION_WORKER.name) or 0))
+    if idle <= 0:
+        return 0
+    try:
+        r = ops.submit_move(player, 'fire_workers', worker_type_name=CONSTRUCTION_WORKER.name, quantity=idle)
+    except Exception:
+        return 0
+    return idle if isinstance(r, dict) and r.get('success') else 0
+
+
+def _ai_vehicle_fits_line(vehicle, line) -> bool:
+    from vehicle import Trainset, Bus as BusVehicle, Ferry as FerryVessel, Boat
+    if _line_is_ferry(line):
+        return isinstance(vehicle, (FerryVessel, Boat))
+    if _line_is_bus(line):
+        return isinstance(vehicle, BusVehicle)
+    return isinstance(vehicle, Trainset)
+
+
+def _ai_borrow_vehicle_from_other_line(ops, player, lines: dict, line_name: str, line) -> bool:
+    """Move one fitting vehicle onto ``line`` from the company's line with the most (a line
+    keeps at least one). True if one moved."""
+    from vehicle import Trainset
+    donors = []
+    for name in player.get_line_names() or []:
+        donor = lines.get(name)
+        if donor is None or donor is line:
+            continue
+        fitting = [v for v in (getattr(donor, 'vehicles', None) or []) if _ai_vehicle_fits_line(v, line)]
+        if len(getattr(donor, 'vehicles', None) or []) >= 2 and fitting:
+            donors.append((-len(donor.vehicles), name, donor, fitting[-1]))
+    for _n, name, donor, vehicle in sorted(donors, key=lambda d: (d[0], d[1])):
+        try:
+            if isinstance(vehicle, Trainset):
+                ops.submit_move(player, 'unassign_trainset', trainset=vehicle)
+                if _ai_assign_vehicle(ops, player, ops.get_map(), line_name, line):
+                    return True
+            else:
+                ops.submit_move(player, 'assign_vehicle', vehicle=vehicle, line_name=line_name)
+                return True
+        except Exception:
+            continue
+    return False
+
+
+def _ai_serve_every_line(ops, player) -> list:
+    """End of an AI turn: every finished line runs vehicles. For each line ready to earn with
+    none: a spare vehicle of the company's, else one moved from its best-served line, else one
+    bought (with any of its money), then at least the minimum timetable.
+    Returns the names of lines that got a vehicle."""
+    game_map = ops.get_map()
+    lines = game_map.get_lines_by_name() or {}
+    served = []
+    for name in list(player.get_line_names() or []):
+        line = lines.get(name)
+        if line is None or getattr(line, 'vehicles', None):
+            continue
+        if _line_complete_station_count(line) < 2 or not ops.line_is_ready_to_earn(line, player):
+            continue
+        ok = _ai_assign_vehicle(ops, player, game_map, name, line)
+        if not ok:
+            ok = _ai_borrow_vehicle_from_other_line(ops, player, lines, name, line)
+        if not ok:
+            try:
+                ok = _ai_put_vehicle_on_line(ops, player, game_map, name, line)
+            except Exception:
+                ok = False
+        if not ok and not _line_is_ferry(line):
+            wanted = _ai_line_vehicle_class(name, line)
+            for sale in _ai_vehicle_offers(ops, player, line, wanted, budget_share=1.0):
+                if _ai_buy_vehicle_sale(ops, player, sale, budget_share=1.0):
+                    ok = _ai_assign_vehicle(ops, player, game_map, name, line)
+                    break
+        if not ok and _line_is_ferry(line):
+            from vehicle import Ferry as FerryVessel
+            if _ai_buy_road_or_water_vehicle(ops, player, FerryVessel, 'ferries', 0) is not None:
+                ok = _ai_assign_vehicle(ops, player, game_map, name, line)
+        if not ok:
+            continue
+        served.append(name)
+        sched = getattr(line, 'schedule', None) or {}
+        if all(float(sched.get(p, 0) or 0) <= 0 for p in ('peak', 'off_peak', 'night')):
+            for period, value in AI_MIN_SERVICE_SCHEDULE.items():
+                try:
+                    _ai_set_schedule(ops, line, period, float(value))
+                except Exception:
+                    pass
+    return served
+
+
+def ai_plays_to_win(player) -> bool:
+    """AI companies that joined during the game (random spawns) play to win: every vehicle they
+    own runs on a line, and they keep searching for new lines longer while they have idle cash."""
+    return bool(getattr(player, 'is_ai', False)) and (
+        bool(getattr(player, 'ai_plays_to_win', False))
+        or getattr(player, '_ai_join_game_year', None) is not None)
+
+
+def ai_put_idle_vehicles_on_lines(ops, player) -> list:
+    """End of a turn: put every vehicle the company owns that runs on no line onto one of its
+    lines that can take it (trainsets on the rail line that suits them best, buses on the bus
+    line, boats on the ferry line with the fewest vehicles). The same assignments a person can
+    make; engineers are settled after. Returns [(vehicle name, line name)]."""
+    from vehicle import Bus as BusVehicle, Ferry as FerryVessel, Boat
+    lines = ops.get_map().get_lines_by_name() or {}
+    own = [n for n in (player.get_line_names() or []) if n in lines
+           and ops.line_is_ready_to_earn(lines[n], player)]
+    if not own:
+        return []
+    placed = []
+    rail = [n for n in own if not _line_is_bus(lines[n]) and not _line_is_ferry(lines[n])]
+    for ts in list(ops.get_unassigned_trainsets(player) or []):
+        if not rail:
+            break
+        try:
+            best = _pick_best_line_for_trainset(ops, player, ts, rail) or min(
+                rail, key=lambda n: len(getattr(lines[n], 'vehicles', None) or []))
+        except Exception:
+            best = min(rail, key=lambda n: len(getattr(lines[n], 'vehicles', None) or []))
+        for name in [best] + [n for n in rail if n != best]:
+            try:
+                ops.submit_move(player, 'assign_vehicle', vehicle=ts, line_name=name)
+                placed.append((getattr(ts, 'name', 'trainset'), name))
+                break
+            except Exception:
+                continue
+    for v in list(ops.get_unassigned_road_and_water_vehicles(player) or []):
+        if isinstance(v, BusVehicle):
+            fits = [n for n in own if _line_is_bus(lines[n])]
+        elif isinstance(v, (FerryVessel, Boat)):
+            fits = [n for n in own if _line_is_ferry(lines[n])]
+        else:
+            fits = []
+        for name in sorted(fits, key=lambda n: len(getattr(lines[n], 'vehicles', None) or [])):
+            try:
+                ops.submit_move(player, 'assign_vehicle', vehicle=v, line_name=name)
+                placed.append((getattr(v, 'name', 'vehicle'), name))
+                break
+            except Exception:
+                continue
+    return placed
+
+
+def _ai_settle_engineers(ops, player) -> int:
+    """End of an AI turn: every train on a line needs an engineer. Rent one for each train
+    without (while the company can pay and its engineers are not on strike); take the rest off
+    their lines, keeping each line's last vehicle when possible. Returns trains taken off."""
+    from worker import ENGINEER
+    year = ops.get_year()
+    ops.game.drop_unowned_trainsets_from_lines(player)
+    shortfall = int(player.get_assigned_trainsets_count() or 0) - int(player.get_engineer_count() or 0)
+    if shortfall <= 0:
+        return 0
+    if not ops.player_has_active_worker_strike(player):
+        while shortfall > 0:
+            try:
+                if ops.calculate_worker_rental_cost(ENGINEER, 1, year) > ops.get_player_money(player):
+                    break
+                ops.submit_move(player, 'rent_workers', worker_type=ENGINEER, quantity=1)
+            except Exception:
+                break
+            shortfall -= 1
+    shortfall = int(player.get_assigned_trainsets_count() or 0) - int(player.get_engineer_count() or 0)
+    if shortfall <= 0:
+        return 0
+    lines = ops.get_map().get_lines_by_name() or {}
+    # Trains from the busiest-served lines first; a line keeps its last vehicle unless every
+    # line is down to one.
+    counts = {}
+    for name, line in lines.items():
+        counts[name] = len(getattr(line, 'vehicles', None) or [])
+    removed = 0
+    while removed < shortfall:
+        assigned = list(player.get_assigned_trainsets())
+        if not assigned:
+            break
+        # (a train whose line is gone goes first)
+        ts = max(assigned, key=lambda t: counts.get(t.get_line_assignment(), 10 ** 6))
+        if ts.get_line_assignment() in counts:
+            counts[ts.get_line_assignment()] -= 1
+        ops.game.detach_trainset_from_lines(ts)
+        if ts.get_line_assignment() is not None:
+            ts.assign_to_line(None)
+        removed += 1
+    return removed
+
+
+from game_presets import AI_LOAN_SHRINK_FACTOR
 
 
 def _ai_manage_loans(ops, player) -> list:
-    """Borrow when short of cash and the lender rates repayment likely; repay early when rich.
+    """Borrow only when the company needs it (loans cost money); repay early when rich.
 
-    Keeps about AI_LOAN_TARGET_CASH (inflated) on hand: below it the company borrows the
-    difference if the offered repayment chance is at least AI_LOAN_MIN_REPAYMENT_CHANCE (half
-    that when its money is already negative, to stave off bankruptcy). It takes the shortest
-    term whose yearly payment fits in half its net income, else the longest. Above
-    AI_LOAN_REPAY_CASH_MULTIPLE times the target it pays down its dearest loan.
+    It borrows when its cash would not cover its losses for AI_LOAN_DISTRESS_RUNWAY_YEARS (early
+    in the game, AI_EARLY_LOAN_RUNWAY_YEARS), or when it is almost broke (then back up to
+    AI_LOAN_TARGET_CASH, inflated). Offers must rate repayment at least
+    AI_LOAN_MIN_REPAYMENT_CHANCE (lower when losing money early, or close to bankruptcy). It takes
+    the shortest term whose yearly payment fits in half its net income, else the longest (early
+    in the game always the longest). Above AI_LOAN_REPAY_CASH_MULTIPLE times the target it pays
+    down its dearest loan (not while losing money early in the game).
     Returns (action, result) pairs for what it did.
     """
     from game_presets import (
@@ -1127,55 +1485,127 @@ def _ai_manage_loans(ops, player) -> list:
         return []
     if hasattr(ops, 'is_player_eliminated') and ops.is_player_eliminated(player):
         return []
+    from game_presets import (
+        AI_EARLY_LOAN_MIN_REPAYMENT_CHANCE, AI_EARLY_LOAN_RUNWAY_YEARS, AI_EARLY_LOAN_YEARS,
+        AI_LOAN_ALMOST_BROKE_CASH, AI_LOAN_DISTRESS_MIN_REPAYMENT_CHANCE, AI_LOAN_DISTRESS_RUNWAY_YEARS,
+    )
     actions = []
     money = int(ops.get_player_money(player))
     target = int(ops.inflate_economic_value(AI_LOAN_TARGET_CASH, max_factor=10.0))
-    loans_now = ops.get_player_loans(player)
-    if loans_now and money > target * AI_LOAN_REPAY_CASH_MULTIPLE:
-        index = max(range(len(loans_now)), key=lambda i: loans_now[i]['rate'])
-        spare = money - target * (AI_LOAN_REPAY_CASH_MULTIPLE - 1)
-        result = ops.repay_loan(player, index, min(spare, loans_now[index]['balance']))
-        if result.get('success'):
-            actions.append(('repay_loan', result))
-        return actions
     try:
         net = float(ops.get_player_financial_summary(player, ops.get_year()).get('net', 0) or 0)
     except Exception:
         net = 0.0
-    # Close to bankruptcy: the cash would not last AI_LOAN_DISTRESS_RUNWAY_YEARS at the current
-    # loss. Borrow enough to cover that, taking riskier (dearer) loans than usual.
-    from game_presets import AI_LOAN_DISTRESS_MIN_REPAYMENT_CHANCE, AI_LOAN_DISTRESS_RUNWAY_YEARS
     loss = max(0.0, -net, -float(getattr(player, 'last_year_net', 0) or 0))
-    distressed = loss > 0 and money < loss * AI_LOAN_DISTRESS_RUNWAY_YEARS
-    # Almost broke (whatever last year looked like): always borrow back up to the target.
-    from game_presets import AI_LOAN_ALMOST_BROKE_CASH
-    if money < int(ops.inflate_economic_value(AI_LOAN_ALMOST_BROKE_CASH, max_factor=10.0)):
-        distressed = True
-    if distressed:
-        target = max(target, int(loss * AI_LOAN_DISTRESS_RUNWAY_YEARS))
-    if money >= target:
+    # Early in the game a company losing money covers more years of losses, on long terms,
+    # and repays nothing early.
+    early = loss > 0 and _years_from_game_start(ops, ops.get_year()) < AI_EARLY_LOAN_YEARS
+    loans_now = ops.get_player_loans(player)
+    if loans_now and not early and money > target * AI_LOAN_REPAY_CASH_MULTIPLE:
+        index = max(range(len(loans_now)), key=lambda i: loans_now[i]['rate'])
+        spare = money - target * (AI_LOAN_REPAY_CASH_MULTIPLE - 1)
+        result = ops.submit_move(player, 'repay_loan', index=index, amount=min(spare, loans_now[index]['balance']))
+        if result.get('success'):
+            actions.append(('repay_loan', result))
         return actions
+    # Only borrow what is needed: enough to cover the losses for the runway years, or (almost
+    # broke) back up to the target.
+    runway = AI_EARLY_LOAN_RUNWAY_YEARS if early else AI_LOAN_DISTRESS_RUNWAY_YEARS
+    needed = int(loss * runway)
+    almost_broke = money < int(ops.inflate_economic_value(AI_LOAN_ALMOST_BROKE_CASH, max_factor=10.0))
+    if almost_broke:
+        needed = max(needed, target)
+    distressed = almost_broke or (loss > 0 and money < loss * AI_LOAN_DISTRESS_RUNWAY_YEARS)
+    if money >= needed:
+        return actions
+    target = needed
     probe = ops.get_loan_offer(player, 0)
     amount = min(target - money, probe['maximum'])
     if amount < probe['minimum']:
         return actions
     min_chance = AI_LOAN_MIN_REPAYMENT_CHANCE * (0.5 if money < 0 else 1.0)
+    if early:
+        min_chance = min(min_chance, AI_EARLY_LOAN_MIN_REPAYMENT_CHANCE)
     if distressed:
         min_chance = min(min_chance, AI_LOAN_DISTRESS_MIN_REPAYMENT_CHANCE)
-    chosen = None
-    for years in range(LOAN_MIN_TERM_YEARS, LOAN_MAX_TERM_YEARS + 1, 5):
-        offer = ops.get_loan_offer(player, amount, years)
-        if not offer.get('allowed') or offer['chance'] < min_chance:
-            continue
-        chosen = offer
-        if net > 0 and offer['payment'] <= net / 2:
+    terms = list(range(LOAN_MIN_TERM_YEARS, LOAN_MAX_TERM_YEARS + 1, 5))
+    if early:
+        terms = [LOAN_MAX_TERM_YEARS]  # smallest yearly payments while the network grows
+    # Lenders rate a smaller loan as likelier to be repaid: when the whole amount is refused,
+    # borrow less rather than nothing.
+    while True:
+        chosen = None
+        for years in terms:
+            offer = ops.get_loan_offer(player, amount, years)
+            if not offer.get('allowed') or offer['chance'] < min_chance:
+                continue
+            chosen = offer
+            if net > 0 and offer['payment'] <= net / 2:
+                break
+        if chosen is not None or amount <= probe['minimum']:
             break
+        amount = max(int(probe['minimum']), int(amount * AI_LOAN_SHRINK_FACTOR))
     if chosen is None:
         return actions
-    result = ops.take_loan(player, chosen['amount'], chosen['years'])
+    result = ops.submit_move(player, 'take_loan', amount=chosen['amount'], years=chosen['years'])
     if result.get('success'):
         actions.append(('take_loan', result))
     return actions
+
+
+def _ai_projected_year_end_cash(ops, player) -> int:
+    """Cash the company expects to have after this year end: its money now, less the larger of
+    the forecast loss and last year's loss, less this year's loan payments."""
+    money = int(ops.get_player_money(player))
+    try:
+        net = float(ops.get_player_financial_summary(player, ops.get_year()).get('net', 0) or 0)
+    except Exception:
+        net = 0.0
+    loss = max(0.0, -net, -float(getattr(player, 'last_year_net', 0) or 0))
+    payments = sum(int(loan.get('payment', 0) or 0) for loan in (ops.get_player_loans(player) or []))
+    return int(money - loss - payments)
+
+
+def ai_year_end_survival_loan(ops, player) -> Optional[dict]:
+    """End of an AI turn, after its spending: if the coming year end would leave the company
+    below AI_LOAN_ALMOST_BROKE_CASH (inflated), borrow now, while lenders still will. Normally it
+    accepts offers rated at least AI_LOAN_DISTRESS_MIN_REPAYMENT_CHANCE; when the year end would
+    otherwise bankrupt it, any loan the lenders allow that keeps it above zero (a risky loan
+    beats bankruptcy). Longest term first (smallest payments); smaller amounts when refused.
+    The same take_loan a person uses."""
+    from game_presets import (
+        AI_LOAN_ALMOST_BROKE_CASH, AI_LOAN_DISTRESS_MIN_REPAYMENT_CHANCE, LOAN_MAX_TERM_YEARS,
+        LOAN_MIN_TERM_YEARS,
+    )
+    if not getattr(player, 'is_ai', False) or ops is None or not hasattr(ops, 'get_loan_offer'):
+        return None
+    if hasattr(ops, 'is_player_eliminated') and ops.is_player_eliminated(player):
+        return None
+    projected = _ai_projected_year_end_cash(ops, player)
+    cushion = int(ops.inflate_economic_value(AI_LOAN_ALMOST_BROKE_CASH, max_factor=10.0))
+    if projected >= cushion:
+        return None
+    probe = ops.get_loan_offer(player, 0, LOAN_MAX_TERM_YEARS)
+    minimum, maximum = int(probe['minimum']), int(probe['maximum'])
+    wanted = min(maximum, int((cushion - projected) * 1.1))
+    if wanted < minimum:
+        return None
+    # (a new loan's first payment falls due at this year end too: need a little over the gap)
+    must = max(minimum, -projected + 1)
+    life_or_death = projected <= 0
+    floor = 0.0 if life_or_death else AI_LOAN_DISTRESS_MIN_REPAYMENT_CHANCE
+    terms = list(range(LOAN_MAX_TERM_YEARS, LOAN_MIN_TERM_YEARS - 1, -5))
+    amount = wanted
+    while True:
+        for years in terms:
+            offer = ops.get_loan_offer(player, amount, years)
+            if offer.get('allowed') and offer['chance'] >= floor:
+                result = ops.submit_move(player, 'take_loan', amount=offer['amount'], years=offer['years'])
+                return result if result.get('success') else None
+        lowest = must if life_or_death else minimum
+        if amount <= lowest:
+            return None
+        amount = max(lowest, int(amount * AI_LOAN_SHRINK_FACTOR))
 
 
 def ai_emergency_loan(ops, player) -> Optional[dict]:
@@ -1193,7 +1623,7 @@ def ai_emergency_loan(ops, player) -> Optional[dict]:
         amount = min(int(probe['maximum']), -money + cushion)
         if amount < int(probe['minimum']) or amount <= -money:
             return None
-        result = ops.take_loan(player, amount, LOAN_MAX_TERM_YEARS)
+        result = ops.submit_move(player, 'take_loan', amount=amount, years=LOAN_MAX_TERM_YEARS)
     except Exception:
         return None
     return result if result.get('success') else None
@@ -1508,7 +1938,7 @@ def _run_ai_turn(ops, player, progress_callback=None, deadline_sec=None, *, _str
                 )
                 if extend_result:
                     _do_action('extend_line', extend_result)
-        if progress_callback:
+        if progress_callback and not (name == 'set_schedule' and isinstance(getattr(ops, '_ai_schedule_plan', None), dict)):
             progress_callback(player.get_name(), _format_ai_action(name, result))
 
     def _refresh_spendable():
@@ -1668,7 +2098,7 @@ def _run_ai_turn(ops, player, progress_callback=None, deadline_sec=None, *, _str
             if not unassigned_now:
                 break
             try:
-                sell_result = ops.sell_trainset_for_half_price(unassigned_now[0], player)
+                sell_result = ops.submit_move(player, 'sell_trainset', trainset=unassigned_now[0])
                 if sell_result and sell_result.get('sale_price', 0) > 0:
                     _do_action('sell_trainset', sell_result)
                 else:
@@ -1865,8 +2295,14 @@ def _run_ai_turn(ops, player, progress_callback=None, deadline_sec=None, *, _str
                 if single_line_growth_until_win:
                     keep_qty = min(assigned_trainsets, 1)
                 elif net_income < -1500 and money < 20000:
-                    # Deep-loss guard: preserve the company over continuous negative burn.
-                    keep_qty = 0
+                    # Deep-loss guard: preserve the company over continuous negative burn, but
+                    # every completed line keeps running (one train each keeps its engineer).
+                    from vehicle import Trainset as _TS
+                    _lines_d = game_map.get_lines_by_name() if game_map is not None else {}
+                    keep_qty = sum(
+                        1 for _ln in (player.get_line_names() or [])
+                        if any(isinstance(_v, _TS) for _v in (getattr(_lines_d.get(_ln), 'vehicles', None) or []))
+                    )
                 else:
                     keep_qty = max(assigned_trainsets, 1 if has_line_ready_for_trainset else 0)
             elif wtype.name == MAINTENANCE_WORKER.name:
@@ -1880,7 +2316,7 @@ def _run_ai_turn(ops, player, progress_callback=None, deadline_sec=None, *, _str
             qty_to_fire = min(qty_to_fire, max_fireable)
             if qty_to_fire <= 0:
                 continue
-            yearly_save = int(wtype.get_yearly_cost(current_year) * qty_to_fire)
+            yearly_save = int(wtype.get_yearly_cost(current_year, rental.get_salary_multiplier()) * qty_to_fire)
             # Simple risk penalty tuned per worker type; fire only when savings are convincingly better.
             risk_penalty = 0
             if (
@@ -1904,7 +2340,7 @@ def _run_ai_turn(ops, player, progress_callback=None, deadline_sec=None, *, _str
             return None
         _score, worker_name, qty_to_fire = best
         try:
-            r = ops.fire_workers(player, worker_name, qty_to_fire)
+            r = ops.submit_move(player, 'fire_workers', worker_type_name=worker_name, quantity=qty_to_fire)
             return r if r.get("success") else None
         except Exception:
             return None
@@ -2423,7 +2859,10 @@ def _run_ai_turn(ops, player, progress_callback=None, deadline_sec=None, *, _str
                 return rescue
         # Assign trainsets only to lines with 2+ stations; need at least 1 engineer or trainset gets unassigned at year advance
         unassigned = ops.get_unassigned_trainsets(player)
-        lines_with_stations = [ln for ln in lines if map_lines.get(ln) and len((map_lines.get(ln).get_stations() if hasattr(map_lines.get(ln), 'get_stations') else [])) >= 2]
+        # (Rail lines only: a trainset cannot run on a bus or ferry line.)
+        lines_with_stations = [ln for ln in lines if map_lines.get(ln) and not _line_is_bus(map_lines.get(ln))
+                               and not _line_is_ferry(map_lines.get(ln))
+                               and len((map_lines.get(ln).get_stations() if hasattr(map_lines.get(ln), 'get_stations') else [])) >= 2]
         if unassigned and lines_with_stations and not any(r[0] == 'assign_trainset' for r in results):
             eng = int(player.get_engineer_count() or 0)
             asg = int(ops.get_player_assigned_trainsets_count(player) if hasattr(ops, 'get_player_assigned_trainsets_count') else 0)
@@ -2451,7 +2890,7 @@ def _run_ai_turn(ops, player, progress_callback=None, deadline_sec=None, *, _str
                     best_line = _pick_best_line_for_trainset(ops, player, ts, lines_with_stations)
                     if best_line:
                         try:
-                            ops.assign_trainset_to_line(ts, best_line)
+                            ops.submit_move(player, 'assign_trainset', trainset=ts, line_name=best_line)
                             return ('assign_trainset', {'line': best_line})
                         except Exception:
                             pass
@@ -2596,8 +3035,8 @@ def _run_ai_turn(ops, player, progress_callback=None, deadline_sec=None, *, _str
     # No completed lines: merge (if desperate) or build / buy line before any other action (incl. bankruptcy sells).
     no_line_names = len(player.get_line_names()) == 0
     if no_line_names and not ops.is_player_eliminated(player):
-        if hasattr(ops, 'try_ai_desperate_merge_no_lines') and ops.is_player_desperate(player):
-            mr = ops.try_ai_desperate_merge_no_lines(player)
+        if hasattr(ops, 'submit_move') and ops.is_player_desperate(player):
+            mr = ops.submit_move(player, 'merge_into_another')
             if mr and mr.get('success'):
                 _do_action('merge', mr)
                 validate_ai_turn_results(ops, player, results)
@@ -2628,11 +3067,40 @@ def _run_ai_turn(ops, player, progress_callback=None, deadline_sec=None, *, _str
         # the main slot loop (e.g. rent_workers) and fallbacks. Clearing slots caused year-1830 idle turns when
         # stochastic OSM build failed once.
 
+    # A desperate company (little money and no line that pays) asks another AI to take it over.
+    if (player.get_line_names() and not _turn_time_exceeded() and hasattr(ops, 'is_player_desperate')
+            and ops.is_player_desperate(player)):
+        try:
+            mr = ops.submit_move(player, 'merge_into_another')
+        except Exception:
+            mr = None
+        if mr and mr.get('success'):
+            _do_action('merge', mr)
+            validate_ai_turn_results(ops, player, results)
+            return results
+
+    # Workers a war's draft took are hired back, as far as the money goes.
+    if getattr(player, 'war_workers_to_rehire', None) and not _turn_time_exceeded():
+        for entry in _ai_rehire_after_war(ops, player):
+            _do_action('rent_workers', entry)
+
+    # Losing lines are rescued (fare, timetable, spare vehicles) before anything is sold off
+    # them, and sold only when that fails for years.
+    if not _turn_time_exceeded() and game_map is not None:
+        try:
+            rescued = _ai_rescue_losing_lines(ops, player, game_map)
+        except Exception:
+            rescued = []
+        for entry in rescued:
+            _do_action('rescue_losing_line', entry)
+        if rescued:
+            money = ops.get_player_money(player)
+
     # Low-cash guard: liquidate idle trainsets before bankruptcy threshold is hit.
     if money < _inf(5000) and not _turn_time_exceeded() and hasattr(ops, 'sell_trainset_for_half_price'):
         for ts in list(ops.get_unassigned_trainsets(player) or [])[:2]:
             try:
-                r = ops.sell_trainset_for_half_price(ts, player)
+                r = ops.submit_move(player, 'sell_trainset', trainset=ts)
                 if r.get('sale_price', 0):
                     _do_action('sell_trainset', r)
                     break
@@ -2648,15 +3116,12 @@ def _run_ai_turn(ops, player, progress_callback=None, deadline_sec=None, *, _str
         and money < _inf(35000)
         and hasattr(ops, 'sell_trainset_for_half_price')
     ):
-        assigned_for_sale = [
-            ts for ts in (player.get_trainsets() or [])
-            if hasattr(ts, 'get_line_assignment') and ts.get_line_assignment()
-        ]
+        # (never a line's last vehicle: every completed line keeps running; losing lines first)
+        assigned_for_sale = _ai_in_service_sale_order(player, game_map)
         if assigned_for_sale:
             try:
                 ts = assigned_for_sale[0]
-                ts.assign_to_line(None)
-                r = ops.sell_trainset_for_half_price(ts, player)
+                r = ops.submit_move(player, 'sell_trainset', trainset=ts)  # takes it off its line too
                 if r.get('sale_price', 0):
                     _do_action('sell_trainset', r)
             except Exception:
@@ -2666,15 +3131,12 @@ def _run_ai_turn(ops, player, progress_callback=None, deadline_sec=None, *, _str
     if about_to_go_bankrupt and not _turn_time_exceeded():
         # 0) If all easy cash is tied in assigned trainsets, unassign one and liquidate it.
         if hasattr(ops, 'sell_trainset_for_half_price'):
-            assigned_trainsets = [
-                ts for ts in (player.get_trainsets() or [])
-                if hasattr(ts, 'get_line_assignment') and ts.get_line_assignment()
-            ]
+            # (never a line's last vehicle: every completed line keeps running; losing lines first)
+            assigned_trainsets = _ai_in_service_sale_order(player, game_map)
             if assigned_trainsets:
                 try:
                     ts = assigned_trainsets[0]
-                    ts.assign_to_line(None)
-                    r = ops.sell_trainset_for_half_price(ts, player)
+                    r = ops.submit_move(player, 'sell_trainset', trainset=ts)  # takes it off its line too
                     if r.get('sale_price', 0):
                         _do_action('sell_trainset', r)
                 except Exception:
@@ -2686,7 +3148,7 @@ def _run_ai_turn(ops, player, progress_callback=None, deadline_sec=None, *, _str
                 if _turn_time_exceeded():
                     break
                 try:
-                    r = ops.sell_trainset_for_half_price(ts, player)
+                    r = ops.submit_move(player, 'sell_trainset', trainset=ts)
                     if r.get('sale_price', 0):
                         _do_action('sell_trainset', r)
                         if ops.get_player_money(player) > 0:
@@ -2699,7 +3161,7 @@ def _run_ai_turn(ops, player, progress_callback=None, deadline_sec=None, *, _str
             if spare_locomotives and hasattr(ops, 'sell_locomotive_for_half_price'):
                 try:
                     loco = spare_locomotives[0]
-                    r = ops.sell_locomotive_for_half_price(loco, player)
+                    r = ops.submit_move(player, 'sell_locomotive', locomotive=loco)
                     if r.get('sale_price', 0):
                         _do_action('sell_locomotive', r)
                 except Exception:
@@ -2709,7 +3171,7 @@ def _run_ai_turn(ops, player, progress_callback=None, deadline_sec=None, *, _str
             if spare_railcars and hasattr(ops, 'sell_railcar_for_half_price'):
                 try:
                     rc = spare_railcars[0]
-                    r = ops.sell_railcar_for_half_price(rc, player)
+                    r = ops.submit_move(player, 'sell_railcar', railcar=rc)
                     if r.get('sale_price', 0):
                         _do_action('sell_railcar', r)
                 except Exception:
@@ -2721,7 +3183,7 @@ def _run_ai_turn(ops, player, progress_callback=None, deadline_sec=None, *, _str
                 max_fire = ops.get_max_fireable_workers(player, wname)
                 if max_fire >= 1:
                     try:
-                        r = ops.fire_workers(player, wname, max_fire)
+                        r = ops.submit_move(player, 'fire_workers', worker_type_name=wname, quantity=max_fire)
                         if r.get('success'):
                             _do_action('fire_workers', r)
                             break
@@ -2806,6 +3268,13 @@ def _run_ai_turn(ops, player, progress_callback=None, deadline_sec=None, *, _str
                 break
 
     _ai_keep_worker_salaries_safe()
+    # Lawyers with nothing to do draft a permanent tax cut; ready drafts go to the committee.
+    if not _turn_time_exceeded():
+        try:
+            for _law_action in _ai_draft_and_submit_tax_laws(ops, player):
+                _do_action(_law_action[0], _law_action[1])
+        except Exception:
+            pass
 
     if has_lines:
         force_schedule_lines = set(_lines_needing_schedule_timetable(map_lines, player, ops))
@@ -2950,7 +3419,9 @@ def _run_ai_turn(ops, player, progress_callback=None, deadline_sec=None, *, _str
                         break
         if len(results) == 0:
             unassigned = ops.get_unassigned_trainsets(player)
-            rail_lines = (ops.get_player_rail_line_names(player) if hasattr(ops, 'get_player_rail_line_names') else None) or (lines or [])
+            # (Rail lines only: with none, there is nowhere to put a trainset.)
+            rail_lines = [ln for ln in (lines or []) if map_lines.get(ln) and not _line_is_bus(map_lines.get(ln))
+                          and not _line_is_ferry(map_lines.get(ln))]
             lines_with_stations = [ln for ln in rail_lines if map_lines.get(ln) and len((map_lines.get(ln).get_stations() if hasattr(map_lines.get(ln), 'get_stations') else [])) >= 2]
             if unassigned and lines_with_stations:
                 asg = int(ops.get_player_assigned_trainsets_count(player) if hasattr(ops, 'get_player_assigned_trainsets_count') else 0)
@@ -2966,7 +3437,7 @@ def _run_ai_turn(ops, player, progress_callback=None, deadline_sec=None, *, _str
                 best_line = _pick_best_line_for_trainset(ops, player, ts, lines_with_stations)
                 if best_line:
                     try:
-                        ops.assign_trainset_to_line(ts, best_line)
+                        ops.submit_move(player, 'assign_trainset', trainset=ts, line_name=best_line)
                         _do_action('assign_trainset', {'line': best_line})
                     except Exception:
                         pass
@@ -3178,7 +3649,7 @@ def _run_ai_turn(ops, player, progress_callback=None, deadline_sec=None, *, _str
     })
     _PASSIVE_ONLY_ACTIONS = frozenset({
         'set_fares', 'set_schedule', 'fire_workers', 'sell_trainset', 'sell_locomotive',
-        'sell_railcar', 'adjust_worker_salary', 'file_lawsuit',
+        'sell_railcar', 'adjust_worker_salary', 'file_lawsuit', 'rescue_losing_line',
     })
 
     def _try_force_core_network_expansion() -> bool:
@@ -3303,7 +3774,7 @@ def _run_ai_turn(ops, player, progress_callback=None, deadline_sec=None, *, _str
             best_line = _pick_best_line_for_trainset(ops, player, ts, lines_with_stations)
             if best_line:
                 try:
-                    ops.assign_trainset_to_line(ts, best_line)
+                    ops.submit_move(player, 'assign_trainset', trainset=ts, line_name=best_line)
                     _do_action('assign_trainset', {'line': best_line})
                     return
                 except Exception:
@@ -3387,6 +3858,8 @@ def _run_ai_turn(ops, player, progress_callback=None, deadline_sec=None, *, _str
     if ops is not None:
         from game_presets import AI_CASH_EXPANSION_MAX_EXTRA_SECONDS, AI_CASH_EXPANSION_SECONDS_PER_LINE
         extra = 15.0 + min(AI_CASH_EXPANSION_MAX_EXTRA_SECONDS, AI_CASH_EXPANSION_SECONDS_PER_LINE * expansion)
+        if ai_plays_to_win(player) and expansion:
+            extra *= 2   # (more searches: see the expansion below)
         ops._ai_turn_deadline_mono = max(float(getattr(ops, '_ai_turn_deadline_mono', 0) or 0),
                                          time.monotonic() + extra)
 
@@ -3399,6 +3872,13 @@ def _run_ai_turn(ops, player, progress_callback=None, deadline_sec=None, *, _str
             relieved = []
         for entry in relieved:
             _do_action('relieve_full_line', entry)
+        # Lines that pay well but run as often as their vehicles allow get more vehicles.
+        try:
+            grown = _ai_grow_paying_lines(ops, player, game_map)
+        except Exception:
+            grown = []
+        for entry in grown:
+            _do_action('grow_paying_line', entry)
 
     # A company sitting on far more cash than it needs expands quickly: more new lines this turn
     # (extensions where it may not open more lines), never leaving the money idle.
@@ -3407,8 +3887,10 @@ def _run_ai_turn(ops, player, progress_callback=None, deadline_sec=None, *, _str
         try:
             # Searches are random: a failed one is retried; two failures in a row end the expansion.
             failures = opened = 0
-            for _ in range(expansion + 2):
-                if _ai_turn_time_low(ops, 15.0) or failures >= 2 or opened >= expansion:
+            # Companies playing to win (see ai_plays_to_win) keep trying after more misses.
+            max_failures = 4 if ai_plays_to_win(player) else 2
+            for _ in range(expansion + max_failures):
+                if _ai_turn_time_low(ops, 15.0) or failures >= max_failures or opened >= expansion:
                     break
                 spend_now = _refresh_spendable()
                 built = None
@@ -4080,7 +4562,7 @@ def _ai_try_assign_trainset_to_line(
     if ts is None:
         ts = unassigned[0]
     try:
-        ops.assign_trainset_to_line(ts, line_name)
+        ops.submit_move(player, 'assign_trainset', trainset=ts, line_name=line_name)
         return {'line': line_name}
     except Exception:
         return None
@@ -4088,8 +4570,26 @@ def _ai_try_assign_trainset_to_line(
 
 # A line that turned riders away last year gets up to this many extra vehicles in one turn.
 AI_FULL_LINE_MAX_NEW_VEHICLES = 8
+# Crowding counts as a full line once the riders it put off reach this share of the line's riders.
+AI_CROWDING_RELIEF_MIN_SHARE = 0.10
 # Cash the company keeps when buying capacity for full lines.
 AI_FULL_LINE_CASH_RESERVE = 5000
+# A line whose timetable already runs as often as its vehicles allow gets more vehicles when the
+# extra riders' fares would beat their cost (_ai_more_service_pays; more service brings more
+# riders, not only room for the ones it has): up to AI_SERVICE_GROWTH_MAX_NEW_VEHICLES a turn,
+# until its peak service reaches AI_SERVICE_GROWTH_TARGET_PEAK trains an hour.
+AI_SERVICE_GROWTH_MAX_NEW_VEHICLES = 2
+AI_SERVICE_GROWTH_TARGET_PEAK = 8.0
+# Riders wait for a line only if it comes often; a line run rarely loses riders to walking. A line
+# running below AI_SERVICE_GROWTH_TARGET_PEAK at the peak gets AI_SERVICE_TRIAL_VEHICLES more
+# vehicles when the ridership model expects the extra riders' fares to beat the extra running
+# costs, vehicle upkeep and a share of the vehicles' price (1 / AI_SERVICE_TRIAL_PAYBACK_YEARS a
+# year) by AI_SERVICE_TRIAL_MARGIN. The new service is then not cut for AI_SERVICE_TRIAL_YEARS
+# years, so riders have time to come.
+AI_SERVICE_TRIAL_VEHICLES = 2
+AI_SERVICE_TRIAL_PAYBACK_YEARS = 5
+AI_SERVICE_TRIAL_MARGIN = 1.2
+AI_SERVICE_TRIAL_YEARS = 2
 
 
 def _ai_spare_railcar_for(ops, player, trainset):
@@ -4134,7 +4634,7 @@ def _ai_buy_railcar_for(ops, player, trainset, reserve: int):
     for _key, _price, _id, sale, name in sorted(offers, key=lambda o: o[:3]):
         before = list(getattr(player, 'railcars', None) or [])
         try:
-            ops.buy_vehicle_complete(sale, player, year)
+            ops.submit_move(player, 'buy_vehicle', sale_item=sale)
         except Exception:
             continue
         new = [c for c in (getattr(player, 'railcars', None) or []) if all(c is not b for b in before)]
@@ -4145,6 +4645,20 @@ def _ai_buy_railcar_for(ops, player, trainset, reserve: int):
     return None
 
 
+def _ai_extension_cost(ops, game_map, line_name, additional_points, extend_from_end, full_pts,
+                       preset_name, estimate: int) -> int:
+    """What the extension will really cost (what a human pays: Operations.calculate_extend_cost),
+    or ``estimate`` times the construction multiplier if that cannot be worked out."""
+    try:
+        elev = _get_safe_elevation_levels(full_pts, game_map, preset_name or '', base='street')
+        return int(ops.calculate_extend_cost(line_name, additional_points, extend_from_end, elev)['cost'])
+    except ValueError:
+        return 10 ** 12   # the extension breaks a building rule: never affordable
+    except Exception:
+        from game_presets import LINE_CONSTRUCTION_COST_MULTIPLIER
+        return int(estimate * LINE_CONSTRUCTION_COST_MULTIPLIER)
+
+
 def _ai_fill_trainsets_with_railcars(ops, player, line, reserve: int) -> int:
     """Add railcars to every trainset on the line until each pulls its maximum. Returns cars added."""
     from vehicle import Trainset
@@ -4153,15 +4667,15 @@ def _ai_fill_trainsets_with_railcars(ops, player, line, reserve: int) -> int:
         if not isinstance(ts, Trainset):
             continue
         loco = getattr(ts, 'locomotive', None)
-        if not loco or not getattr(loco, 'can_have_railcars', False):
-            continue
+        if not loco or not getattr(loco, 'can_have_railcars', False) or getattr(ts, 'self_contained', False):
+            continue  # (a multiple unit's size was fixed when it was bought)
         max_cars = loco.max_cars if loco.max_cars is not None else Trainset.DEFAULT_MAX_RAILCARS
         while len(ts.cars) < max_cars:
             car = _ai_spare_railcar_for(ops, player, ts) or _ai_buy_railcar_for(ops, player, ts, reserve)
             if car is None:
                 break
             try:
-                ops.add_railcar_to_trainset_for_player(player, ts, car)
+                ops.submit_move(player, 'add_railcar', trainset=ts, railcar=car)
             except Exception:
                 break
             added += 1
@@ -4203,7 +4717,7 @@ def _ai_buy_road_or_water_vehicle(ops, player, cls, attr: str, reserve: int):
     for *_k, sale in sorted(offers, key=lambda o: o[:3]):
         before = list(getattr(player, attr, None) or [])
         try:
-            ops.buy_vehicle_complete(sale, player, year)
+            ops.submit_move(player, 'buy_vehicle', sale_item=sale)
         except Exception:
             continue
         new = [v for v in (getattr(player, attr, None) or []) if all(v is not b for b in before)]
@@ -4222,13 +4736,10 @@ def _ai_add_vehicle_to_full_line(ops, player, game_map, line_name: str, line, re
              or _ai_buy_road_or_water_vehicle(ops, player, cls, attr, reserve))
         if v is None:
             return False
-        line.vehicles.append(v)
-        if hasattr(v, 'assign_to_line'):
-            try:
-                v.assign_to_line(line_name)
-            except Exception:
-                pass
-        ops.enforce_line_schedule_limits(line)
+        try:
+            ops.submit_move(player, 'assign_vehicle', vehicle=v, line_name=line_name)
+        except Exception:
+            return False
         return len(line.vehicles) > before
     # Rail: each extra train needs a driver (engineer).
     spendable = max(0, int(ops.get_player_money(player)) - reserve)
@@ -4243,13 +4754,46 @@ def _ai_add_vehicle_to_full_line(ops, player, game_map, line_name: str, line, re
     return len(getattr(line, 'vehicles', None) or []) > before
 
 
+def _ai_peak_capacity_at_max(ops, line) -> float:
+    """Peak seats the line would offer running the most trains/hour its fleet allows (the
+    schedule itself is left as it is)."""
+    from game_presets import CAPACITY_PERIOD
+    saved = dict(getattr(line, 'schedule', None) or {})
+    try:
+        line.set_schedule_frequency(CAPACITY_PERIOD, line.get_max_frequency_per_hour(CAPACITY_PERIOD))
+        return float(ops.get_line_peak_capacity(line) or 0)
+    finally:
+        line.schedule.clear()
+        line.schedule.update(saved)
+
+
+def _ai_unmet_riders(ops) -> dict:
+    """Riders each line lost last year for want of room: those full trains turned away, plus
+    those crowding put off once that is at least AI_CROWDING_RELIEF_MIN_SHARE of its riders."""
+    turned = dict(getattr(ops, 'last_turned_away_riders', None) or {})
+    crowded = dict(getattr(ops, 'last_crowded_riders', None) or {})
+    period_riders = dict(getattr(ops, 'last_line_period_riders', None) or {})
+    unmet = {}
+    for ln in set(turned) | set(crowded):
+        lost = float(turned.get(ln, 0) or 0)
+        put_off = float(crowded.get(ln, 0) or 0)
+        riders = sum(float(v or 0) for v in (period_riders.get(ln) or {}).values())
+        if put_off > 0 and put_off >= AI_CROWDING_RELIEF_MIN_SHARE * riders:
+            lost += put_off
+        if lost > 0:
+            unmet[ln] = lost
+    return unmet
+
+
 def _ai_relieve_full_lines(ops, player, game_map) -> list:
-    """Lines that turned riders away last year (ops.last_turned_away_riders) get every bit of
-    capacity the company can afford: railcars on every trainset up to its maximum, then extra
+    """Lines that turned riders away last year (ops.last_turned_away_riders), or whose crowding
+    put off many would-be riders (ops.last_crowded_riders, see _ai_unmet_riders), where those
+    riders' fares would pay more than another vehicle costs a year, get the capacity that pays
+    and the company can afford: railcars on every trainset up to its maximum, then extra
     vehicles (each filled with railcars), and the most trains/hour the fleet allows at the peak
     (the only period that limits riders). Returns a summary per line."""
     from game_presets import CAPACITY_PERIOD, RIDERSHIP_CAPACITY_RIDER_MULTIPLIER, ridership_period_share
-    turned = dict(getattr(ops, 'last_turned_away_riders', None) or {})
+    turned = _ai_unmet_riders(ops)
     if not turned or not game_map:
         return []
     map_lines = game_map.get_lines_by_name() or {}
@@ -4263,32 +4807,446 @@ def _ai_relieve_full_lines(ops, player, game_map) -> list:
         line = map_lines[ln]
         if not getattr(line, 'vehicles', None):
             continue
+        # More seats only when the riders turned away would pay more than another vehicle costs
+        # a year (its share of running the line, and its upkeep): more profit, not just more riders.
+        fare = float(ops.get_line_fare(line) or 0)
+        vehicle_cost = _ai_vehicle_year_cost(ops, line)
+        if float(turned[ln]) * fare <= vehicle_cost:
+            continue
         cars = _ai_fill_trainsets_with_railcars(ops, player, line, reserve)
-        # Peak seats still missing: the turned-away riders at the peak, each counted 3 times.
+        # Peak seats still missing: the riders lost at the peak, each counted 3 times.
         missing = (float(turned[ln]) * ridership_period_share(CAPACITY_PERIOD, ops.get_year())
                    * RIDERSHIP_CAPACITY_RIDER_MULTIPLIER)
         added_vehicles = 0
+        per_rider_seats = max(1e-9, ridership_period_share(CAPACITY_PERIOD, ops.get_year())
+                              * RIDERSHIP_CAPACITY_RIDER_MULTIPLIER)
         for _ in range(AI_FULL_LINE_MAX_NEW_VEHICLES):
             if missing <= 0 or int(ops.get_player_money(player)) <= reserve:
                 break
-            seats_before = float(ops.get_line_peak_capacity(line) or 0)
-            line.set_schedule_frequency(CAPACITY_PERIOD, line.get_max_frequency_per_hour(CAPACITY_PERIOD))
-            seats_before = max(seats_before, float(ops.get_line_peak_capacity(line) or 0))
+            if (missing / per_rider_seats) * fare <= vehicle_cost:
+                break   # (the riders still turned away would not pay for another vehicle)
+            seats_before = max(float(ops.get_line_peak_capacity(line) or 0), _ai_peak_capacity_at_max(ops, line))
             if not _ai_add_vehicle_to_full_line(ops, player, game_map, ln, line, reserve):
                 break
             cars += _ai_fill_trainsets_with_railcars(ops, player, line, reserve)
-            line.set_schedule_frequency(CAPACITY_PERIOD, line.get_max_frequency_per_hour(CAPACITY_PERIOD))
-            gained = float(ops.get_line_peak_capacity(line) or 0) - seats_before
+            gained = _ai_peak_capacity_at_max(ops, line) - seats_before
             added_vehicles += 1
             if gained <= 0:
                 break  # the line cannot run more often (e.g. a full busway)
             missing -= gained
-        # Run as many trains as the fleet allows at the peak.
-        line.set_schedule_frequency(CAPACITY_PERIOD, line.get_max_frequency_per_hour(CAPACITY_PERIOD))
+        # Run as many trains as the fleet allows at the peak (set at the end of the turn).
+        _ai_set_schedule(ops, line, CAPACITY_PERIOD, AI_SCHEDULE_MAX)
         if cars or added_vehicles:
             summary.append({'line': ln, 'railcars': cars, 'vehicles': added_vehicles,
-                            'peak': float(line.schedule.get(CAPACITY_PERIOD, 0) or 0)})
+                            'peak': float(line.get_max_frequency_per_hour(CAPACITY_PERIOD) or 0)})
     return summary
+
+
+def _ai_vehicle_year_cost(ops, line) -> float:
+    """What one more vehicle on the line costs a year: its share of running the line's timetable
+    (fuel, crew and upkeep by the train-hour) and its own upkeep."""
+    n = max(1, len(getattr(line, 'vehicles', None) or []))
+    try:
+        run = float(ops.get_line_operating_cost(line) or 0) / n
+    except Exception:
+        run = 0.0
+    sample = (getattr(line, 'vehicles', None) or [None])[0]
+    try:
+        upkeep = float(sample.get_maitnance_costs() or 0) if hasattr(sample, 'get_maitnance_costs') else 0.0
+    except Exception:
+        upkeep = 0.0
+    return run + upkeep
+
+
+def ai_timetable_gain(ops, line, period: str, current: float, proposed: float,
+                      period_revenue: float, price_per_train_hour: float, hours: float) -> float:
+    """Profit a year the line gains in ``period`` by running ``proposed`` trains/hour instead of
+    ``current``: the extra fares (last year's fares in the period scaled by how many more riders
+    the ridership model expects with the vehicles the new timetable keeps busy) less the extra
+    running cost (train-hours times their price). Negative when it would not pay."""
+    busy_now = float(line.busy_vehicles(period, current))
+    busy_new = float(line.busy_vehicles(period, proposed))
+    extra_cost = max(0.0, busy_new - busy_now) * float(hours) * float(price_per_train_hour)
+    if busy_new <= busy_now + 1e-9:
+        return 0.0
+    now = _ai_line_riders_with_vehicles(ops, line, max(busy_now, 1e-3))
+    more = _ai_line_riders_with_vehicles(ops, line, busy_new)
+    if now <= 0 or more <= now:
+        return -extra_cost
+    return float(period_revenue) * (more / now - 1.0) - extra_cost
+
+
+def _ai_line_service_return(ops, line_name: str, line) -> float:
+    """What last year's riders paid on the line for each dollar its trains cost to run then
+    (0 when unknown)."""
+    try:
+        history = ops._year_end_history()
+        last = history.get(max(history)) if history else None
+    except Exception:
+        last = None
+    riders = int(((last or {}).get('ridership') or {}).get(line_name, 0) or 0)
+    if riders <= 0:
+        return 0.0
+    try:
+        revenue = riders * float(ops.get_line_fare(line) or 0)
+        cost = float(ops.get_line_operating_cost(line) or 0)
+    except Exception:
+        return 0.0
+    if cost <= 0:
+        return 0.0
+    return revenue / cost
+
+
+def _ai_growth_cash_reserve(ops, player) -> float:
+    """Money the company keeps when it buys vehicles for more service: a year of its costs
+    (taxes, upkeep, workers and running its trains), at least AI_FULL_LINE_CASH_RESERVE."""
+    year = int(ops.get_year())
+    try:
+        costs = float(ops.estimate_annual_costs_for_player(player, year + 1) or 0)
+    except Exception:
+        costs = 0.0
+    try:
+        costs += float(ops.game.calc_resource_costs(player, year, line_parts=ops.line_service_parts) or 0)
+    except Exception:
+        pass
+    return max(float(AI_FULL_LINE_CASH_RESERVE), costs)
+
+
+def _ai_cheapest_vehicle_price(ops, player, line_name: str, line) -> float:
+    try:
+        offers = _ai_vehicle_offers(ops, player, line, _ai_line_vehicle_class(line_name, line), budget_share=1.0)
+        prices = [float(ops.get_effective_marketplace_price_for_player(player, o.get_price(ops.get_year())))
+                  for o in offers]
+        return min(prices) if prices else 0.0
+    except Exception:
+        return 0.0
+
+
+def _ai_line_riders_with_vehicles(ops, line, vehicles: float) -> float:
+    """Riders a year the ridership model expects the line to carry with ``vehicles`` vehicles
+    running all day at its stations and its vehicles' speed (0 when it cannot be estimated)."""
+    import ridership_matrix
+    from operations import vehicle_speed_source
+    route = [tuple(p[:2]) for p in (line.get_route() or [])]
+    stops = [(float(st.get_x()), float(st.get_y())) for st in (line.get_stations() or [])]
+    speeds = [float(getattr(vehicle_speed_source(v), 'average_speed', 0) or 0)
+              for v in (getattr(line, 'vehicles', None) or []) if vehicle_speed_source(v) is not None]
+    if len(route) < 2 or len(stops) < 2 or not speeds:
+        return 0.0
+    try:
+        return float(ridership_matrix.estimate_planned_route_riders(
+            ops, route, int(ops.get_year()), speed_mph=sum(speeds) / len(speeds), vehicles=round(float(vehicles), 2),
+            fare=float(ops.get_line_fare(line) or 0), exclude_lines=(line.name,), stops=stops))
+    except Exception:
+        return 0.0
+
+
+def _ai_more_service_pays(ops, player, line_name: str, line) -> bool:
+    """Would AI_SERVICE_TRIAL_VEHICLES more vehicles on the line pay (see AI_SERVICE_TRIAL_*)?
+    Last year's riders are scaled by how much the ridership model expects more service to add."""
+    from game_presets import CAPACITY_PERIOD
+    n = len(getattr(line, 'vehicles', None) or [])
+    if n <= 0:
+        return False
+    try:
+        history = ops._year_end_history()
+        last = history.get(max(history)) if history else None
+    except Exception:
+        last = None
+    riders = int(((last or {}).get('ridership') or {}).get(line_name, 0) or 0)
+    if riders <= 0:
+        return False   # (no riders seen yet: nothing to scale the model by)
+    # A line not running right now (its timetable empty, e.g. while its vehicles change during the
+    # turn) has no running cost to compare with, and last year's riders came from another fleet:
+    # decide once it runs again.
+    if float(ops.get_line_operating_cost(line) or 0) <= 0:
+        return False
+    now = _ai_line_riders_with_vehicles(ops, line, n)
+    more = _ai_line_riders_with_vehicles(ops, line, n + AI_SERVICE_TRIAL_VEHICLES)
+    if now <= 0 or more <= now:
+        return False
+    base = riders
+    fare = float(ops.get_line_fare(line) or 0)
+    extra_revenue = base * (more / now - 1.0) * fare
+    # Running costs grow with the extra vehicles kept busy; each also pays upkeep and its price.
+    run_cost = float(ops.get_line_operating_cost(line) or 0)
+    extra_run = run_cost * AI_SERVICE_TRIAL_VEHICLES / n
+    sample = (getattr(line, 'vehicles', None) or [None])[0]
+    upkeep = float(sample.get_maitnance_costs() or 0) if hasattr(sample, 'get_maitnance_costs') else 0.0
+    price = 0.0
+    try:
+        offers = _ai_vehicle_offers(ops, player, line, _ai_line_vehicle_class(line_name, line))
+        if offers:
+            price = float(ops.get_effective_marketplace_price_for_player(player, offers[0].get_price(ops.get_year())))
+    except Exception:
+        price = 0.0
+    extra_cost = extra_run + AI_SERVICE_TRIAL_VEHICLES * (upkeep + price / AI_SERVICE_TRIAL_PAYBACK_YEARS)
+    if extra_revenue <= AI_SERVICE_TRIAL_MARGIN * extra_cost:
+        return False
+    # Only with money to spare: after buying, a year of the company's costs is still covered.
+    spend = AI_SERVICE_TRIAL_VEHICLES * price + extra_run
+    return float(ops.get_player_money(player)) - spend >= _ai_growth_cash_reserve(ops, player)
+
+
+def _ai_grow_paying_lines(ops, player, game_map) -> list:
+    """Lines that pay well for their running costs but already run as often as their vehicles
+    allow get more vehicles and the most service at the peak those allow (best-paying lines
+    first, keeping AI_FULL_LINE_CASH_RESERVE). Returns a summary per line."""
+    from game_presets import CAPACITY_PERIOD
+    if not game_map:
+        return []
+    map_lines = game_map.get_lines_by_name() or {}
+    candidates = []
+    for ln in player.get_line_names() or []:
+        line = map_lines.get(ln)
+        if line is None or not getattr(line, 'vehicles', None) or not hasattr(line, 'get_max_frequency_per_hour'):
+            continue
+        if ops.is_line_damaged(line) if hasattr(ops, 'is_line_damaged') else False:
+            continue
+        top = float(line.get_max_frequency_per_hour(CAPACITY_PERIOD) or 0)
+        if top <= 0 or top >= AI_SERVICE_GROWTH_TARGET_PEAK:
+            continue
+        current = float(_ai_planned_schedule(ops, line).get(CAPACITY_PERIOD, 0) or 0)
+        if current < 0.9 * top:
+            # Its own vehicles can still run more often: run them (riders come with service).
+            if _ai_more_service_pays(ops, player, ln, line):
+                _ai_set_schedule(ops, line, CAPACITY_PERIOD, AI_SCHEDULE_MAX)
+                line._ai_service_trial_year = int(ops.get_year())
+            continue
+        # More vehicles only when the extra riders' fares beat what the vehicles cost (more
+        # service only when it adds profit); best-paying lines first.
+        if _ai_more_service_pays(ops, player, ln, line):
+            candidates.append((-_ai_line_service_return(ops, ln, line), ln, line))
+    summary = []
+    # Growth spends only money the company can spare: a year of its costs stays in hand.
+    reserve = int(_ai_growth_cash_reserve(ops, player))
+    for _r, ln, line in sorted(candidates, key=lambda c: (c[0], c[1])):
+        if _ai_turn_time_low(ops, 10.0):
+            break
+        added = 0
+        for _ in range(AI_SERVICE_GROWTH_MAX_NEW_VEHICLES):
+            # (the vehicle and a year of running it must fit above the reserve)
+            if int(ops.get_player_money(player)) - _ai_cheapest_vehicle_price(ops, player, ln, line) <= reserve:
+                break
+            if float(line.get_max_frequency_per_hour(CAPACITY_PERIOD) or 0) >= AI_SERVICE_GROWTH_TARGET_PEAK:
+                break
+            if not _ai_add_vehicle_to_full_line(ops, player, game_map, ln, line, reserve):
+                break
+            added += 1
+        if added:
+            _ai_set_schedule(ops, line, CAPACITY_PERIOD, AI_SCHEDULE_MAX)
+            line._ai_service_trial_year = int(ops.get_year())
+            summary.append({'line': ln, 'vehicles': added, 'return': round(-_r, 1),
+                            'peak': float(line.get_max_frequency_per_hour(CAPACITY_PERIOD) or 0)})
+    return summary
+
+
+# Rescuing a losing line before it is sold (see _ai_rescue_losing_lines).
+AI_LINE_RESCUE_YEARS = 2            # years of rescue measures before a still-losing line is sold
+AI_RESCUE_FARE_FACTORS = (0.75, 1.25, 1.5)   # fares tried around the current one (and the cap)
+AI_RESCUE_FARE_MIN_GAIN = 1.02      # a new fare must bring in at least 2% more
+AI_RESCUE_CUT_RETRY_YEARS = 5       # a cut off-peak or night timetable is tried again after this
+
+
+def _ai_line_year_result(ops, line_name: str, line):
+    """(last year's fares, a year's costs now) for a line that ran all of last year, else None.
+    Costs: running the timetable plus the line's upkeep (track or stops, and its vehicles)."""
+    try:
+        history = ops._year_end_history()
+    except Exception:
+        return None
+    if not history:
+        return None
+    last_year = max(history)
+    last, before = history.get(last_year) or {}, history.get(last_year - 1) or {}
+    if line_name not in (last.get('profit') or {}) or line_name not in (before.get('profit') or {}):
+        return None   # (not running all of last year: too early to judge)
+    revenue = float((last.get('profit') or {}).get(line_name, 0) or 0)
+    y = int(ops.get_year())
+    try:
+        cost = float(ops.get_line_operating_cost(line) or 0) + float(ops.calc_line_maintenance(line, y) or 0)
+    except Exception:
+        return None
+    return revenue, cost
+
+
+def _ai_rescue_fare(ops, line) -> Optional[float]:
+    """The fare (in $0.25 steps, within the year's limits for the line) the ridership model
+    expects to bring in the most, if it beats the current fare by AI_RESCUE_FARE_MIN_GAIN."""
+    import ridership_matrix
+    from inflation_utils import round_fare_to_quarter
+    from operations import vehicle_speed_source
+    y = int(ops.get_year())
+    current = float(ops.get_line_fare(line) or 0)
+    try:
+        low, _cap = ops.get_nominal_fare_cap(y)
+        cap = float(ops.get_line_max_acceptable_fare(line, y))
+    except Exception:
+        return None
+    if cap <= 0:
+        return None
+    route = [tuple(p[:2]) for p in (line.get_route() or [])]
+    stops = [(float(st.get_x()), float(st.get_y())) for st in (line.get_stations() or [])]
+    speeds = [float(getattr(vehicle_speed_source(v), 'average_speed', 0) or 0)
+              for v in (getattr(line, 'vehicles', None) or []) if vehicle_speed_source(v) is not None]
+    if len(route) < 2 or len(stops) < 2 or not speeds:
+        return None
+    n = len(line.vehicles)
+
+    def revenue(fare):
+        try:
+            riders = float(ridership_matrix.estimate_planned_route_riders(
+                ops, route, y, speed_mph=sum(speeds) / len(speeds), vehicles=n,
+                fare=fare, exclude_lines=(line.name,), stops=stops))
+        except Exception:
+            return 0.0
+        return riders * min(fare, cap)
+
+    fares = {round_fare_to_quarter(max(float(low), min(cap, f)))
+             for f in [current * k for k in AI_RESCUE_FARE_FACTORS] + [cap]}
+    fares.discard(round_fare_to_quarter(current))
+    base = revenue(current)
+    best, best_revenue = None, base * AI_RESCUE_FARE_MIN_GAIN
+    for fare in sorted(fares):
+        if fare <= 0:
+            continue
+        r = revenue(fare)
+        if r > best_revenue:
+            best, best_revenue = fare, r
+    return best
+
+
+def _ai_rescue_cut_timetable(ops, line, line_name: str) -> list:
+    """Off-peak and night timetables whose riders paid less than running them cost are cut to
+    nothing (the peak keeps running). Returns the periods cut."""
+    from game_presets import SCHEDULE_PERIOD_YEAR_FRACTIONS, HOURS_PER_YEAR, CAPACITY_PERIOD
+    period_riders = (getattr(ops, 'last_line_period_riders', None) or {}).get(line_name) or {}
+    if not hasattr(line, 'busy_vehicles'):
+        return []
+    y = int(ops.get_year())
+    price = float(ops.get_schedule_operating_cost_per_train_hour(y, line) or 0)
+    fare = float(ops.get_line_fare(line) or 0)
+    try:
+        fare = min(fare, float(ops.get_line_max_acceptable_fare(line, y)))
+    except Exception:
+        pass
+    cut = []
+    cuts = dict(getattr(line, '_ai_rescue_cut_periods', None) or {})
+    for p in ('off_peak', 'night'):
+        if p == CAPACITY_PERIOD:
+            continue
+        current = float((getattr(line, 'schedule', None) or {}).get(p, 0) or 0)
+        hours = SCHEDULE_PERIOD_YEAR_FRACTIONS.get(p, 0) * HOURS_PER_YEAR
+        if current <= 0 or hours <= 0 or price <= 0:
+            continue
+        revenue = float(period_riders.get(p, 0) or 0) * fare
+        if revenue < line.busy_vehicles(p, current) * hours * price:
+            ops.submit_move(ops.get_line_owner(line), 'set_schedule', line=line, schedule={p: 0.0})
+            cuts[p] = y
+            cut.append(p)
+    if cuts:
+        line._ai_rescue_cut_periods = cuts
+    return cut
+
+
+def _ai_rescue_spare_vehicles(ops, player, line_name: str, line) -> int:
+    """Sell the line's vehicles its timetable never keeps busy (it keeps at least one).
+    Returns how many were sold."""
+    if not hasattr(line, 'busy_vehicles'):
+        return 0
+    n = len(getattr(line, 'vehicles', None) or [])
+    needed = max(1, math.ceil(max(line.busy_vehicles(p) for p in ('peak', 'off_peak', 'night')) - 1e-6))
+    sold = 0
+    for ts in list(player.get_trainsets() or []):
+        if n - sold <= needed:
+            break
+        if not hasattr(ts, 'get_line_assignment') or ts.get_line_assignment() != line_name:
+            continue
+        try:
+            r = ops.submit_move(player, 'sell_trainset', trainset=ts)
+        except Exception:
+            continue
+        if r and r.get('sale_price', 0):
+            sold += 1
+    return sold
+
+
+def ai_line_cut_periods(line, year: int) -> set:
+    """Periods a rescue cut (see _ai_rescue_cut_timetable) that stay cut in ``year``."""
+    cuts = getattr(line, '_ai_rescue_cut_periods', None) or {}
+    return {p for p, y in cuts.items() if int(year) - int(y) < AI_RESCUE_CUT_RETRY_YEARS}
+
+
+def _ai_rescue_losing_lines(ops, player, game_map) -> list:
+    """Lines whose fares last year did not cover a year's costs are rescued before any sale:
+    the fare that brings in the most (ridership model), off-peak and night service cut where
+    its riders do not pay for it, and vehicles the timetable no longer needs sold. A line still
+    losing money after AI_LINE_RESCUE_YEARS years of this is sold for scrap (half its building
+    cost back), one a turn, never the company's last line. Returns a summary per line."""
+    if not game_map:
+        return []
+    map_lines = game_map.get_lines_by_name() or {}
+    y = int(ops.get_year())
+    summary = []
+    sold_one = False
+    for ln in sorted(player.get_line_names() or []):
+        line = map_lines.get(ln)
+        if line is None or not getattr(line, 'vehicles', None) or len(line.get_stations() or []) < 2:
+            continue
+        if ops.is_line_damaged(line) if hasattr(ops, 'is_line_damaged') else False:
+            continue
+        result = _ai_line_year_result(ops, ln, line)
+        if result is None:
+            continue
+        revenue, cost = result
+        if revenue >= cost:
+            if getattr(line, '_ai_rescue_since', None) is not None:
+                line._ai_rescue_since = None
+            continue
+        since = getattr(line, '_ai_rescue_since', None)
+        if since is None:
+            since = line._ai_rescue_since = y
+        entry = {'line': ln, 'fares': int(revenue), 'costs': int(cost), 'since': int(since)}
+        if (y - int(since) >= AI_LINE_RESCUE_YEARS and not sold_one
+                and len(player.get_line_names() or []) > 1 and hasattr(ops, 'sell_line_complete')):
+            try:
+                r = ops.submit_move(player, 'sell_line', line_name=ln)
+                entry['sold'] = int((r or {}).get('refund', 0) or 0)
+                sold_one = True
+                summary.append(entry)
+                continue
+            except Exception:
+                pass
+        if _ai_turn_time_low(ops, 10.0):
+            summary.append(entry)
+            continue
+        fare = _ai_rescue_fare(ops, line)
+        if fare is not None:
+            ops.submit_move(player, 'set_fare', line=line, fare=fare)
+            entry['fare'] = fare
+        cut = _ai_rescue_cut_timetable(ops, line, ln)
+        if cut:
+            entry['cut'] = cut
+        sold = _ai_rescue_spare_vehicles(ops, player, ln, line)
+        if sold:
+            entry['vehicles_sold'] = sold
+        summary.append(entry)
+    return summary
+
+
+def _ai_in_service_sale_order(player, game_map) -> list:
+    """Vehicles the company could sell off its lines (never a line's last one), those on lines
+    being rescued (see _ai_rescue_losing_lines) first, longest-losing first."""
+    lines = game_map.get_lines_by_name() if game_map is not None else {}
+    out = []
+    for ts in (player.get_trainsets() or []):
+        name = ts.get_line_assignment() if hasattr(ts, 'get_line_assignment') else None
+        line = lines.get(name) if name else None
+        if line is None or len(getattr(line, 'vehicles', None) or []) <= 1:
+            continue
+        since = getattr(line, '_ai_rescue_since', None)
+        out.append(((0, int(since)) if since is not None else (1, 0), ts))
+    return [ts for _k, ts in sorted(out, key=lambda e: e[0])]
 
 
 def _ai_try_assign_first_trainset_to_line(ops, player, game_map, line_name: str) -> Optional[dict]:
@@ -4465,7 +5423,7 @@ def ai_add_infill_stations(ops, player, max_new: int = AI_INFILL_MAX_PER_TURN) -
         )
         try:
             # Paid, queued construction (same path as stations opened with a new line).
-            r = ops.create_station_complete(name, x, y, player, [ln])
+            r = _ai_submit_build(ops, player, 'create_station', station_name=name, x=x, y=y, line_names=[ln])
         except (ValueError, TypeError):
             r = None
         if _ai_station_create_ok(r):
@@ -4478,8 +5436,134 @@ def ai_add_infill_stations(ops, player, max_new: int = AI_INFILL_MAX_PER_TURN) -
 AI_MIN_SERVICE_SCHEDULE = {'peak': 1.0, 'off_peak': 0.5, 'night': 0.0}
 
 
-def _ai_line_has_no_schedule(line) -> bool:
-    sched = getattr(line, 'schedule', None) or {}
+# During an AI turn its schedule changes are only planned (ops._ai_schedule_plan); each line's
+# schedule is then changed at most once, at the very end of the turn (_ai_apply_schedule_plan).
+AI_SCHEDULE_MAX = 'max'   # planned value: the most trains/hour the line can run then
+
+
+def _ai_rehire_after_war(ops, player) -> list:
+    """After a war, hire back the workers the draft took, as many of each kind as the company
+    can afford (ordinary hiring moves). Returns [{'worker', 'count'}] hired."""
+    from worker import CONSTRUCTION_WORKER, ENGINEER, LAWYER, MAINTENANCE_WORKER
+    wanted = dict(getattr(player, 'war_workers_to_rehire', None) or {})
+    if not wanted:
+        return []
+    player.war_workers_to_rehire = {}
+    types = {w.name: w for w in (ENGINEER, CONSTRUCTION_WORKER, MAINTENANCE_WORKER, LAWYER)}
+    hired = []
+    for name, count in wanted.items():
+        worker_type = types.get(name)
+        for qty in range(int(count), 0, -1):
+            if worker_type is None:
+                break
+            try:
+                ops.submit_move(player, 'rent_workers', worker_type=worker_type, quantity=qty)
+            except Exception:
+                continue   # (too dear, too few for hire or a strike: try fewer)
+            hired.append({'worker': name, 'count': qty})
+            break
+    return hired
+
+
+def _ai_idle_finished_lines(ops, player) -> list:
+    """The company's finished lines (ready to earn, two built stations) that run no vehicle."""
+    lines = ops.get_map().get_lines_by_name() or {}
+    idle = []
+    for name in player.get_line_names() or []:
+        line = lines.get(name)
+        if line is None or getattr(line, 'vehicles', None):
+            continue
+        if _line_complete_station_count(line) >= 2 and ops.line_is_ready_to_earn(line, player):
+            idle.append(name)
+    return idle
+
+
+def _ai_idle_lines_block_new_lines(ops, player) -> list:
+    """Idle lines that stop the company building a new line: a company does not open new lines
+    while finished ones sit with no vehicles. Once a year it first tries to put vehicles on them
+    (_ai_serve_every_line), so a line finished at the year end does not hold up the next turn."""
+    try:
+        idle = _ai_idle_finished_lines(ops, player)
+        year = int(ops.get_year())
+        if idle and getattr(player, '_ai_idle_serve_year', None) != year:
+            player._ai_idle_serve_year = year
+            _ai_serve_every_line(ops, player)
+            idle = _ai_idle_finished_lines(ops, player)
+        return idle
+    except Exception:
+        return []
+
+
+def _ai_submit_build(ops, player, kind: str, **args):
+    """Submit a build move after checking it against the AI's own planning rules
+    (Operations.check_build_plan): a plan that breaks them is dropped, as if refused.
+    No new line while a finished one runs no vehicle (_ai_idle_lines_block_new_lines)."""
+    if kind == 'create_line':
+        idle = _ai_idle_lines_block_new_lines(ops, player)
+        if idle:
+            return {'success': False, 'error_message': f'{idle[0]} runs no vehicles yet'}
+    check = getattr(ops, 'check_build_plan', None)
+    if callable(check):
+        verdict = check(player, kind, **args)   # (raises ValueError for a broken rule)
+        if isinstance(verdict, dict) and verdict.get('success') is False:
+            return verdict
+    return ops.submit_move(player, kind, **args)
+
+
+def _ai_set_schedule(ops, line, period: str, value) -> None:
+    """Set (outside a turn) or plan (during a turn) one period of a line's schedule."""
+    plan = getattr(ops, '_ai_schedule_plan', None) if ops is not None else None
+    if isinstance(plan, dict) and getattr(line, 'name', None):
+        plan.setdefault(line.name, {})[period] = value
+        return
+    if value == AI_SCHEDULE_MAX:
+        value = line.get_max_frequency_per_hour(period)
+    if ops is not None:
+        ops.submit_move(ops.get_line_owner(line), 'set_schedule', line=line, schedule={period: float(value or 0)})
+    else:
+        line.set_schedule_frequency(period, float(value or 0))
+
+
+def _ai_planned_schedule(ops, line) -> dict:
+    """The line's schedule with this turn's planned changes."""
+    sched = dict(getattr(line, 'schedule', None) or {})
+    plan = getattr(ops, '_ai_schedule_plan', None) if ops is not None else None
+    if isinstance(plan, dict):
+        for period, value in (plan.get(getattr(line, 'name', None)) or {}).items():
+            sched[period] = line.get_max_frequency_per_hour(period) if value == AI_SCHEDULE_MAX else float(value or 0)
+    return sched
+
+
+def _ai_apply_schedule_plan(ops, player) -> list:
+    """End of an AI turn: change each planned line's schedule once. Returns the lines changed
+    [{'line', 'peak', 'off_peak', 'night'}]."""
+    plan = getattr(ops, '_ai_schedule_plan', None)
+    ops._ai_schedule_plan = None
+    if not isinstance(plan, dict) or not plan:
+        return []
+    game_map = ops.get_map()
+    map_lines = (game_map.get_lines_by_name() or {}) if game_map else {}
+    own = set(player.get_line_names() or [])
+    out = []
+    for name, periods in plan.items():
+        line = map_lines.get(name)
+        if line is None or name not in own or not hasattr(line, 'set_schedule_frequency'):
+            continue
+        before = dict(getattr(line, 'schedule', None) or {})
+        for period, value in periods.items():
+            try:
+                target = line.get_max_frequency_per_hour(period) if value == AI_SCHEDULE_MAX else float(value or 0)
+                ops.submit_move(player, 'set_schedule', line=line, schedule={period: target})
+            except Exception:
+                pass
+        after = dict(line.schedule)
+        if any(abs(float(after.get(p, 0) or 0) - float(before.get(p, 0) or 0)) > 1e-9 for p in ('peak', 'off_peak', 'night')):
+            out.append({'line': name, **{p: float(after.get(p, 0) or 0) for p in ('peak', 'off_peak', 'night')}})
+    return out
+
+
+def _ai_line_has_no_schedule(line, ops=None) -> bool:
+    sched = _ai_planned_schedule(ops, line) if ops is not None else (getattr(line, 'schedule', None) or {})
     return all(float(sched.get(p, 0) or 0) <= 0 for p in ('peak', 'off_peak', 'night'))
 
 
@@ -4508,13 +5592,32 @@ def _ai_owns_free_vehicle_of_class(ops, player, wanted: str) -> bool:
     return any(_rail_vehicle_class(t) == wanted for t in free)
 
 
-def _ai_vehicle_offers(ops, player, line, wanted: str, *, only_matching: bool = False) -> list:
-    """Affordable marketplace vehicles for the line, best-suited first."""
+def _ai_multiple_unit_choice(ops, player, sale, budget: float):
+    """(cars, price, preview trainset) for the largest multiple unit of this listing the AI can
+    pay for within ``budget``, or None. (A multiple unit's size is picked when it is bought.)"""
+    from vehicle import Trainset
+    from vehicle_presets import multiple_unit_car
+    try:
+        options = ops.multiple_unit_purchase_options(sale, player, ops.get_year())
+    except Exception:
+        return None
+    affordable = [(cars, price) for cars, _seats, price in options if price <= budget]
+    if not affordable:
+        return None
+    cars, price = affordable[-1]
+    loco = sale.get_item()
+    return cars, price, Trainset.multiple_unit(loco, multiple_unit_car(loco), cars)
+
+
+def _ai_vehicle_offers(ops, player, line, wanted: str, *, only_matching: bool = False,
+                       budget_share: float = 0.5) -> list:
+    """Affordable marketplace vehicles for the line (within ``budget_share`` of the company's
+    money), best-suited first."""
     from ai_specialties import _rail_vehicle_class, vehicle_score
-    from vehicle import Bus as BusVehicle, Locomotive, Trainset
+    from vehicle import Bus as BusVehicle, Locomotive, Trainset, is_multiple_unit
     want = BusVehicle if _line_is_bus(line) else Trainset
     current_year = ops.get_year()
-    budget = int(ops.get_player_money(player) * 0.5)
+    budget = int(ops.get_player_money(player) * float(budget_share))
     try:
         items = ops.game.get_marketplace().get_available_items(current_year) or []
     except Exception:
@@ -4522,7 +5625,14 @@ def _ai_vehicle_offers(ops, player, line, wanted: str, *, only_matching: bool = 
     offers = []
     for sale in items:
         vehicle = sale.get_item() if hasattr(sale, 'get_item') else None
-        if (want is Trainset and isinstance(vehicle, Locomotive)
+        unit_price = None
+        if want is Trainset and is_multiple_unit(vehicle):
+            # A multiple unit: the largest one within the budget.
+            choice = _ai_multiple_unit_choice(ops, player, sale, budget)
+            if choice is None:
+                continue
+            _cars, unit_price, vehicle = choice
+        elif (want is Trainset and isinstance(vehicle, Locomotive)
                 and not getattr(vehicle, 'can_have_railcars', False)):
             # Self-propelled units (horse cars, streetcars, subway cars) run on their own.
             vehicle = Trainset(locomotive=vehicle, cars=[])
@@ -4531,7 +5641,8 @@ def _ai_vehicle_offers(ops, player, line, wanted: str, *, only_matching: bool = 
         if only_matching and (want is not Trainset or _rail_vehicle_class(vehicle) != wanted):
             continue
         try:
-            price = ops.get_effective_marketplace_price_for_player(player, sale.get_price(current_year))
+            price = unit_price if unit_price is not None else ops.get_effective_marketplace_price_for_player(
+                player, sale.get_price(current_year))
         except Exception:
             continue
         if price <= budget:
@@ -4547,14 +5658,36 @@ def _ai_buy_vehicle_for_line(ops, player, line, wanted: str, *, only_matching: b
     return False
 
 
-def _ai_buy_vehicle_sale(ops, player, sale) -> bool:
-    """Buy a marketplace vehicle; a self-propelled locomotive becomes a one-unit trainset."""
-    from vehicle import Locomotive
+def _ai_buy_vehicle_sale(ops, player, sale, budget_share: float = 0.5) -> bool:
+    """Buy a marketplace vehicle; a self-propelled locomotive becomes a one-unit trainset, and a
+    multiple unit is bought as large as the budget allows (half the company's money)."""
+    from vehicle import Locomotive, Trainset, is_multiple_unit
     item = sale.get_item() if hasattr(sale, 'get_item') else None
+    unit_size = None
+    train, price = item, None
+    if is_multiple_unit(item):
+        choice = _ai_multiple_unit_choice(ops, player, sale, int(ops.get_player_money(player) * float(budget_share)))
+        if choice is None:
+            return False
+        unit_size, price, train = choice
+    elif isinstance(item, Locomotive):
+        train = Trainset(locomotive=item, cars=[])
+    if isinstance(train, Trainset):
+        # A train is bought only when it will pay (a line that has none, or a profit gain that
+        # repays its price): every trainset costs upkeep and property tax, used or not.
+        try:
+            if price is None:
+                price = ops.get_effective_marketplace_price_for_player(player, sale.get_price(ops.get_year()))
+            if not _ai_trainset_purchase_pays(ops, player, train, float(price), int(ops.get_year())):
+                return False
+        except Exception:
+            return False
     try:
-        ops.buy_vehicle_complete(sale, player, ops.get_year())
+        ops.submit_move(player, 'buy_vehicle', sale_item=sale, unit_size=unit_size)
     except Exception:
         return False
+    if unit_size is not None:
+        return True
     if isinstance(item, Locomotive) and not getattr(item, 'can_have_railcars', False):
         loco = item if item in (getattr(player, 'locomotives', None) or []) else None
         if loco is None:
@@ -4562,7 +5695,7 @@ def _ai_buy_vehicle_sale(ops, player, sale) -> bool:
             loco = same[-1] if same else None
         if loco is not None:
             try:
-                ops.assemble_trainset_complete(player, loco, [])
+                ops.submit_move(player, 'assemble_trainset', locomotive=loco, railcars=[])
             except Exception:
                 return False
     return True
@@ -4593,10 +5726,12 @@ def _ai_put_vehicle_on_line(ops, player, game_map, line_name: str, line) -> bool
 
 
 def ai_enact_schedules_on_ready_lines(ops, player, line_names: list = None) -> list:
-    """Put every AI line with 2+ completed stations into service right away.
+    """Put every AI line with 2+ completed stations into service, and keep it there.
 
-    For each such line without a timetable: assign a trainset (buying one if none is free),
-    then set the profit-based schedule, or AI_MIN_SERVICE_SCHEDULE when that is zero.
+    For each such line without vehicles or without a timetable (damaged lines too: their
+    intact pieces still run): assign a vehicle (buying one if none is free, at most one try a
+    year per line, with an engineer for a train when none is spare), then set the
+    profit-based schedule, or AI_MIN_SERVICE_SCHEDULE when that is zero.
     Returns [{'line', 'peak', 'off_peak', 'night'}] for lines that got a schedule.
     """
     if ops is None or player is None or not getattr(player, 'is_ai', False):
@@ -4609,10 +5744,16 @@ def ai_enact_schedules_on_ready_lines(ops, player, line_names: list = None) -> l
         line = map_lines.get(ln)
         if line is None or _line_complete_station_count(line) < 2:
             continue
-        if not ops.line_is_ready_to_earn(line, player) or not _ai_line_has_no_schedule(line):
+        if not ops.line_is_ready_to_earn(line, player):
+            continue
+        if getattr(line, 'vehicles', None) and not _ai_line_has_no_schedule(line, ops):
             continue
         if not getattr(line, 'vehicles', None):
-            _ai_put_vehicle_on_line(ops, player, game_map, ln, line)
+            if getattr(line, '_ai_vehicle_try_year', None) == current_year:
+                continue  # (tried this year: buying again would not help)
+            line._ai_vehicle_try_year = current_year
+            if _ai_put_vehicle_on_line(ops, player, game_map, ln, line):
+                _ai_rent_engineer_for_new_train(ops, player, line, current_year)
         if not getattr(line, 'vehicles', None) or not hasattr(line, 'set_schedule_frequency'):
             continue
         try:
@@ -4623,11 +5764,90 @@ def ai_enact_schedules_on_ready_lines(ops, player, line_names: list = None) -> l
             targets = dict(AI_MIN_SERVICE_SCHEDULE)
         for period in ('peak', 'off_peak', 'night'):
             try:
-                line.set_schedule_frequency(period, float(targets.get(period, 0) or 0))
+                _ai_set_schedule(ops, line, period, float(targets.get(period, 0) or 0))
             except Exception:
                 pass
-        if not _ai_line_has_no_schedule(line):
-            out.append({'line': ln, **{p: float(line.schedule.get(p, 0) or 0) for p in ('peak', 'off_peak', 'night')}})
+        if not _ai_line_has_no_schedule(line, ops):
+            planned = _ai_planned_schedule(ops, line)
+            out.append({'line': ln, **{p: float(planned.get(p, 0) or 0) for p in ('peak', 'off_peak', 'night')}})
+    return out
+
+
+def _ai_rent_engineer_for_new_train(ops, player, line, current_year: int) -> bool:
+    """A train just put on ``line`` needs a driver: rent an engineer when the company has more
+    trains assigned than engineers (else the year end takes a train off). Buses and boats
+    need none. True if one was rented."""
+    from vehicle import Trainset
+    from worker import ENGINEER
+    if not any(isinstance(v, Trainset) for v in (getattr(line, 'vehicles', None) or [])):
+        return False
+    try:
+        if int(player.get_assigned_trainsets_count() or 0) <= int(player.get_engineer_count() or 0):
+            return False
+        if ops.player_has_active_worker_strike(player):
+            return False
+        if ops.calculate_worker_rental_cost(ENGINEER, 1, current_year) > ops.get_player_money(player):
+            return False
+        ops.submit_move(player, 'rent_workers', worker_type=ENGINEER, quantity=1)
+        return True
+    except Exception:
+        return False
+
+
+def ai_staff_line_repairs(ops, player) -> list:
+    """Put construction workers on every disaster repair the company has queued.
+
+    A damaged line runs only in pieces until it is rebuilt, and a repair job moves only while
+    workers are assigned to it. The company rents construction workers up to one per line job
+    it has queued (as many as it has the money for) and makes sure every repair job has at
+    least one, taking one from the job with the most when none is free.
+    Returns [('rent_workers', {...})] when it rented any.
+    """
+    from worker import CONSTRUCTION_WORKER
+    if ops is None or player is None:
+        return []
+    try:
+        queue = list(ops.get_build_queue() or [])
+    except Exception:
+        return []
+    mine = [b for b in queue if b.get('player') is player and ops.build_needs_construction_workers(b)]
+    repairs = [b for b in mine if b.get('type') == 'line_repair']
+    if not repairs:
+        return []
+    out = []
+    year = int(ops.get_year())
+    try:
+        strike = ops.player_has_active_worker_strike(player)
+    except Exception:
+        strike = False
+    short = len(mine) - int(ops.get_player_construction_worker_count(player) or 0)
+    if short > 0 and not strike:
+        try:
+            each = float(ops.calculate_worker_rental_cost(CONSTRUCTION_WORKER, 1, year) or 0)
+            money = float(ops.get_player_money(player) or 0)
+            n = short if each <= 0 else min(short, int(money // each))
+            if n > 0:
+                ops.submit_move(player, 'rent_workers', worker_type=CONSTRUCTION_WORKER, quantity=n)
+                out.append(('rent_workers', {'worker': CONSTRUCTION_WORKER.name, 'quantity': n}))
+        except Exception:
+            pass
+    try:
+        ops.submit_move(player, 'auto_assign_workers')
+    except Exception:
+        pass
+    for job in repairs:
+        if int(job.get('assigned_workers') or 0) > 0:
+            continue
+        # Repairs come before new building: take a worker from another repair with more than
+        # one, else from any building job.
+        donors = [b for b in mine if b is not job and (
+            int(b.get('assigned_workers') or 0) > 1
+            or (b.get('type') != 'line_repair' and int(b.get('assigned_workers') or 0) > 0))]
+        if not donors:
+            continue
+        donor = max(donors, key=lambda b: (b.get('type') != 'line_repair', int(b.get('assigned_workers') or 0)))
+        donor['assigned_workers'] = int(donor['assigned_workers']) - 1
+        job['assigned_workers'] = 1
     return out
 
 
@@ -4684,8 +5904,9 @@ def _ai_engineer_annual_cost(ops, year: int) -> float:
         return float(ENGINEER.get_yearly_cost(year))
 
 
-def _ai_additional_trainset_net(ops, line, year: int, trainset=None) -> float:
-    """Yearly profit change from putting one more trainset on a line.
+def _ai_additional_trainset_net(ops, line, year: int, trainset=None, already=()) -> float:
+    """Yearly profit change from putting one more trainset on a line (on top of the trainsets
+    in ``already``, ones the company has set aside for it but not yet put on).
 
     = extra fare revenue at full service (demand held at last year's ridership)
       minus that trainset's real yearly cost (maintenance, fuel, property tax)
@@ -4703,9 +5924,13 @@ def _ai_additional_trainset_net(ops, line, year: int, trainset=None) -> float:
         return 0.0
     extra = trainset if trainset is not None else line.vehicles[0]
     try:
-        now = ops.estimate_line_gross_at_full_service(line, year, demand=demand)
+        base = list(line.vehicles) + list(already or ())
+        if already:
+            now = ops.estimate_line_gross_at_full_service(line, year, vehicles=base, demand=demand)
+        else:
+            now = ops.estimate_line_gross_at_full_service(line, year, demand=demand)
         more = ops.estimate_line_gross_at_full_service(
-            line, year, vehicles=list(line.vehicles) + [extra], demand=demand,
+            line, year, vehicles=base + [extra], demand=demand,
         )
         net = float(more - now) - float(ops.trainset_annual_cost(extra, year))
     except Exception:
@@ -4728,7 +5953,9 @@ def _line_benefits_from_additional_trainset(line, ops=None, year: int = None, tr
 
 def _ai_trainset_purchase_pays(ops, player, vehicle, price: float, year: int) -> bool:
     """True when buying this trainset is justified: a ready rail line has no train at all,
-    or some line's profit gain repays the price within AI_TRAINSET_PAYBACK_YEARS."""
+    or some line's profit gain repays the price within AI_TRAINSET_PAYBACK_YEARS. Never while
+    the company has a spare trainset of its own left over after every rail line has its first
+    one: that one is used instead."""
     game_map = ops.get_map()
     map_lines = (game_map.get_lines_by_name() or {}) if game_map else {}
     free = len(ops.get_unassigned_trainsets(player) or [])
@@ -4744,7 +5971,113 @@ def _ai_trainset_purchase_pays(ops, player, vehicle, price: float, year: int) ->
             free -= 1
             continue
         best = max(best, _ai_additional_trainset_net(ops, line, year, vehicle))
+    if free > 0:
+        return False   # (a spare trainset of its own can take the place)
     return best > 0.0 and price <= best * AI_TRAINSET_PAYBACK_YEARS
+
+
+AI_IDLE_TRAINSET_CONFIRM_YEARS = 1   # an unused trainset is sold once it has been of no profitable use this long
+AI_IDLE_TRAINSET_MAX_YEARS = 3   # ...and in any case once it has run on no line this many years in a row
+
+
+def _ai_idle_trainsets_with_use(ops, player, idle: list, year: int, needing: list) -> set:
+    """The ids of the idle trainsets the company has a profitable use for. One goes to each rail
+    line of its that has no train (``needing``); the rest are handed out one at a time to the
+    rail line where one more train adds the most yearly profit, counting the ones already handed
+    to it (_ai_additional_trainset_net), until no line gains from another. So a single line short
+    of one train keeps one spare, not every spare."""
+    game_map = ops.get_map()
+    lines = (game_map.get_lines_by_name() or {}) if game_map else {}
+    used = set()
+    rest = list(idle)
+    for _name in needing:
+        if not rest:
+            break
+        used.add(id(rest.pop(0)))
+    rails = [lines[n] for n in (player.get_line_names() or []) if n in lines
+             and not _line_is_bus(lines[n]) and not _line_is_ferry(lines[n])
+             and getattr(lines[n], 'vehicles', None)]
+    claimed = {id(line): [] for line in rails}
+    gain = {}
+    for ts in rest:
+        for line in rails:
+            if id(line) not in gain:
+                gain[id(line)] = _ai_additional_trainset_net(ops, line, year, ts, claimed[id(line)])
+        best = max(rails, key=lambda l: gain[id(l)], default=None)
+        if best is None or gain[id(best)] <= 0.0:
+            break
+        used.add(id(ts))
+        claimed[id(best)].append(ts)
+        del gain[id(best)]   # (worked out again with this one counted)
+    return used
+
+
+def ai_sell_unprofitable_idle_trainsets(ops, player) -> list:
+    """Sell trainsets that run on no line and have had no profitable use for
+    AI_IDLE_TRAINSET_CONFIRM_YEARS: no rail line of the company's lacks a train (or is being
+    built) and none would make more money with one more, counting the other spares
+    (_ai_idle_trainsets_with_use); or that have run on no line for AI_IDLE_TRAINSET_MAX_YEARS
+    in a row, whatever they might earn. A trainset found of no use is marked
+    with the year; it is sold at a later turn if it is still of no use (with the same sell
+    move a person uses). A company with no rail line yet, built or being built, keeps its
+    trains. Returns the names of the trainsets sold."""
+    if ops is None or not getattr(player, 'is_ai', False):
+        return []
+    idle = list(ops.get_unassigned_trainsets(player) or [])
+    if not idle:
+        return []
+    year = int(ops.get_year())
+    game_map = ops.get_map()
+    lines = (game_map.get_lines_by_name() or {}) if game_map else {}
+    # Rail lines that will need a train: finished ones with none, and ones still being built.
+    needing = [n for n in (player.get_line_names() or []) if n in lines
+               and not _line_is_bus(lines[n]) and not _line_is_ferry(lines[n])
+               and not getattr(lines[n], 'vehicles', None)]
+    try:
+        for build in ops.get_build_queue() or []:
+            data = build.get('data') or {}
+            if (build.get('player') is player and build.get('type') == 'line' and data.get('name') not in lines
+                    and not data.get('is_bus_line') and not data.get('is_ferry_line')):
+                needing.append(data.get('name'))
+    except Exception:
+        pass
+    has_rail = any(not _line_is_bus(lines[n]) and not _line_is_ferry(lines[n])
+                   for n in (player.get_line_names() or []) if n in lines)
+    if not has_rail and not needing:
+        # No rail line yet, built or being built: nothing has shown that a train is of no use.
+        for ts in idle:
+            ts._ai_unused_since = None
+        return []
+    sold = []
+    useful = _ai_idle_trainsets_with_use(ops, player, idle, year, needing)
+    idle_ids = {id(ts) for ts in idle}
+    for ts in getattr(player, 'trainsets', None) or []:
+        if id(ts) not in idle_ids:
+            ts._ai_idle_since = None   # (running on a line)
+    for ts in idle:
+        if getattr(ts, '_ai_idle_since', None) is None:
+            ts._ai_idle_since = year
+        # A spare that has sat unused for years has shown it cannot be used (no engineer to
+        # drive it, no room on the line), whatever the estimate says it could earn.
+        stale = year - int(ts._ai_idle_since) >= AI_IDLE_TRAINSET_MAX_YEARS
+        if id(ts) in useful and not stale:
+            ts._ai_unused_since = None
+            continue
+        if stale:
+            ts._ai_unused_since = ts._ai_idle_since
+        since = getattr(ts, '_ai_unused_since', None)
+        if since is None:
+            ts._ai_unused_since = year
+            continue
+        if year - int(since) < AI_IDLE_TRAINSET_CONFIRM_YEARS:
+            continue
+        try:
+            result = ops.submit_move(player, 'sell_trainset', trainset=ts)
+        except Exception:
+            continue
+        if result is None or result.get('success', True) is not False:
+            sold.append(getattr(getattr(ts, 'locomotive', None), 'name', None) or 'trainset')
+    return sold
 
 
 def _ai_network_revenue_ready(map_lines: dict, player, ops) -> bool:
@@ -5436,18 +6769,20 @@ def _ai_build_route_chunks_as_lines(
             cost_info = {
                 'cost': cost, 'length': plen, 'points_count': len(pts), 'elevation_levels': elev,
             }
+            snapshot = _ai_build_snapshot(ops, player)
             try:
-                result = ops.create_line_complete(
-                    line_name, pts, player, elevation_levels=elev,
-                    is_ferry_line=True, is_bus_line=False, cost_info=cost_info, use_fast_path=False,
+                result = _ai_submit_build(ops, player, 'create_line', name=line_name, points=pts, elevation_levels=elev,
+                    is_ferry_line=True, is_bus_line=False,
                 )
             except Exception:
                 result = None
             if not _ai_line_create_result_ok(result):
                 continue
-            _ai_open_line_with_two_stations(
-                ops, player, line_name, pts, is_bus_line=False, service_type="commuter",
-            )
+            if not _ai_open_line_with_two_stations(
+                ops, player, line_name, pts, is_bus_line=False, service_type="commuter", is_ferry_line=True,
+            ):
+                _ai_withdraw_new_builds(ops, player, snapshot)  # no room for its two terminals
+                continue
             result['line_name'] = line_name
             result['points'] = pts
             result['is_ferry_line'] = True
@@ -5482,11 +6817,10 @@ def _ai_build_route_chunks_as_lines(
         cost_info = {
             'cost': cost, 'length': plen, 'points_count': len(pts), 'elevation_levels': elev,
         }
+        snapshot = _ai_build_snapshot(ops, player)
         try:
-            result = ops.create_line_complete(
-                line_name, pts, player, elevation_levels=elev,
+            result = _ai_submit_build(ops, player, 'create_line', name=line_name, points=pts, elevation_levels=elev,
                 is_ferry_line=False, is_bus_line=use_bus_chunk,
-                cost_info=cost_info, use_fast_path=use_fast_path,
             )
         except Exception:
             result = None
@@ -5494,16 +6828,20 @@ def _ai_build_route_chunks_as_lines(
             continue
         if use_bus_chunk:
             bus_svc = _decide_ai_bus_service_type(pts)
-            _ai_open_line_with_two_stations(
+            opened = _ai_open_line_with_two_stations(
                 ops, player, line_name, pts, is_bus_line=True, service_type=bus_svc,
             )
-            _try_assign_unassigned_bus_to_line(ops, player, line_name)
+            if opened:
+                _try_assign_unassigned_bus_to_line(ops, player, line_name)
         else:
             rail_svc = _decide_ai_rail_service_type(pts)
             _ai_record_line_service_type(ops, line_name, rail_svc)
-            _ai_open_line_with_two_stations(
+            opened = _ai_open_line_with_two_stations(
                 ops, player, line_name, pts, is_bus_line=False, service_type=rail_svc,
             )
+        if not opened:
+            _ai_withdraw_new_builds(ops, player, snapshot)  # no room for its two stations
+            continue
         result['line_name'] = line_name
         result['points'] = pts
         result['is_bus_line'] = use_bus_chunk
@@ -5693,17 +7031,17 @@ def _ai_build_snapshot(ops, player) -> tuple:
 
 def _ai_withdraw_new_builds(ops, player, snapshot: tuple) -> None:
     """Take back a line the AI just queued but could not open (no room for its two stations):
-    remove the jobs queued since ``snapshot`` and return the money spent on them, so a failed
-    attempt does not leave an unopenable line behind."""
-    money_before, queued_before = snapshot
+    cancel the jobs queued since ``snapshot`` the way a human cancels a build (Operations.cancel_build,
+    half the cost back), so a failed attempt does not leave an unopenable line behind."""
+    _money_before, queued_before = snapshot
     try:
-        ops.game.build_queue = [
-            b for b in ops.game.build_queue
-            if id(b) in queued_before or b.get('player') is not player
-        ]
-        spent = money_before - int(ops.get_player_money(player))
-        if spent > 0:
-            ops.add_player_money(player, spent, reason='AI line withdrawn')
+        queue = ops.get_build_queue() or []
+        new = [i for i, b in enumerate(queue) if id(b) not in queued_before and b.get('player') is player]
+        for i in sorted(new, reverse=True):
+            try:
+                ops.submit_move(player, 'cancel_build', build_index=i)
+            except Exception:
+                pass
         if hasattr(ops, 'invalidate_ridership_cache'):
             ops.invalidate_ridership_cache()
     except Exception:
@@ -6069,11 +7407,9 @@ def _try_create_line_from_endpoint_pair(
     )
     snapshot = _ai_build_snapshot(ops, player)
     try:
-        result = ops.create_line_complete(
-            line_name, points, player,
+        result = _ai_submit_build(ops, player, 'create_line', name=line_name, points=points,
             elevation_levels=elev,
             is_ferry_line=False, is_bus_line=use_bus,
-            cost_info=cost_info, use_fast_path=True,
         )
     except Exception:
         _ai_withdraw_new_builds(ops, player, snapshot)
@@ -6352,6 +7688,8 @@ def _adjust_ai_fares(
         stations = line.get_stations() if hasattr(line, 'get_stations') else []
         if len(stations) < 2:
             continue
+        if getattr(line, '_ai_rescue_since', None) is not None:
+            continue   # (a losing line keeps the fare its rescue chose: _ai_rescue_losing_lines)
         line_target = target_fare
         raise_step = AI_FARE_RAISE_PER_YEAR
         if _ai_line_service_type(line_name, line) == 'commuter' and not _line_is_ferry(line) \
@@ -6371,44 +7709,33 @@ def _adjust_ai_fares(
             continue
         if hasattr(ops, 'set_line_fare'):
             try:
-                ops.set_line_fare(line, new_fare)
+                ops.submit_move(player, 'set_fare', line=line, fare=new_fare)
                 updated.append(line_name)
             except Exception:
                 pass
     return updated
 
 
-def _ai_future_max_worker_demand(current_year: int) -> float:
-    """Worst-case worker demand next calendar year (matches strike warning logic)."""
-    next_year = int(current_year) + 1
-    base_demand = 1.0 + (next_year - 1830) * (5.0 - 1.0) / (2050 - 1830)
-    base_demand = max(1.0, min(5.0, base_demand))
-    return min(5.0, base_demand + base_demand * 0.1)
-
-
 def _try_prevent_worker_strikes(ops, player, current_year: int) -> Optional[dict]:
-    """Raise worker salary multipliers so hired workers stay below the strike threshold."""
+    """Raise the company's pay for each hired worker type to at least the least its workers
+    accept (worker protection laws raise it), so a strike warning never turns into a strike."""
     if not hasattr(player, 'get_worker_rental') or not hasattr(ops, 'set_worker_salary_multiplier'):
         return None
     from worker import CONSTRUCTION_WORKER, ENGINEER, LAWYER, MAINTENANCE_WORKER
 
-    future_cap = _ai_future_max_worker_demand(current_year)
     adjustments = []
     for wt in (ENGINEER, CONSTRUCTION_WORKER, MAINTENANCE_WORKER, LAWYER):
         rental = player.get_worker_rental(wt.name)
         if not rental or int(getattr(rental, 'quantity', 0) or 0) <= 0:
             continue
-        current = float(wt.get_salary_multiplier())
+        current = float(rental.get_salary_multiplier())
         demand = float(getattr(rental, 'demanded_multiplier', 1.0) or 1.0)
-        needed_demand = max(demand, future_cap)
-        if rental.is_on_strike():
-            safe_pay = min(5.0, max(current, needed_demand))
-        else:
-            # Strikes trigger at ≥0.5× underpayment — keep hired workers just above that buffer.
-            safe_pay = min(5.0, max(current, needed_demand - 0.49))
+        if hasattr(player, 'get_worker_pay_floor'):
+            demand = max(demand, player.get_worker_pay_floor())
+        safe_pay = min(5.0, demand)
         if safe_pay > current + 1e-6:
             try:
-                ops.set_worker_salary_multiplier(wt.name, safe_pay)
+                ops.submit_move(player, 'set_worker_pay', worker_type_name=wt.name, multiplier=safe_pay)
                 adjustments.append({'worker': wt.name, 'from': current, 'to': safe_pay})
             except Exception:
                 pass
@@ -6464,7 +7791,7 @@ def _adjust_ai_schedules(
         if all(float(targets.get(p, 0) or 0) <= 0 for p in ('peak', 'off_peak', 'night')):
             # Never take an open line out of service: keep at least minimal service.
             targets = dict(AI_MIN_SERVICE_SCHEDULE)
-        current = getattr(line, 'schedule', {})
+        current = _ai_planned_schedule(ops, line)
         peak = float(current.get('peak', 0) or 0)
         off_peak = float(current.get('off_peak', 0) or 0)
         night = float(current.get('night', 0) or 0)
@@ -6479,14 +7806,15 @@ def _adjust_ai_schedules(
             or abs(night - target_night) > 1e-6
         ):
             try:
-                line.set_schedule_frequency('peak', target_peak)
-                line.set_schedule_frequency('off_peak', target_off_peak)
-                line.set_schedule_frequency('night', target_night)
+                _ai_set_schedule(ops, line, 'peak', target_peak)
+                _ai_set_schedule(ops, line, 'off_peak', target_off_peak)
+                _ai_set_schedule(ops, line, 'night', target_night)
+                planned = _ai_planned_schedule(ops, line)
                 updated.append({
                     'line': line_name,
-                    'peak': float(line.schedule.get('peak', target_peak) or 0),
-                    'off_peak': float(line.schedule.get('off_peak', target_off_peak) or 0),
-                    'night': float(line.schedule.get('night', target_night) or 0),
+                    'peak': float(planned.get('peak', target_peak) or 0),
+                    'off_peak': float(planned.get('off_peak', target_off_peak) or 0),
+                    'night': float(planned.get('night', target_night) or 0),
                 })
             except Exception:
                 pass
@@ -6532,8 +7860,8 @@ def _format_ai_action(action_name: str, result: dict) -> str:
         if pts:
             p = pts[0]
             x, y = (p[0], p[1]) if isinstance(p, (list, tuple)) and len(p) >= 2 else (p, p)
-            return f"Extended line {line_name} toward ({int(x)},{int(y)}) for ${cost}"
-        return f"Extended line {line_name} for ${cost}"
+            return f"Extended line {line_name} toward ({int(x)},{int(y)}) for ${fmt_money(cost)}"
+        return f"Extended line {line_name} for ${fmt_money(cost)}"
     if action_name == 'abandon_line':
         line_name = result.get('line_name', '')
         if result.get('follow_up'):
@@ -6547,15 +7875,15 @@ def _format_ai_action(action_name: str, result: dict) -> str:
             p1, p2 = pts[0], pts[-1]
             x1, y1 = (p1[0], p1[1]) if isinstance(p1, (list, tuple)) else (p1, p1)
             x2, y2 = (p2[0], p2[1]) if isinstance(p2, (list, tuple)) else (p2, p2)
-            return f"Built line {line_name} from ({int(x1)},{int(y1)}) to ({int(x2)},{int(y2)}) for ${cost}"
-        return f"Built line {line_name} for ${cost}"
+            return f"Built line {line_name} from ({int(x1)},{int(y1)}) to ({int(x2)},{int(y2)}) for ${fmt_money(cost)}"
+        return f"Built line {line_name} for ${fmt_money(cost)}"
     if action_name == 'buy':
         item = result.get('item')
         item_name = result.get('item_name', result.get('line', ''))
         price = result.get('price', 0)
         if result.get('item') == 'line' or result.get('line'):
-            return f"Bought line {item_name} from marketplace for ${price}"
-        return f"Bought {item_name} for ${price}"
+            return f"Bought line {item_name} from marketplace for ${fmt_money(price)}"
+        return f"Bought {item_name} for ${fmt_money(price)}"
     if action_name == 'rent_workers':
         worker = result.get('worker', '')
         qty = result.get('quantity', 1)
@@ -6584,6 +7912,10 @@ def _format_ai_action(action_name: str, result: dict) -> str:
         parts = [_format_ai_schedule_entry(entry) for entry in lines[:4]]
         suffix = f" (+{len(lines) - len(parts)} more)" if len(lines) > len(parts) else ""
         return f"Set schedule on {len(lines)} line(s): {'; '.join(parts)}{suffix}"
+    if action_name == 'draft_law':
+        return f"Lawyers ({result.get('lawyers', 1)}) drafting a law: {result.get('law_type', '')}"
+    if action_name == 'submit_law':
+        return f"Submitted law {result.get('law_type', '')}: {str(result.get('message', ''))[:100]}"
     if action_name == 'lobby':
         amount = result.get('amount', result.get('spent', 0))
         option_id = result.get('option_id', '')
@@ -6591,6 +7923,7 @@ def _format_ai_action(action_name: str, result: dict) -> str:
             'drop_excuse': 'drop lawsuit excuse',
             'tax_break': 'tax break',
             'reduce_property_tax_5': 'reduce property tax 5%',
+            'reduce_wealth_tax': 'reduce wealth tax 0.1 point',
             'increase_property_tax_5': 'increase property tax 5%',
             'one_time_grant': 'one-time grant',
             'pass_law': 'delay lawsuit checks',
@@ -6600,12 +7933,13 @@ def _format_ai_action(action_name: str, result: dict) -> str:
             'gov_attack': 'government penalty',
             'add_lawsuit_excuse': 'trigger audit',
             'audit_target': 'force audit',
+            'worker_protection': 'worker protection law',
             'receive_funding': 'government funding',
             'redirect_funding': 'redirect funding',
             'block_funding': 'block funding',
         }
         label = option_labels.get(option_id, option_id or 'lobby')
-        return f"Lobbied for {label} (${amount})"
+        return f"Lobbied for {label} (${fmt_money(amount)})"
     return action_name
 
 
@@ -6676,45 +8010,57 @@ def _try_build_ferry_line(ops, player, game_map, spendable: int, current_year: i
     if existing_routes is None:
         existing_routes = _get_existing_line_routes_for_overlap(ops, game_map)
     pop_map = getattr(game_map, "population", None) or {}
-    from game_presets import AI_FERRY_MAIN_TERMINAL_RADIUS_GRID, AI_FERRY_MAIN_TERMINAL_SHARE
+    from game_presets import AI_FERRY_CANDIDATES, AI_FERRY_MAIN_TERMINAL_RADIUS_GRID
     main_terminal = _ai_ferry_main_terminal(ops, player, game_map, pop_map)
-    # Most of a company's ferry lines run out of its main terminal, a busy place on the water:
-    # the first line starts from the busiest shore it can reach, and later ones (usually) from
-    # that terminal, each route turned around to begin there; otherwise any crossing.
-    from_main = main_terminal is not None and rng.random() < AI_FERRY_MAIN_TERMINAL_SHARE
+    # Candidates: crossings from the company's main terminal (if it has one), crossings between
+    # the busiest shores, and a random sample of other crossings.
     segments = []
-    if from_main:
-        segments = get_preset_ferry_segment_points(
-            preset_name, game_map, current_year, max_points=12,
+    if main_terminal is not None:
+        segments += list(get_preset_ferry_segment_points(
+            preset_name, game_map, current_year, max_points=AI_FERRY_CANDIDATES,
             existing_line_routes=existing_routes, rng=rng, preset=preset, start_near=main_terminal,
-        )
-    segments = list(segments or []) + list(get_preset_ferry_segment_points(
-        preset_name, game_map, current_year, max_points=12,
-        existing_line_routes=existing_routes, rng=rng, preset=preset
-    ) or [])
+        ) or [])
+    for sample_rng in (None, rng):
+        segments += list(get_preset_ferry_segment_points(
+            preset_name, game_map, current_year, max_points=AI_FERRY_CANDIDATES,
+            existing_line_routes=existing_routes, rng=sample_rng, preset=preset,
+        ) or [])
+    segments = [list(seg) for seg in segments if len(seg) >= 2]
     if not segments:
         return None
-    # Shuffle so different AIs/games pick different ferries
-    rng.shuffle(segments)
-    segments = [list(seg) for seg in segments if len(seg) >= 2]
+    # Build the crossing expected to earn the most: its riders from the trip matrix (people near
+    # both terminals choosing between walking, the existing lines and this ferry) at this year's
+    # fare, less a year of running one boat and the two terminals. Crossings that would lose
+    # money are not built. Routes near the main terminal get a small bonus and start there.
+    scored = []
+    seen = set()
+    # A company with no line yet builds the best crossing there is, even one expected to lose money.
+    first_line = _ai_line_jobs(ops, player) == 0
+    for seg in segments:
+        key = tuple(sorted(((round(seg[0][0], 2), round(seg[0][1], 2)), (round(seg[-1][0], 2), round(seg[-1][1], 2)))))
+        if key in seen:
+            continue
+        seen.add(key)
+        if main_terminal is not None:
+            mx, my = main_terminal
+            if math.hypot(seg[-1][0] - mx, seg[-1][1] - my) < math.hypot(seg[0][0] - mx, seg[0][1] - my):
+                seg = seg[::-1]
+            near_main = math.hypot(seg[0][0] - mx, seg[0][1] - my) <= AI_FERRY_MAIN_TERMINAL_RADIUS_GRID
+        else:
+            near_main = False
+        net = _ai_ferry_expected_net(ops, player, seg, current_year)
+        if net <= 0 and not first_line:
+            continue
+        scored.append((net * (1.25 if near_main else 1.0), seg))
+    scored.sort(key=lambda t: -t[0])
+    segments = [seg for _net, seg in scored]
     if main_terminal is None:
+        # The first line's busier end becomes the main terminal: start the route there.
         def _busier_end_first(seg):
-            a = _population_at_or_near(seg[0][0], seg[0][1], pop_map, radius=10)
-            b = _population_at_or_near(seg[-1][0], seg[-1][1], pop_map, radius=10)
+            a = _population_at_or_near(seg[0][0], seg[0][1], pop_map, radius=2)
+            b = _population_at_or_near(seg[-1][0], seg[-1][1], pop_map, radius=2)
             return seg[::-1] if b > a else seg
         segments = [_busier_end_first(seg) for seg in segments]
-        segments.sort(key=lambda seg: -_population_at_or_near(seg[0][0], seg[0][1], pop_map, radius=10))
-    elif from_main:
-        mx, my = main_terminal
-
-        def _from_main(seg):
-            d0 = math.hypot(seg[0][0] - mx, seg[0][1] - my)
-            d1 = math.hypot(seg[-1][0] - mx, seg[-1][1] - my)
-            return (seg, d0) if d0 <= d1 else (seg[::-1], d1)
-        oriented = [_from_main(seg) for seg in segments]
-        near = [seg for seg, d in oriented if d <= AI_FERRY_MAIN_TERMINAL_RADIUS_GRID]
-        far = [seg for seg, d in oriented if d > AI_FERRY_MAIN_TERMINAL_RADIUS_GRID]
-        segments = near + far
 
     for road_points in segments:
         if len(road_points) < 2:
@@ -6789,27 +8135,70 @@ def _try_build_ferry_line(ops, player, game_map, spendable: int, current_year: i
                 vr = ops._validate_ferry_route(points)
                 if not vr.get("success"):
                     continue
-            result = ops.create_line_complete(
-                line_name, points, player,
+            snapshot = _ai_build_snapshot(ops, player)
+            result = _ai_submit_build(ops, player, 'create_line', name=line_name, points=points,
                 elevation_levels=elev,
                 is_ferry_line=True,
                 is_bus_line=False,
-                cost_info=cost_info,
-                use_fast_path=False,
             )
             if result.get('success', True):
                 result['line_name'] = line_name
                 result['points'] = points
                 result['cost'] = cost
-                _ai_open_line_with_two_stations(
+                if not _ai_open_line_with_two_stations(
                     ops, player, line_name, points, is_bus_line=False, service_type="commuter",
-                )
+                    is_ferry_line=True,
+                ):
+                    _ai_withdraw_new_builds(ops, player, snapshot)  # no room for its two terminals
+                    continue
                 if main_terminal is None:
                     player.ai_ferry_main_terminal = (float(points[0][0]), float(points[0][1]))
                 return result
         except Exception:
             continue
     return None
+
+
+def _ai_ferry_planning_speed(ops, player) -> float:
+    """Speed (mph) to plan a ferry route with: the company's boats, else the boats for sale."""
+    from vehicle import Ferry as FerryVessel, Boat
+    boats = [v for v in (getattr(player, 'ferries', None) or []) if isinstance(v, (FerryVessel, Boat))]
+    speeds = [float(getattr(v, 'average_speed', 0) or 0) for v in boats]
+    if not any(speeds):
+        try:
+            year = int(ops.get_year())
+            for sale in ops.game.get_marketplace().get_available_items(year) or []:
+                v = sale.get_item() if hasattr(sale, 'get_item') else None
+                if isinstance(v, (FerryVessel, Boat)) and int(getattr(v, 'year_introduced', 0) or 0) <= year:
+                    speeds.append(float(getattr(v, 'average_speed', 0) or 0))
+        except Exception:
+            pass
+    speeds = sorted(s for s in speeds if s > 0)
+    return speeds[len(speeds) // 2] if speeds else 6.0
+
+
+def _ai_ferry_expected_net(ops, player, seg, current_year: int) -> float:
+    """Yearly profit a ferry along ``seg`` should make: its riders from the trip matrix at this
+    year's fare, less a year of one boat running (AI_FERRY_EXPECTED_SERVICE_HOURS) and the upkeep
+    of its two terminals. Negative (not worth building) when it cannot be estimated."""
+    try:
+        import ridership_matrix
+        from game_presets import AI_FERRY_EXPECTED_SERVICE_HOURS, FERRY_TERMINAL_MAINTENANCE_PER_YEAR
+        from inflation_utils import get_inflation_factor, get_nominal_fare_cap
+        pts = [(float(p[0]), float(p[1])) for p in seg]
+        year = int(current_year)
+        _, fare = get_nominal_fare_cap(year, start_year=ops.get_timeline_start_year(),
+                                       end_year=ops.get_timeline_end_year())
+        riders = ridership_matrix.estimate_planned_route_riders(
+            ops, pts, year, speed_mph=_ai_ferry_planning_speed(ops, player), fare=float(fare),
+            stops=[pts[0], pts[-1]],
+        )
+        revenue = float(riders) * float(fare)
+        running = float(ops.get_schedule_operating_cost_per_train_hour(year)) * float(AI_FERRY_EXPECTED_SERVICE_HOURS)
+        terminals = 2.0 * float(FERRY_TERMINAL_MAINTENANCE_PER_YEAR) * float(get_inflation_factor(year, max_factor=5.5))
+        return revenue - running - terminals
+    except Exception:
+        return -1.0
 
 
 def _ai_ferry_main_terminal(ops, player, game_map, pop_map):
@@ -7064,7 +8453,7 @@ def _try_ai_abandon_stuck_understationed_lines(
             if _ai_line_has_pending_build(ops, player, ln):
                 continue
             try:
-                result = ops.sell_player_line_to_marketplace(player, ln)
+                result = ops.submit_move(player, 'list_line_for_sale', line_name=ln)
             except Exception:
                 continue
             return ('abandon_line', result)
@@ -7073,7 +8462,7 @@ def _try_ai_abandon_stuck_understationed_lines(
         ):
             continue
         try:
-            result = ops.sell_player_line_to_marketplace(player, ln)
+            result = ops.submit_move(player, 'list_line_for_sale', line_name=ln)
         except Exception:
             continue
         spend = max(0, ops.get_player_money(player))
@@ -7703,8 +9092,11 @@ def _try_assign_unassigned_ferry_to_line(ops, player, line_name: str) -> bool:
     in_service = {id(v) for lob in lines.values() for v in (getattr(lob, 'vehicles', None) or [])}
     for boat in getattr(player, 'ferries', None) or []:
         if isinstance(boat, FerryVessel) and id(boat) not in in_service:
-            line_obj.vehicles.append(boat)
-            return True
+            try:
+                ops.submit_move(player, 'assign_vehicle', vehicle=boat, line_name=line_name)
+                return True
+            except Exception:
+                return False
     return False
 
 
@@ -7737,7 +9129,7 @@ def _try_assign_unassigned_bus_to_line(ops, player, line_name: str) -> None:
                     assigned_elsewhere = True
                     break
             if not assigned_elsewhere:
-                line_obj.vehicles.append(bus)
+                ops.submit_move(player, 'assign_vehicle', vehicle=bus, line_name=line_name)
                 return
     except Exception:
         pass
@@ -7978,12 +9370,14 @@ def _ai_open_line_with_two_stations(
     route_points: list,
     is_bus_line: bool = False,
     service_type: str = None,
+    is_ferry_line: bool = False,
 ) -> bool:
     """Queue endpoint stations at both line ends, then optional interior stops. Requires two endpoints."""
     if service_type and line_name and not _ai_line_service_type(line_name):
         _ai_record_line_service_type(ops, line_name, service_type)  # stations are named by it
     placed = _add_ai_endpoint_stations(
         ops, player, line_name, route_points, is_bus_line=is_bus_line, service_type=service_type,
+        is_ferry_line=is_ferry_line,
     )
     if placed < 2 and _ai_count_line_stations(ops, player, line_name) < 2:
         return False
@@ -8025,7 +9419,7 @@ def _ai_open_line_with_two_stations(
             x=float(interior[0]), y=float(interior[1]), line_name=line_name,
         )
         try:
-            r = ops.create_station_complete(name, interior[0], interior[1], player, [line_name])
+            r = _ai_submit_build(ops, player, 'create_station', station_name=name, x=interior[0], y=interior[1], line_names=[line_name])
             if _ai_station_create_ok(r):
                 placed += 1
                 exclude_coords.append(interior)
@@ -8069,8 +9463,11 @@ def _add_ai_extension_station(ops, player, line_name: str, additional_points: li
         pass
 
 
-def _add_ai_endpoint_stations(ops, player, line_name: str, road_points: list, is_bus_line: bool = False, service_type: str = None) -> int:
-    """Queue a station at each line end (legal rules only). Returns 0–2."""
+def _add_ai_endpoint_stations(ops, player, line_name: str, road_points: list, is_bus_line: bool = False, service_type: str = None,
+                              is_ferry_line: bool = False) -> int:
+    """Queue a station at each line end (legal rules only). Returns 0–2. A ferry's two terminals
+    may stand as close as its crossing is short (see _get_ai_station_spacing), also while the
+    line is still being built."""
     if not road_points or len(road_points) < 2:
         return 0
     game_map = _ops_resolve_game_map(ops)
@@ -8097,6 +9494,8 @@ def _add_ai_endpoint_stations(ops, player, line_name: str, road_points: list, is
     map_lines = raw_ml if isinstance(raw_ml, dict) else {}
     line_obj = map_lines.get(line_name) if map_lines else None
     min_spacing = _get_ai_station_spacing(line_name=line_name, line=line_obj, is_bus_hint=is_bus_line)
+    if is_ferry_line or _line_is_ferry(line_obj):
+        min_spacing = min(float(AI_COMMUTER_STOP_SPACING_GRID), 0.8 * _route_polyline_length(road_points))
     if math.hypot(s2[0] - s1[0], s2[1] - s1[1]) < min_spacing:
         return 0
     current_year = ops.get_year() if ops else 1830
@@ -8111,7 +9510,7 @@ def _add_ai_endpoint_stations(ops, player, line_name: str, road_points: list, is
                 ),
                 x=float(x), y=float(y), line_name=line_name,
             )
-            result = ops.create_station_complete(name, x, y, player, [line_name])
+            result = _ai_submit_build(ops, player, 'create_station', station_name=name, x=x, y=y, line_names=[line_name])
             if _ai_station_create_ok(result):
                 placed += 1
         except Exception:
@@ -8311,15 +9710,31 @@ def _ai_resolve_build_population_points(
 
 
 def _ai_route_overlaps_existing(route: list, existing_routes: list, game_map) -> bool:
-    """True when any segment of route is near an existing line."""
+    """True when the route runs along existing lines: more than AI_ROUTE_MAX_SHARED_SHARE of
+    its length lies near one. Crossing a line (streets meet at one point) is allowed, so a
+    crowded map still has room for new lines."""
     if not route or len(route) < 2 or not existing_routes:
         return False
+    from game_presets import AI_ROUTE_MAX_SHARED_SHARE
+    limit = float(_AI_TURN_OVERLAP_SHARE if _AI_TURN_OVERLAP_SHARE is not None else AI_ROUTE_MAX_SHARED_SHARE)
+    if limit >= 1.0:
+        return False
+    total = shared = 0.0
+    piece = 0.25   # long segments are measured in pieces, so one end near a line is not all of it
     for i in range(len(route) - 1):
-        if _segment_overlaps_existing_routes(
-            route[i], route[i + 1], existing_routes, game_map=game_map,
-        ):
-            return True
-    return False
+        a, b = route[i], route[i + 1]
+        ax, ay, bx, by = float(a[0]), float(a[1]), float(b[0]), float(b[1])
+        length = math.hypot(bx - ax, by - ay)
+        total += length
+        n = max(1, int(math.ceil(length / piece)))
+        for k in range(n):
+            p1 = (ax + (bx - ax) * k / n, ay + (by - ay) * k / n)
+            p2 = (ax + (bx - ax) * (k + 1) / n, ay + (by - ay) * (k + 1) / n)
+            if _segment_overlaps_existing_routes(p1, p2, existing_routes, game_map=game_map):
+                shared += length / n
+    if total <= 0:
+        return shared > 0
+    return shared / total > limit
 
 
 def _ai_osm_pair_route_passes_detour_check(route_points: list, *, mandatory_opener: bool = False) -> bool:
@@ -8975,11 +10390,9 @@ def _try_build_osm_line_from_population_pairs(
         }
         snapshot = _ai_build_snapshot(ops, player)
         try:
-            result = ops.create_line_complete(
-                line_name, road_points, player,
+            result = _ai_submit_build(ops, player, 'create_line', name=line_name, points=road_points,
                 elevation_levels=elevation_levels,
                 is_ferry_line=False, is_bus_line=use_bus,
-                cost_info=cost_info, use_fast_path=True,
             )
         except ValueError:
             _ai_withdraw_new_builds(ops, player, snapshot)
@@ -9088,10 +10501,8 @@ def _ai_commuter_pair_line(
     }
     snapshot = _ai_build_snapshot(ops, player)
     try:
-        result = ops.create_line_complete(
-            line_name, route, player, elevation_levels=elevation_levels,
-            is_ferry_line=False, is_bus_line=False, cost_info=cost_info,
-            use_fast_path=True, commuter_rail=True,
+        result = _ai_submit_build(ops, player, 'create_line', name=line_name, points=route, elevation_levels=elevation_levels,
+            is_ferry_line=False, is_bus_line=False, commuter_rail=True,
         )
     except ValueError:
         _ai_withdraw_new_builds(ops, player, snapshot)
@@ -9132,6 +10543,14 @@ def _try_build_commuter_rail_line(
     if not first_line and int(getattr(player, 'ai_commuter_next_search_year', 0) or 0) > int(current_year):
         return None
     player.ai_commuter_next_search_year = int(current_year) + 1
+    if first_line:
+        # A first commuter line is short enough to open soon (it earns nothing until then).
+        from ai_specialties import COMMUTER_RAIL, first_line_length_bounds
+        first_min, first_max = first_line_length_bounds(COMMUTER_RAIL, game_map)
+        if first_max is not None:
+            if first_min is not None:
+                min_len = min(float(min_len), float(first_min))
+            max_len = max(float(min_len) + 0.5, min(float(max_len), float(first_max)))
 
     min_pop = _ai_min_population(ops)
     qualifying = _ai_qualifying_population_cells(game_map, min_pop)
@@ -9194,11 +10613,15 @@ MAX_COMMUTER_ROUTE_STRETCH = 1.5  # a commuter route may be this much longer tha
 
 def _try_build_line(ops, player, *args, **kwargs) -> Optional[dict]:
     """Search for a new line (see _try_build_line_search), unless this turn's searches already
-    found enough or the last AI_SEARCH_MAX_FAILED_LINE_SEARCHES found nothing."""
+    found enough or the last AI_SEARCH_MAX_FAILED_LINE_SEARCHES found nothing. No search while
+    a finished line runs no vehicle (_ai_idle_lines_block_new_lines)."""
+    if _ai_idle_lines_block_new_lines(ops, player):
+        return None
     tally = _ai_turn_search(ops)
     if tally is not None and not _ai_search_needs_line(ops, player):
         from game_presets import AI_SEARCH_MAX_FAILED_LINE_SEARCHES
-        if _ai_search_enough(ops, player) or tally['failed_lines'] >= AI_SEARCH_MAX_FAILED_LINE_SEARCHES:
+        allowed = AI_SEARCH_MAX_FAILED_LINE_SEARCHES + (2 if ai_plays_to_win(player) else 0)
+        if _ai_search_enough(ops, player) or tally['failed_lines'] >= allowed:
             return None
     result = _try_build_line_search(ops, player, *args, **kwargs)
     if tally is not None:
@@ -9558,14 +10981,12 @@ def _try_build_line_search(ops, player, game_map, spendable: int, current_year: 
             ops, player, game_map, points, is_bus_hint=use_bus,
         ):
             continue
+        snapshot = _ai_build_snapshot(ops, player)
         try:
-            result = ops.create_line_complete(
-                line_name, points, player,
+            result = _ai_submit_build(ops, player, 'create_line', name=line_name, points=points,
                 elevation_levels=elev,
                 is_ferry_line=is_ferry,
                 is_bus_line=use_bus,
-                cost_info=cost_info,
-                use_fast_path=not is_ferry,
             )
             if result.get('success', True):
                 if is_ferry:
@@ -9575,9 +10996,11 @@ def _try_build_line_search(ops, player, game_map, spendable: int, current_year: 
                 else:
                     svc = _decide_ai_rail_service_type(points)
                 _ai_record_line_service_type(ops, line_name, svc)
-                _ai_open_line_with_two_stations(
-                    ops, player, line_name, points, is_bus_line=use_bus, service_type=svc,
-                    )
+                if not _ai_open_line_with_two_stations(
+                    ops, player, line_name, points, is_bus_line=use_bus, service_type=svc, is_ferry_line=bool(is_ferry),
+                ):
+                    _ai_withdraw_new_builds(ops, player, snapshot)  # no room for its two stations
+                    continue
                 if use_bus:
                     _try_assign_unassigned_bus_to_line(ops, player, line_name)
                 return result
@@ -10021,6 +11444,8 @@ def _try_osm_extend_via_population_targets(
             game_map, full_pts, current_year, is_bus_line=_line_is_bus(line), skip_osm=True,
         )
         cost = max(100, int(150 * total_len * 0.75 * street_cost_mult))
+        cost = _ai_extension_cost(ops, game_map, line_name, additional_points, extend_from_end,
+                                  full_pts, preset_name, cost)
         line_profit_now = ops.calc_line_profit(line, current_year) if hasattr(ops, 'calc_line_profit') else 0
         # What the extension adds, from the same trip matrix as the real ridership.
         added = _ai_extension_added_revenue(ops, line_name, route_pts, merged_pts, current_year)
@@ -10047,10 +11472,7 @@ def _try_osm_extend_via_population_targets(
             'elevation_levels': elevation_levels,
         }
         try:
-            result = ops.extend_line_complete(
-                line_name, player, additional_points, extend_from_end,
-                elevation_levels, cost_info=cost_info, use_fast_path=True,
-            )
+            result = _ai_submit_build(ops, player, 'extend_line', line_name=line_name, additional_points=additional_points, extend_from_end=extend_from_end, elevation_levels=elevation_levels)
             result['cost'] = cost
             result['line_name'] = line_name
             result['additional_points'] = additional_points
@@ -10277,6 +11699,8 @@ def _try_extend_line_impl(
                             skip_osm=True,
                         )
                         cost = max(100, int(150 * total_len * 0.75 * street_cost_mult))
+                        cost = _ai_extension_cost(ops, game_map, line_name, additional_points, extend_from_end,
+                                                  full_pts, preset_name, cost)
                         line_profit_now = ops.calc_line_profit(line, current_year) if hasattr(ops, 'calc_line_profit') else 0
                         if require_profit_when_troubled and line_profit_now <= 0:
                             try:
@@ -10310,7 +11734,7 @@ def _try_extend_line_impl(
                             elevation_levels = _get_safe_elevation_levels(full_pts, game_map, preset_name or '', base='street')
                             cost_info = {'cost': cost, 'length': total_len, 'points_count': len(additional_points)-1, 'elevation_levels': elevation_levels}
                             try:
-                                result = ops.extend_line_complete(line_name, player, additional_points, extend_from_end, elevation_levels, cost_info=cost_info, use_fast_path=True)
+                                result = _ai_submit_build(ops, player, 'extend_line', line_name=line_name, additional_points=additional_points, extend_from_end=extend_from_end, elevation_levels=elevation_levels)
                                 result['cost'] = cost
                                 result['line_name'] = line_name
                                 result['additional_points'] = additional_points
@@ -10409,6 +11833,8 @@ def _try_extend_line_impl(
             [base_pt] + additional_points,
         )
         cost = max(100, int(150 * full_len * 0.75))
+        cost = _ai_extension_cost(ops, game_map, line_name, additional_points, extend_from_end,
+                                  [base_pt] + additional_points, preset_name, cost)
         cost_info = {
             'cost': cost, 'length': full_len,
             'points_count': max(1, len(additional_points)),
@@ -10417,7 +11843,7 @@ def _try_extend_line_impl(
         if cost > spendable or cost < 1:
             continue
         try:
-            result = ops.extend_line_complete(line_name, player, additional_points, extend_from_end, elevation_levels, cost_info=cost_info, use_fast_path=True)
+            result = _ai_submit_build(ops, player, 'extend_line', line_name=line_name, additional_points=additional_points, extend_from_end=extend_from_end, elevation_levels=elevation_levels)
             result['cost'] = cost
             result['line_name'] = line_name
             result['additional_points'] = additional_points
@@ -10455,7 +11881,7 @@ def _ai_fire_idle_workers(ops, player) -> list:
         if count <= 0:
             continue
         try:
-            r = ops.fire_workers(player, name, count)
+            r = ops.submit_move(player, 'fire_workers', worker_type_name=name, quantity=count)
         except Exception:
             continue
         if isinstance(r, dict) and r.get('success'):
@@ -10506,7 +11932,7 @@ def _try_buy_marketplace(
         return None
 
     from line import Line
-    from vehicle import Trainset, Locomotive, Railcar, Ferry, Bus
+    from vehicle import Trainset, Locomotive, Railcar, Ferry, Bus, is_multiple_unit
     from marketplace import SaleItem
 
     # Vehicles must be usable on at least one built line; never buy vehicles with zero lines.
@@ -10539,6 +11965,7 @@ def _try_buy_marketplace(
 
     best_sale = None
     best_score = -1
+    best_unit_size = None
 
     for item in items:
         sale_item = item if isinstance(item, SaleItem) else None
@@ -10548,6 +11975,13 @@ def _try_buy_marketplace(
         if line_only and not isinstance(vehicle, Line):
             continue
         price = sale_item.get_price(current_year)
+        unit_size = None
+        if is_multiple_unit(vehicle):
+            # A multiple unit is bought whole: judged as the largest one the AI can pay for.
+            choice = _ai_multiple_unit_choice(ops, player, sale_item, spendable)
+            if choice is None:
+                continue
+            unit_size, price, vehicle = choice
         if price > spendable or price < 1:
             continue
         # Compatibility gates:
@@ -10598,6 +12032,7 @@ def _try_buy_marketplace(
         if score > best_score:
             best_score = score
             best_sale = sale_item
+            best_unit_size = unit_size
 
     if best_sale:
         # Chance to buy increases by 1% per % the item is off (e.g. 20% off -> +20% chance)
@@ -10613,11 +12048,11 @@ def _try_buy_marketplace(
         try:
             item = best_sale.get_item()
             if isinstance(item, Line):
-                line = ops.buy_line_by_purchase(best_sale, player)
+                line = ops.submit_move(player, 'buy_line', sale_item=best_sale)
                 if line:
                     return {'item': 'line', 'line': line.name, 'price': best_sale.get_price(current_year)}
             else:
-                result = ops.buy_vehicle_complete(best_sale, player, current_year)
+                result = ops.submit_move(player, 'buy_vehicle', sale_item=best_sale, unit_size=best_unit_size)
                 return result
         except Exception:
             pass
@@ -10664,7 +12099,7 @@ def _try_rent_engineer_for_assignment(
     if cost > spendable:
         return None
     try:
-        ops.rent_workers_for_player(player, ENGINEER, 1, current_year)
+        ops.submit_move(player, 'rent_workers', worker_type=ENGINEER, quantity=1)
         return {'worker': ENGINEER.name, 'quantity': 1}
     except Exception:
         return None
@@ -10694,7 +12129,7 @@ def _try_rent_workers(ops, player, current_year: int, spendable: int) -> Optiona
     # Only line jobs need construction workers: stations are put up without them.
     my_line_builds = [
         b for b in build_queue
-        if b.get('player') == player and b.get('type') in ('line', 'line_extension')
+        if b.get('player') == player and b.get('type') in ('line', 'line_extension', 'line_repair')
     ]
     construction_have = player.get_construction_worker_count()
     # Never rent more construction workers than we can use.
@@ -10711,7 +12146,7 @@ def _try_rent_workers(ops, player, current_year: int, spendable: int) -> Optiona
         cost = ops.calculate_worker_rental_cost(CONSTRUCTION_WORKER, qty, current_year)
         if cost <= spendable:
             try:
-                ops.rent_workers_for_player(player, CONSTRUCTION_WORKER, qty, current_year)
+                ops.submit_move(player, 'rent_workers', worker_type=CONSTRUCTION_WORKER, quantity=qty)
                 return {'worker': CONSTRUCTION_WORKER.name, 'quantity': qty}
             except Exception:
                 pass
@@ -10719,7 +12154,7 @@ def _try_rent_workers(ops, player, current_year: int, spendable: int) -> Optiona
         cost = ops.calculate_worker_rental_cost(CONSTRUCTION_WORKER, 1, current_year)
         if cost <= spendable:
             try:
-                ops.rent_workers_for_player(player, CONSTRUCTION_WORKER, 1, current_year)
+                ops.submit_move(player, 'rent_workers', worker_type=CONSTRUCTION_WORKER, quantity=1)
                 return {'worker': CONSTRUCTION_WORKER.name, 'quantity': 1}
             except Exception:
                 pass
@@ -10741,7 +12176,7 @@ def _try_rent_workers(ops, player, current_year: int, spendable: int) -> Optiona
             cost = ops.calculate_worker_rental_cost(LAWYER, 1, current_year)
             if cost <= spendable:
                 try:
-                    ops.rent_workers_for_player(player, LAWYER, 1, current_year)
+                    ops.submit_move(player, 'rent_workers', worker_type=LAWYER, quantity=1)
                     return {'worker': LAWYER.name, 'quantity': 1}
                 except Exception:
                     pass
@@ -10793,23 +12228,74 @@ def _ai_pick_lobby_targets(ops, player, rng: random.Random, count: int = 1) -> l
     return picked
 
 
+def _ai_has_permanent_tax_cut(ops, player) -> bool:
+    reduction = getattr(ops.game, '_permanent_property_tax_reduction', None) or set()
+    try:
+        return ops.get_player_id(player) in reduction
+    except Exception:
+        return False
+
+
+def _ai_draft_and_submit_tax_laws(ops, player) -> list:
+    """Every AI company works toward laws that lower its taxes for good: ready drafts are
+    submitted to the committee, and while it does not yet have the permanent property tax cut,
+    all its idle lawyers draft one (more lawyers, better odds). Returns (action, result) pairs."""
+    actions = []
+    if not hasattr(ops, 'get_player_drafts') or not hasattr(ops, 'start_law_draft'):
+        return actions
+    in_progress, ready = ops.get_player_drafts(player)
+    for law_type, _year, _lawyers, targets in ready:
+        try:
+            r = ops.submit_move(player, 'submit_law', law_type=law_type, target_players=targets)
+        except Exception:
+            continue
+        if isinstance(r, dict):
+            actions.append(('submit_law', {'law_type': law_type, **r}))
+    # Laws worth drafting: the permanent property tax cut until it has it, and a wealth tax cut
+    # while its wealth tax is above the lowest rate (the property tax cut first).
+    from game_presets import WEALTH_TAX_MIN_RATE
+    wanted = []
+    if not _ai_has_permanent_tax_cut(ops, player):
+        wanted.append('reduce_property_tax_5')
+    try:
+        if ops.game.wealth_tax_rate(player) > float(WEALTH_TAX_MIN_RATE) + 1e-9:
+            wanted.append('reduce_wealth_tax')
+    except Exception:
+        pass
+    drafting_types = {law_type for law_type, *_rest in in_progress} | {law_type for law_type, *_rest in ready}
+    for law_type in wanted:
+        if law_type in drafting_types:
+            continue
+        drafting = sum(int(n or 1) for _lt, _y, n, _t in ops.get_player_drafts(player)[0])
+        idle = int(player.get_lawyer_count() or 0) - drafting
+        if idle < 1:
+            break
+        try:
+            r = ops.submit_move(player, 'start_law_draft', law_type=law_type, num_lawyers=idle, target_players=[player])
+        except Exception:
+            r = None
+        if isinstance(r, dict) and r.get('success'):
+            actions.append(('draft_law', {'law_type': law_type, 'lawyers': idle, **r}))
+    return actions
+
+
 def _ai_lobby_option_plan(ops, player, focus: str, gov) -> list:
     """Weighted lobby options for this focus (highest weight first)."""
     available = {o['id']: o for o in ops.get_lobby_options(player)}
     player_id = ops.get_player_id(player)
-    can_influence = bool(gov and gov.get_favorable_influence(player_id) > 0)
     if focus == 'lobbying':
         weighted = [
             ('influence_seat', 5.0),
             ('influence_tiebreaker', 4.0),
             ('pass_law', 4.0),
             ('drop_excuse', 3.0),
-            ('reduce_property_tax_5', 2.5),
+            ('reduce_property_tax_5', 4.5),
             ('tax_break', 2.0),
             ('one_time_grant', 2.0),
             ('add_lawsuit_excuse', 3.5),
             ('gov_attack', 3.0),
             ('audit_target', 3.0),
+            ('worker_protection', 2.0),
             ('increase_property_tax_5', 2.5),
             ('block_funding', 2.0),
             ('area_protection', 2.5),
@@ -10821,15 +12307,15 @@ def _ai_lobby_option_plan(ops, player, focus: str, gov) -> list:
             ('pass_law', 1.5),
             ('influence_seat', 1.2),
             ('tax_break', 1.2),
-            ('reduce_property_tax_5', 1.0),
+            ('reduce_property_tax_5', 2.5),
         ]
     else:
-        weighted = [('drop_excuse', 1.0), ('tax_break', 0.8)]
+        weighted = [('drop_excuse', 1.0), ('reduce_property_tax_5', 1.5), ('tax_break', 0.8)]
     # Attacks on a runaway leader: more weight, and every focus considers them.
     from game_presets import AI_SUE_LEADER_MAX_BOOST
     _leader, dominance = _ai_leader_dominance(ops, player)
     if dominance > 0:
-        attacks = {'gov_attack': 3.0, 'audit_target': 3.0, 'add_lawsuit_excuse': 3.5,
+        attacks = {'gov_attack': 3.0, 'audit_target': 3.0, 'add_lawsuit_excuse': 3.5, 'worker_protection': 2.0,
                    'increase_property_tax_5': 2.5, 'block_funding': 2.0}
         boost = 1.0 + (AI_SUE_LEADER_MAX_BOOST - 1.0) * dominance
         present = {o for o, _w in weighted}
@@ -10840,8 +12326,8 @@ def _ai_lobby_option_plan(ops, player, focus: str, gov) -> list:
     for option_id, weight in weighted:
         if option_id not in available:
             continue
-        if option_id in ('influence_seat', 'influence_tiebreaker') and not can_influence:
-            continue
+        if option_id == 'reduce_property_tax_5' and _ai_has_permanent_tax_cut(ops, player):
+            continue  # already has it
         plan.append((option_id, weight))
     plan.sort(key=lambda item: -item[1])
     return [opt for opt, _w in plan]
@@ -10880,7 +12366,13 @@ def _try_file_lawsuit(
         if hasattr(ops, 'get_player_lawsuit_excuses'):
             ex = ops.get_player_lawsuit_excuses(player) or []
             excuse = rng.choice(ex) if ex else None
-        result = ops.try_file_lawsuit(player, defendant, excuse=excuse)
+        # A real cause beats any excuse: sue over the noise or smoke the rival's lines make.
+        made_up = ''
+        import lawsuit_causes
+        grounds = sorted(lawsuit_causes.player_conduct_causes(ops.get_map(), defendant, ops.get_year()))
+        if grounds:
+            excuse, made_up = None, rng.choice(grounds)
+        result = ops.submit_move(player, 'file_lawsuit', defendant=defendant, excuse=excuse, made_up_cause=made_up)
         if result and result.get('success', True):
             result['defendant'] = getattr(defendant, 'name', str(defendant))
             return result
@@ -10941,15 +12433,11 @@ def _try_lobby(
                 else:
                     targets = picked[0]
             if isinstance(targets, list):
-                result = ops.try_lobby(
-                    player, amount, option_id=option_id, target_players=targets,
-                )
+                result = ops.submit_move(player, 'lobby', amount=amount, option_id=option_id, target_players=targets)
             elif targets is not None:
-                result = ops.try_lobby(
-                    player, amount, option_id=option_id, target_player=targets,
-                )
+                result = ops.submit_move(player, 'lobby', amount=amount, option_id=option_id, target_player=targets)
             else:
-                result = ops.try_lobby(player, amount, option_id=option_id)
+                result = ops.submit_move(player, 'lobby', amount=amount, option_id=option_id)
             if result.get('success'):
                 result['amount'] = amount
                 result['option_id'] = option_id

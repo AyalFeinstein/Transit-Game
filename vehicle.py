@@ -17,6 +17,18 @@ class Vehicle:
         self.base_price = base_price  # Base price before inflation (older vehicles have lower base prices)
         self.obselete_by = obselete_by
 
+    def __setstate__(self, state):
+        """Loading a saved vehicle: an old catalog name becomes the real model name that replaced
+        it (vehicle_names.VEHICLE_NAME_ALIASES), as do the names it refers to."""
+        from vehicle_names import canonical_vehicle_name, renamed_vehicle_name
+        state = dict(state)
+        if 'name' in state:
+            state['name'] = renamed_vehicle_name(state['name'], state.get('associated_railcar_name'))
+        for key in ('associated_railcar_name', 'obselete_by'):
+            if state.get(key):
+                state[key] = canonical_vehicle_name(state[key])
+        self.__dict__.update(state)
+
     def __repr__(self):
         parts = [f"Vehicle(name={self.name!r}"]
         if self.year_introduced is not None:
@@ -57,6 +69,10 @@ class Vehicle:
 
 
 class Locomotive(Vehicle):
+    # Marketplace category when its wheels and power do not tell (e.g. 'Subway Cars' for a subway
+    # multiple unit, which otherwise looks like a third-rail commuter unit). None: worked out.
+    category = None
+
     def __init__(self, name: str,
                  fuel: Resource,
                  miles_per_unit: float,
@@ -74,8 +90,11 @@ class Locomotive(Vehicle):
                  quality: float = 1.0,
                  maintenance_workers: int = 0,
                  base_price: int = None,
-                 obselete_by: str = None):
+                 obselete_by: str = None,
+                 category: str = None):
         super().__init__(name, object_id, maitnance_costs, year_introduced, base_price, obselete_by)
+        if category:
+            self.category = category
         self.fuel = fuel
         self.miles_per_unit = miles_per_unit
         self.top_speed = top_speed
@@ -146,8 +165,42 @@ class Railcar(Vehicle):
         return f"Railcar(name={self.name!r}, capacity={self.capacity}, maitnance_costs={self.maitnance_costs}, base_price={self.base_price})"
 
 
+def is_multiple_unit(vehicle) -> bool:
+    """True for a multiple unit's power car (a DMU, EMU or subway car with its own matching
+    cars): it is sold as a whole unit whose size the buyer picks, and the unit is then fixed."""
+    return (isinstance(vehicle, Locomotive) and bool(getattr(vehicle, 'associated_railcar_name', None))
+            and bool(getattr(vehicle, 'can_have_railcars', False)))
+
+
+def multiple_unit_max_size(locomotive) -> int:
+    """Most cars a multiple unit can be bought with: its power car plus up to max_cars more."""
+    extra = getattr(locomotive, 'max_cars', None)
+    return 1 + int(extra if extra is not None else Trainset.DEFAULT_MAX_RAILCARS)
+
+
 class Trainset:
     DEFAULT_MAX_RAILCARS = 5  # Default maximum number of railcars per trainset (used if locomotive doesn't specify)
+
+    @property
+    def self_contained(self) -> bool:
+        """A multiple unit: its size was set when it was bought; cars cannot be added or removed,
+        its power car cannot be swapped and it cannot be taken apart."""
+        return is_multiple_unit(getattr(self, 'locomotive', None))
+
+    @classmethod
+    def multiple_unit(cls, locomotive, car, size: int) -> "Trainset":
+        """A multiple unit of ``size`` cars: the power car ``locomotive`` and size - 1 copies of
+        its matching ``car``."""
+        import copy
+        size = max(1, min(int(size), multiple_unit_max_size(locomotive)))
+        if size > 1 and car is None:
+            raise ValueError(f"{locomotive.name} has no matching cars to add")
+        cars = []
+        for i in range(size - 1):
+            c = copy.copy(car)
+            c.object_id = i
+            cars.append(c)
+        return cls(locomotive=copy.copy(locomotive), cars=cars)
     
     def __init__(self,
                  locomotive: Locomotive,
@@ -206,8 +259,9 @@ class Trainset:
         return None if base is None else base * VEHICLE_MAINTENANCE_COST_MULTIPLIER
     
     def add_railcar(self, railcar: Railcar) -> bool:
-        """Add a railcar to this trainset. Returns True if successful, False if at max capacity or locomotive can't have railcars."""
-        if not self.locomotive.can_have_railcars:
+        """Add a railcar to this trainset. Returns True if successful, False if at max capacity, the
+        locomotive can't have railcars or the trainset is a self-contained multiple unit."""
+        if not self.locomotive.can_have_railcars or self.self_contained:
             return False
         max_allowed = self.locomotive.max_cars if self.locomotive.max_cars is not None else self.DEFAULT_MAX_RAILCARS
         if len(self.cars) >= max_allowed:
@@ -219,8 +273,9 @@ class Trainset:
         return True
 
     def remove_railcar(self, railcar: Railcar = None, index: int = -1):
-        """Remove a railcar from this trainset. Returns the removed car, or None if none removed."""
-        if not self.cars:
+        """Remove a railcar from this trainset. Returns the removed car, or None if none removed
+        (none on it, or a self-contained multiple unit)."""
+        if not self.cars or self.self_contained:
             return None
         if railcar is not None:
             if railcar not in self.cars:

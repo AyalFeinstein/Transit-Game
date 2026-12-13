@@ -5,13 +5,24 @@
       "name": "NIMBYs",
       "activation_year": 1890,
       "description": "Not In My Backyard activists — can sue over new construction.",
-      "excuse_causes": ["*"]
+      "excuse_causes": [
+        "*"
+      ]
     },
     {
       "name": "EPA",
       "activation_year": 1970,
       "description": "Environmental Protection Agency — environmental damage suits.",
-      "excuse_causes": ["Environmental Damage"]
+      "excuse_causes": [
+        "Environmental Damage"
+      ]
+    },
+    {
+      "name": "Neighborhood Association",
+      "activation_year": 1835,
+      "description": "Residents who sue the company that is winning, over the noise and crowds of its network.",
+      "excuse_causes": [],
+      "targets_leader": true
     }
   ],
   "transit_companies": [

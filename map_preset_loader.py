@@ -348,6 +348,11 @@ def preload_road_data_for_preset(preset_name: str, game_map) -> None:
         pass
 
 
+# Marks a map as warmed by this process (a saved map's mark, from another process, does not match).
+import uuid as _uuid
+_WARM_PROCESS_TOKEN = _uuid.uuid4().hex
+
+
 def warm_game_start_year_end_caches(preset_name: str, game_map) -> None:
     """Run expensive one-time loads during game init instead of on first year advance / first AI turn.
 
@@ -355,9 +360,12 @@ def warm_game_start_year_end_caches(preset_name: str, game_map) -> None:
     caches (common max_points), and top-N population sort caches used heavily on turn 1."""
     if not preset_name or not game_map:
         return
-    if getattr(game_map, "_transit_game_start_caches_warmed", False):
+    # (the mark is this process's own: a map loaded from a save was warmed in another one)
+    if getattr(game_map, "_transit_game_start_caches_warmed", None) == _WARM_PROCESS_TOKEN:
         return
     preload_road_data_for_preset(preset_name, game_map)
+    # The road network's state (street checks are cached by it from year to year).
+    get_preset_road_network_epoch(preset_name, 1830, game_map)
     try:
         game_map._preset_point_area_map_cache = get_preset_point_area_map(preset_name)
     except Exception:
@@ -374,7 +382,22 @@ def warm_game_start_year_end_caches(preset_name: str, game_map) -> None:
             _get_population_points_sorted_by_population(game_map, max_points=_mp)
     except Exception:
         pass
-    setattr(game_map, "_transit_game_start_caches_warmed", True)
+    setattr(game_map, "_transit_game_start_caches_warmed", _WARM_PROCESS_TOKEN)
+
+
+def get_preset_road_network_epoch(preset_name: str, year: int, game_map):
+    """A key that stays the same across years with the same streets and bridges (the preset's
+    road utilities say), for caching street checks from year to year; the year itself when the
+    preset cannot tell."""
+    if preset_name and preset_has_road_support(preset_name):
+        try:
+            utils = get_preset_road_utils(preset_name)
+            epoch = getattr(utils, 'road_network_epoch', None) if utils is not None else None
+            if epoch is not None:
+                return epoch(int(year), game_map)
+        except Exception:
+            pass
+    return int(year)
 
 
 def get_preset_is_point_on_road(preset_name: str, x: float, y: float, year: int, game_map) -> bool:
@@ -1052,6 +1075,21 @@ def get_preset_ferry_segment_points(preset_name: str, game_map, current_year: in
         return []
 
 
+def get_preset_land_crossings(preset_name: str, game_map, current_year: int) -> list:
+    """Bridges and tunnels people can walk or drive across in ``current_year``, as grid polylines
+    (land_regions joins the landmasses they connect). [] if the preset lists none."""
+    if not preset_name:
+        return []
+    preset = load_map_preset(preset_name)
+    fn = getattr(preset, 'get_land_crossings', None) if preset is not None else None
+    if not callable(fn):
+        return []
+    try:
+        return list(fn(game_map, int(current_year)) or [])
+    except Exception:
+        return []
+
+
 def get_preset_bridge_polyline_between_shores(
     preset_name: str,
     game_map,
@@ -1173,6 +1211,50 @@ def apply_preset_workplace_density(preset_name: str, population: dict, width: in
             if zone['min_lat'] <= lat <= zone['max_lat'] and zone['min_lon'] <= lon <= zone['max_lon']:
                 population[(x, y)] = int(round(pop * float(zone['multiplier'])))
                 break
+    return population
+
+
+def apply_preset_population_moves(preset_name: str, population: dict, width: int, height: int) -> dict:
+    """Move starting population where the preset says so.
+
+    A preset may define ``POPULATION_MOVES``: dicts with ``from_cells`` (grid cells), ``share``
+    (the part of each cell's people that moves, e.g. 0.5) and ``to_areas`` (lat/lon boxes with
+    ``min_lat``, ``max_lat``, ``min_lon``, ``max_lon``). The people taken are spread over the
+    inhabited cells inside the boxes in proportion to their population, so the total stays the same.
+    """
+    preset = load_map_preset(preset_name) if preset_name else None
+    moves = getattr(preset, 'POPULATION_MOVES', None) if preset is not None else None
+    if not moves or not population:
+        return population
+    bounds = get_map_bounds(preset_name) or {}
+    if not all(k in bounds for k in ('min_lat', 'max_lat', 'min_lon', 'max_lon')):
+        return population
+    for move in moves:
+        share = max(0.0, min(1.0, float(move.get('share', 0.0) or 0.0)))
+        sources = {tuple(c) for c in move.get('from_cells', ())}
+        areas = move.get('to_areas', ()) or ()
+        targets = []
+        for (x, y), pop in population.items():
+            if not pop or pop <= 0 or (x, y) in sources:
+                continue
+            lat, lon = convert_preset_grid_to_latlon(preset_name, x, y, bounds, width, height)
+            if any(a['min_lat'] <= lat <= a['max_lat'] and a['min_lon'] <= lon <= a['max_lon'] for a in areas):
+                targets.append((x, y))
+        if not targets or share <= 0:
+            continue
+        taken = 0
+        for cell in sources:
+            pop = int(population.get(cell, 0) or 0)
+            if pop > 0:
+                moved = int(round(pop * share))
+                population[cell] = pop - moved
+                taken += moved
+        weight = float(sum(population[c] for c in targets))
+        given = 0
+        for i, cell in enumerate(targets):
+            extra = (taken - given) if i == len(targets) - 1 else int(round(taken * population[cell] / weight))
+            population[cell] += extra
+            given += extra
     return population
 
 

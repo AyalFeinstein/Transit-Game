@@ -493,10 +493,61 @@ NYC_HISTORICAL_ROADS = {
 }
 
 NYC_HISTORICAL_BRIDGES = {
-    # Major NYC bridges and their construction years
+    # Major NYC bridges and their construction years (see LAND_CROSSINGS for the ones riders use)
     # Brooklyn Bridge: 1883
     # Manhattan Bridge: 1909
     # Williamsburg Bridge: 1903
     # Queensboro Bridge: 1909
-    # etc.
 }
+
+# Bridges and tunnels people can walk or drive across between landmasses, with the year each
+# opened: (name, year, (lat, lon) on one shore, (lat, lon) on the other). Until a crossing opens,
+# trips between the shores it joins need a ferry or a railway (land_regions). Rail-only crossings
+# (Hell Gate, the Hudson tubes) are not listed: riders can only cross on such a line.
+LAND_CROSSINGS = (
+    # Harlem River and Spuyten Duyvil: Manhattan to the mainland
+    ("King's Bridge", 1693, (40.8745, -73.9110), (40.8790, -73.9060)),
+    ("Harlem Bridge", 1797, (40.8060, -73.9335), (40.8105, -73.9280)),
+    ("Macombs Dam Bridge", 1815, (40.8270, -73.9360), (40.8300, -73.9300)),
+    # New Jersey rivers
+    ("Hackensack River Bridge", 1795, (40.7380, -74.0780), (40.7450, -74.1050)),
+    ("Passaic River Bridge", 1795, (40.7485, -74.1680), (40.7500, -74.1560)),
+    ("Raritan River Bridge", 1795, (40.4930, -74.4420), (40.4990, -74.4330)),
+    # East River
+    ("Brooklyn Bridge", 1883, (40.7120, -74.0035), (40.7010, -73.9905)),
+    ("Williamsburg Bridge", 1903, (40.7165, -73.9810), (40.7110, -73.9560)),
+    ("Manhattan Bridge", 1909, (40.7145, -73.9940), (40.6990, -73.9870)),
+    ("Queensboro Bridge", 1909, (40.7610, -73.9650), (40.7505, -73.9400)),
+    ("Triborough Bridge (Manhattan)", 1936, (40.7990, -73.9340), (40.7955, -73.9240)),
+    ("Triborough Bridge (Queens)", 1936, (40.7900, -73.9230), (40.7760, -73.9220)),
+    ("Triborough Bridge (Bronx)", 1936, (40.8000, -73.9180), (40.8090, -73.9160)),
+    ("Bronx-Whitestone Bridge", 1939, (40.8090, -73.8340), (40.7880, -73.8200)),
+    ("Queens-Midtown Tunnel", 1940, (40.7460, -73.9740), (40.7430, -73.9480)),
+    ("Brooklyn-Battery Tunnel", 1950, (40.7030, -74.0150), (40.6760, -74.0110)),
+    ("Throgs Neck Bridge", 1961, (40.8190, -73.7980), (40.7880, -73.7900)),
+    # Hudson River
+    ("Bear Mountain Bridge", 1924, (41.3185, -73.9890), (41.3225, -73.9780)),
+    ("Holland Tunnel", 1927, (40.7260, -74.0100), (40.7280, -74.0400)),
+    ("Mid-Hudson Bridge", 1930, (41.7020, -73.9560), (41.7060, -73.9380)),
+    ("George Washington Bridge", 1931, (40.8510, -73.9510), (40.8540, -73.9720)),
+    ("Lincoln Tunnel", 1937, (40.7580, -73.9980), (40.7660, -74.0260)),
+    ("Tappan Zee Bridge", 1955, (41.0720, -73.9260), (41.0710, -73.8760)),
+    ("Newburgh-Beacon Bridge", 1963, (41.5180, -74.0020), (41.5190, -73.9790)),
+    # Staten Island
+    ("Goethals Bridge", 1928, (40.6320, -74.1780), (40.6390, -74.2070)),
+    ("Outerbridge Crossing", 1928, (40.5270, -74.2380), (40.5250, -74.2650)),
+    ("Bayonne Bridge", 1931, (40.6370, -74.1430), (40.6520, -74.1350)),
+    ("Verrazzano-Narrows Bridge", 1964, (40.6010, -74.0600), (40.6160, -74.0290)),
+    # Jamaica Bay
+    ("Cross Bay Bridge", 1925, (40.6600, -73.8300), (40.5880, -73.8180)),
+    ("Marine Parkway Bridge", 1937, (40.5800, -73.8850), (40.5640, -73.8800)),
+)
+
+
+def land_crossings_at_year(year: int, latlon_to_grid) -> list:
+    """LAND_CROSSINGS open in ``year`` as grid polylines (``latlon_to_grid(lat, lon)`` -> (x, y))."""
+    out = []
+    for _name, opened, a, b in LAND_CROSSINGS:
+        if int(opened) <= int(year):
+            out.append([tuple(latlon_to_grid(*a)), tuple(latlon_to_grid(*b))])
+    return out

@@ -5,6 +5,7 @@ Uses spatial index to expedite street detection without sacrificing accuracy."""
 import heapq
 import logging
 import math
+import numpy as np
 from weakref import WeakKeyDictionary
 
 from nyc_city_data import get_nyc_bounds
@@ -818,36 +819,307 @@ def _grid_polylines_for_named_street(
     return polylines
 
 
+_POLYLINE_SEGMENTS_CACHE: dict = {}
+_POLYLINE_ARRAY_CACHE: dict = {}
+
+
+def _polyline_segments(polylines: list):
+    """(starts, deltas, squared lengths) of every segment of ``polylines`` as numpy arrays, or
+    None if there is none. Cached per polylines list (the cell polylines are cached lists)."""
+    key = id(polylines)
+    hit = _POLYLINE_SEGMENTS_CACHE.get(key)
+    if hit is not None and hit[0] is polylines:
+        return hit[1]
+    import numpy as np
+    starts, deltas = [], []
+    for poly in polylines or []:
+        if len(poly) < 2:
+            continue
+        # (each road's own polyline is a cached list: its segments are converted once)
+        one = _POLYLINE_ARRAY_CACHE.get(id(poly))
+        if one is None or one[0] is not poly:
+            pts = np.asarray(poly, dtype=np.float64)[:, :2]
+            one = (poly, pts[:-1], pts[1:] - pts[:-1])
+            if len(_POLYLINE_ARRAY_CACHE) > 300000:
+                _POLYLINE_ARRAY_CACHE.clear()
+            _POLYLINE_ARRAY_CACHE[id(poly)] = one
+        starts.append(one[1])
+        deltas.append(one[2])
+    if starts:
+        a = np.concatenate(starts)
+        d = np.concatenate(deltas)
+        seg = (a, d, (d * d).sum(axis=1))
+    else:
+        seg = None
+    if len(_POLYLINE_SEGMENTS_CACHE) > 1024:
+        _POLYLINE_SEGMENTS_CACHE.clear()
+    # (the list is kept with its arrays, so its id cannot be reused while cached)
+    _POLYLINE_SEGMENTS_CACHE[key] = (polylines, seg)
+    return seg
+
+
+_SEGMENT_INDEX_CACHE: dict = {}
+_INDEX_PIECE_GRID = 1.0
+_INDEX_CELL_GRID = 1.0
+
+
+class _SegmentIndex:
+    """Every segment of some polylines in numpy arrays, bucketed by grid cell, so the segments
+    near a point are found with a few binary searches instead of measuring all of them.
+    Long segments (some roads have vertices kilometres apart) are cut into straight pieces no
+    longer than _INDEX_PIECE_GRID; the distance to a segment is the least distance to its pieces,
+    and each piece keeps its place along the polyline, so the answers are the same."""
+
+    def __init__(self, polylines: list):
+        usable = [poly for poly in polylines if len(poly) >= 2]
+        self.polylines = usable
+        self.empty = not usable
+        if self.empty:
+            return
+        parts = [_polyline_arrays(poly) for poly in usable]
+        counts = np.array([len(part[1]) for part in parts])
+        starts = np.concatenate([part[1] for part in parts])
+        deltas = np.concatenate([part[2] for part in parts])
+        len_sq = np.concatenate([part[3] for part in parts])
+        cumulative = np.concatenate([part[4] for part in parts])
+        seg_len = np.concatenate([part[5] for part in parts])
+        owner = np.repeat(np.arange(len(parts), dtype=np.int32), counts)
+        pieces = np.maximum(1, np.ceil(seg_len / _INDEX_PIECE_GRID)).astype(np.int64)
+        if (pieces > 1).any():
+            seg = np.repeat(np.arange(len(seg_len)), pieces)
+            k = np.arange(len(seg)) - np.repeat(np.cumsum(pieces) - pieces, pieces)
+            n = pieces[seg].astype(np.float64)
+            frac = k / n
+            starts = starts[seg] + frac[:, None] * deltas[seg]
+            deltas = deltas[seg] / n[:, None]
+            len_sq = len_sq[seg] / (n * n)
+            cumulative = cumulative[seg] + frac * seg_len[seg]
+            seg_len = seg_len[seg] / n
+            owner = owner[seg]
+        min_x = np.minimum(starts[:, 0], starts[:, 0] + deltas[:, 0])
+        min_y = np.minimum(starts[:, 1], starts[:, 1] + deltas[:, 1])
+        self.width = float(np.abs(deltas).max())
+        cell = _INDEX_CELL_GRID
+        ix = np.floor(min_x / cell).astype(np.int64)
+        iy = np.floor(min_y / cell).astype(np.int64)
+        self.ix0, self.iy0 = int(ix.min()), int(iy.min())
+        self.nx = int(ix.max()) - self.ix0 + 1
+        self.ny = int(iy.max()) - self.iy0 + 1
+        keys = (ix - self.ix0) * self.ny + (iy - self.iy0)
+        order = np.argsort(keys, kind='stable')
+        self.keys = keys[order]
+        self.rank = order.astype(np.int64)          # place in polyline order, for ties
+        self.starts, self.deltas = starts[order], deltas[order]
+        self.len_sq, self.cumulative, self.seg_len = len_sq[order], cumulative[order], seg_len[order]
+        self.owner = owner[order]
+
+    def candidates(self, px: float, py: float, max_d: float, mask=None):
+        """Positions of the pieces whose boxes come within max_d of the point (only pieces of
+        polylines with ``mask`` set, when given)."""
+        cell = _INDEX_CELL_GRID
+        reach = max_d + self.width
+        x_lo = max(int(math.floor((px - reach) / cell)) - self.ix0, 0)
+        x_hi = min(int(math.floor((px + max_d) / cell)) - self.ix0, self.nx - 1)
+        y_lo = max(int(math.floor((py - reach) / cell)) - self.iy0, 0)
+        y_hi = min(int(math.floor((py + max_d) / cell)) - self.iy0, self.ny - 1)
+        if x_lo > x_hi or y_lo > y_hi:
+            return np.empty(0, dtype=np.int64)
+        rows = np.arange(x_lo, x_hi + 1) * self.ny
+        lo = np.searchsorted(self.keys, rows + y_lo, side='left')
+        hi = np.searchsorted(self.keys, rows + y_hi, side='right')
+        spans = [np.arange(l, h) for l, h in zip(lo, hi) if h > l]
+        if not spans:
+            return np.empty(0, dtype=np.int64)
+        idx = spans[0] if len(spans) == 1 else np.concatenate(spans)
+        sx = self.starts[idx, 0]
+        sy = self.starts[idx, 1]
+        ex = sx + self.deltas[idx, 0]
+        ey = sy + self.deltas[idx, 1]
+        keep = ((np.maximum(sx, ex) >= px - max_d) & (np.minimum(sx, ex) <= px + max_d)
+                & (np.maximum(sy, ey) >= py - max_d) & (np.minimum(sy, ey) <= py + max_d))
+        if mask is not None:
+            keep &= mask[self.owner[idx]]
+        return idx[keep]
+
+    def min_distance(self, px: float, py: float, max_d: float, mask=None) -> float:
+        """Least distance to a segment when it is within max_d, else inf."""
+        if self.empty:
+            return float('inf')
+        idx = self.candidates(px, py, max_d, mask)
+        if not len(idx):
+            return float('inf')
+        a = self.starts[idx]
+        d = self.deltas[idx]
+        l2 = self.len_sq[idx]
+        wx = px - a[:, 0]
+        wy = py - a[:, 1]
+        t = np.where(l2 > 1e-20, (wx * d[:, 0] + wy * d[:, 1]) / np.where(l2 > 1e-20, l2, 1.0), 0.0)
+        np.clip(t, 0.0, 1.0, out=t)
+        ex = wx - t * d[:, 0]
+        ey = wy - t * d[:, 1]
+        best = float(np.sqrt((ex * ex + ey * ey).min()))
+        return best if best <= max_d else float('inf')
+
+    def closest_per_polyline(self, px: float, py: float, max_d: float, mask=None):
+        """(polyline numbers, distances, arclengths) of the closest point on each polyline that
+        comes within max_d, the first of equal distances as _closest_location_on_polyline_fast."""
+        empty = (np.empty(0, dtype=np.int64), np.empty(0), np.empty(0))
+        if self.empty:
+            return empty
+        idx = self.candidates(px, py, max_d, mask)
+        if not len(idx):
+            return empty
+        rel_x = px - self.starts[idx, 0]
+        rel_y = py - self.starts[idx, 1]
+        len_sq = self.len_sq[idx]
+        dx = self.deltas[idx, 0]
+        dy = self.deltas[idx, 1]
+        with np.errstate(divide='ignore', invalid='ignore'):
+            t = np.where(len_sq >= 1e-20, (rel_x * dx + rel_y * dy) / len_sq, 0.0)
+        t = np.clip(t, 0.0, 1.0)
+        dist = np.hypot(rel_x - t * dx, rel_y - t * dy)
+        owner = self.owner[idx]
+        order = np.lexsort((self.rank[idx], dist, owner))   # by polyline, nearest (then first) first
+        head = order[np.concatenate(([True], owner[order][1:] != owner[order][:-1]))]
+        head = head[dist[head] <= max_d]
+        seg = idx[head]
+        return owner[head].astype(np.int64), dist[head], self.cumulative[seg] + t[head] * self.seg_len[seg]
+
+
+class _MaskedIndex:
+    """The map-wide road index limited to the roads of one polylines list."""
+
+    def __init__(self, index: _SegmentIndex, mask):
+        self.index, self.mask = index, mask
+
+    def min_distance(self, px, py, max_d):
+        return self.index.min_distance(px, py, max_d, self.mask)
+
+    def closest_per_polyline(self, px, py, max_d):
+        return self.index.closest_per_polyline(px, py, max_d, self.mask)
+
+
+# The map-wide index of every road's grid polyline (per bounds), and the road lists from
+# _collect_road_grid_polylines_for_cells that it can answer for.
+_ROAD_INDEX = None
+_ROAD_INDEX_SIG = None
+_ROAD_INDEX_NUMBER: dict = {}
+_ROAD_LISTS: dict = {}
+
+
+def _map_road_index(game_map, bounds, sig):
+    """The _SegmentIndex of all roads and bridges on the map (built once per bounds)."""
+    global _ROAD_INDEX, _ROAD_INDEX_SIG, _ROAD_INDEX_NUMBER
+    if _ROAD_INDEX is not None and _ROAD_INDEX_SIG == sig:
+        return _ROAD_INDEX
+    polys, seen = [], set()
+    for spatial in (_ROAD_SPATIAL_INDEX, _BRIDGE_SPATIAL_INDEX):
+        for entries in (spatial or {}).values():
+            for _name, road, _seg in entries:
+                if id(road) in seen:
+                    continue
+                seen.add(id(road))
+                pts = _road_grid_polyline(road, game_map, bounds)
+                if len(pts) >= 2:
+                    polys.append(pts)
+    _ROAD_INDEX = _SegmentIndex(polys)
+    _ROAD_INDEX_SIG = sig
+    _ROAD_INDEX_NUMBER = {id(poly): i for i, poly in enumerate(_ROAD_INDEX.polylines)}
+    _ROAD_LISTS.clear()
+    return _ROAD_INDEX
+
+
+def _register_road_list(polylines: list, game_map, bounds, sig) -> None:
+    """Let the map-wide index answer for a road list built from the spatial cells."""
+    if not polylines:
+        return
+    _map_road_index(game_map, bounds, sig)
+    if len(_ROAD_LISTS) > 4096:
+        _ROAD_LISTS.clear()
+    # (the list is kept with its entry, so its id cannot be reused while registered)
+    _ROAD_LISTS[id(polylines)] = [polylines, sig, None]
+
+
+def _segment_index(polylines: list):
+    """Something with min_distance / closest_per_polyline for a polylines list: the map-wide road
+    index limited to its roads when it is a registered road list, otherwise its own index
+    (cached for the same list)."""
+    key = id(polylines)
+    entry = _ROAD_LISTS.get(key)
+    if entry is not None and entry[0] is polylines and entry[1] == _ROAD_INDEX_SIG:
+        if entry[2] is None:
+            mask = np.zeros(len(_ROAD_INDEX.polylines), dtype=bool)
+            numbers = [_ROAD_INDEX_NUMBER.get(id(poly)) for poly in polylines if len(poly) >= 2]
+            if all(n is not None and _ROAD_INDEX.polylines[n] is poly
+                   for n, poly in zip(numbers, (q for q in polylines if len(q) >= 2))):
+                mask[numbers] = True
+                entry[2] = _MaskedIndex(_ROAD_INDEX, mask)
+            else:
+                entry[2] = False          # not all the map's own road polylines
+        if entry[2] is not False:
+            return entry[2]
+    hit = _SEGMENT_INDEX_CACHE.get(key)
+    if hit is not None and hit[0] is polylines:
+        return hit[1]
+    index = _SegmentIndex(polylines)
+    if len(_SEGMENT_INDEX_CACHE) > 64:
+        _SEGMENT_INDEX_CACHE.clear()
+    _SEGMENT_INDEX_CACHE[key] = (polylines, index)
+    return index
+
+
 def _min_distance_to_polylines(
     px: float, py: float, polylines: list, max_distance: float = None,
 ) -> float:
-    """Minimum distance from (px, py) to any polyline segment.
+    """Minimum distance from (px, py) to any polyline segment (numpy over all segments at once).
 
-    When ``max_distance`` is given, returns as soon as a segment within it is found and
-    segments whose bounding box is farther than ``max_distance`` are skipped (the result is
-    then only meaningful for ``<= max_distance`` comparisons; it is ``inf`` if none is close).
+    With ``max_distance`` only the segments near the point are measured (a cached index), and a
+    minimum farther than ``max_distance`` comes back as ``inf``; without it the exact minimum
+    over all segments is returned (``inf`` when there are none).
     """
-    best = float("inf")
-    md = max_distance
-    for poly in polylines or []:
-        prev = None
-        for pt in poly:
-            if prev is None:
-                prev = pt
-                continue
-            ax, ay = prev[0], prev[1]
-            bx, by = pt[0], pt[1]
-            prev = pt
-            if md is not None:
-                if ((px < ax - md and px < bx - md) or (px > ax + md and px > bx + md)
-                        or (py < ay - md and py < by - md) or (py > ay + md and py > by + md)):
-                    continue
-            d = _point_to_segment_distance(px, py, ax, ay, bx, by)
-            if d < best:
-                best = d
-                if md is not None and best <= md:
-                    return best
-    return best
+    if max_distance is not None:
+        return _segment_index(polylines).min_distance(float(px), float(py), float(max_distance)) if polylines else float("inf")
+    seg = _polyline_segments(polylines) if polylines else None
+    if seg is None:
+        return float("inf")
+    a, d, l2 = seg
+    wx = px - a[:, 0]
+    wy = py - a[:, 1]
+    with np.errstate(divide="ignore", invalid="ignore"):
+        t = np.where(l2 > 1e-20, (wx * d[:, 0] + wy * d[:, 1]) / np.where(l2 > 1e-20, l2, 1.0), 0.0)
+    np.clip(t, 0.0, 1.0, out=t)
+    ex = wx - t * d[:, 0]
+    ey = wy - t * d[:, 1]
+    return float(np.sqrt((ex * ex + ey * ey).min()))
+
+
+def _min_distances_to_polylines(points, polylines: list, max_distance: float = None):
+    """Minimum distance from each of ``points`` (an (n, 2) array) to any polyline segment, as one
+    numpy array (points x segments at once, in chunks); all ``inf`` when there are no segments.
+    With ``max_distance``, the nearby segments only (as _min_distance_to_polylines)."""
+    pts = np.asarray(points, dtype=np.float64).reshape(-1, 2)
+    if max_distance is not None:
+        if not polylines:
+            return np.full(len(pts), np.inf)
+        index = _segment_index(polylines)
+        return np.array([index.min_distance(float(x), float(y), float(max_distance)) for x, y in pts])
+    seg = _polyline_segments(polylines) if polylines else None
+    if seg is None or not len(pts):
+        return np.full(len(pts), np.inf)
+    a, d, l2 = seg
+    safe_l2 = np.where(l2 > 1e-20, l2, 1.0)
+    out = np.empty(len(pts))
+    step = max(1, 2_000_000 // max(1, len(a)))
+    for lo in range(0, len(pts), step):
+        p = pts[lo:lo + step]
+        wx = p[:, 0:1] - a[None, :, 0]
+        wy = p[:, 1:2] - a[None, :, 1]
+        t = np.where(l2 > 1e-20, (wx * d[:, 0] + wy * d[:, 1]) / safe_l2, 0.0)
+        np.clip(t, 0.0, 1.0, out=t)
+        ex = wx - t * d[:, 0]
+        ey = wy - t * d[:, 1]
+        out[lo:lo + step] = np.sqrt((ex * ex + ey * ey).min(axis=1))
+    return out
 
 
 from game_presets import AI_RAIL_OSM_POLYLINE_MAX_DISTANCE_GRID, AI_RAIL_OSM_POLYLINE_MIN_SEGMENT_COVERAGE, BUS_STREET_MAX_DISTANCE_GRID
@@ -915,9 +1187,11 @@ def _collect_road_grid_polylines_for_cells(
     _build_road_spatial_index(game_map)
     bounds = _get_bounds(game_map, bounds)
     sig = _spatial_index_bounds_signature(game_map) if game_map is not None else None
-    cache_key = (sig, int(current_year), bool(include_bridges), frozenset(cells))
+    cache_key = (sig, road_network_epoch(current_year, game_map), bool(include_bridges), frozenset(cells))
     cached = _POLYLINES_FOR_CELLS_CACHE.get(cache_key)
     if cached is not None:
+        if id(cached) not in _ROAD_LISTS:
+            _register_road_list(cached, game_map, bounds, sig)
         return cached
 
     polylines = []
@@ -943,6 +1217,7 @@ def _collect_road_grid_polylines_for_cells(
             for _road_name, road, _ in _BRIDGE_SPATIAL_INDEX.get(cell, []):
                 _add_road(road)
     _POLYLINES_FOR_CELLS_CACHE[cache_key] = polylines
+    _register_road_list(polylines, game_map, bounds, sig)
     if len(_POLYLINES_FOR_CELLS_CACHE) > 256:
         _POLYLINES_FOR_CELLS_CACHE.clear()
     return polylines
@@ -972,13 +1247,17 @@ def land_segment_fraction_on_street_network(
     on_len = 0.0
     chunk = seg_len / n_samples
     max_d = float(max_distance_grid)
+    ts = (np.arange(n_samples) + 0.5) / n_samples
+    sample_x = ax + ts * (bx - ax)
+    sample_y = ay + ts * (by - ay)
+    if polylines:
+        near = _min_distances_to_polylines(np.column_stack((sample_x, sample_y)), polylines, max_d) <= max_d
+    else:
+        near = np.zeros(n_samples, dtype=bool)
     for j in range(n_samples):
-        t = (j + 0.5) / n_samples
-        px = ax + t * (bx - ax)
-        py = ay + t * (by - ay)
-        if polylines and _min_distance_to_polylines(px, py, polylines, max_distance=max_d) <= max_d:
-            on_len += chunk
-        elif is_point_on_bridge_at_year(px, py, int(current_year), game_map, bounds):
+        if near[j] or is_point_on_bridge_at_year(
+            float(sample_x[j]), float(sample_y[j]), int(current_year), game_map, bounds,
+        ):
             on_len += chunk
     return on_len / seg_len
 
@@ -1079,12 +1358,9 @@ def route_fraction_on_named_street(
         total_len += seg_len
         n_samples = max(1, int(math.ceil(seg_len / sample_step)))
         chunk = seg_len / n_samples
-        for j in range(n_samples):
-            t = (j + 0.5) / n_samples
-            px = ax + t * (bx - ax)
-            py = ay + t * (by - ay)
-            if _min_distance_to_polylines(px, py, polylines, max_distance=max_d) <= max_d:
-                on_street_len += chunk
+        ts = (np.arange(n_samples) + 0.5) / n_samples
+        samples = np.column_stack((ax + ts * (bx - ax), ay + ts * (by - ay)))
+        on_street_len += chunk * int((_min_distances_to_polylines(samples, polylines, max_d) <= max_d).sum())
     if total_len <= 0:
         return 0.0
     return on_street_len / total_len
@@ -1183,11 +1459,106 @@ def format_osm_road_name_for_display(road_key: str) -> str:
     return " ".join(out)
 
 
+_NAMING_SKIP_WORDS = ("footpath", "bikepath", "pathway", "walkpath", "sidewalk", "pedestrian", "trail")
+_ROAD_GRID_ARRAYS: dict = {}   # (id(road), bounds and map size) -> (road, n x 2 grid points)
+
+
+def _road_grid_array(road: dict, game_map, bounds):
+    """The road's route in grid units as a numpy array (cached per road and map/bounds)."""
+    import numpy as np
+    b = _get_bounds(game_map, bounds)
+    key = (id(road), b['min_lat'], b['max_lat'], b['min_lon'], b['max_lon'],
+           int(max(1, game_map.width)), int(max(1, game_map.height)))
+    hit = _ROAD_GRID_ARRAYS.get(key)
+    if hit is not None and hit[0] is road:
+        return hit[1]
+    pts = np.array([_latlon_to_grid(r[0], r[1], game_map, bounds) for r in road.get("route", [])],
+                   dtype=np.float64).reshape(-1, 2)
+    if len(_ROAD_GRID_ARRAYS) > 200000:
+        _ROAD_GRID_ARRAYS.clear()
+    _ROAD_GRID_ARRAYS[key] = (road, pts)
+    return pts
+
+
+def _road_usable_for_naming(road_name: str) -> bool:
+    name_lower = (road_name or "").lower()
+    # Avoid ultra-generic/low-signal paths for naming
+    if any(x in name_lower for x in _NAMING_SKIP_WORDS):
+        return False
+    if name_lower.endswith("_path") or " path" in name_lower.replace("_", " "):
+        return False
+    return True
+
+
 def get_nearest_road_name_for_point(game_map, x: float, y: float, current_year: int, bounds=None,
                                    tolerance_grid: float = 10.0, max_segments: int = 80,
                                    max_distance_grid: float = None) -> str:
     """Return a nearby road name for the given grid point (x,y), or '' if none found.
-    Uses the NYC road spatial index and picks the road segment with minimum point-to-segment distance."""
+    Uses the NYC road spatial index and picks the road segment with minimum point-to-segment distance.
+    The first ``max_segments`` segments of usable roads in the cells around the point are measured
+    at once (numpy); when there were more to look at, the nearest of those is returned as found."""
+    import numpy as np
+    _build_road_spatial_index(game_map)
+    bx, by = float(x), float(y)
+    lat, lon = _grid_to_latlon(bx, by, game_map, bounds)
+    cell = (int(lat / _CELL_SIZE), int(lon / _CELL_SIZE))
+    cells_to_check = [cell]
+    for dlat, dlon in [(-1, 0), (1, 0), (0, -1), (0, 1), (-1, -1), (-1, 1), (1, -1), (1, 1)]:
+        cells_to_check.append((cell[0] + dlat, cell[1] + dlon))
+
+    pieces = []      # (start points, end points) of the segments to measure, in order
+    names = []       # the road of each piece
+    counted = 0
+    stopped_early = False
+    for c in cells_to_check:
+        for road_name, road, _ in _ROAD_SPATIAL_INDEX.get(c, []):
+            if counted >= max_segments:
+                stopped_early = True
+                break
+            year_built = road.get("year", 1800)
+            removed_year = road.get("removed_year")
+            if year_built > current_year or (removed_year is not None and removed_year <= current_year):
+                continue
+            if len(road.get("route", [])) < 2 or not _road_usable_for_naming(road_name):
+                continue
+            pts = _road_grid_array(road, game_map, bounds)
+            take = min(len(pts) - 1, max_segments - counted)
+            if take <= 0:
+                continue
+            pieces.append((pts[:take], pts[1:take + 1]))
+            names.extend([road_name or ""] * take)
+            counted += take
+        if stopped_early:
+            break
+    if not pieces:
+        return ""
+    a = np.concatenate([p[0] for p in pieces])
+    c2 = np.concatenate([p[1] for p in pieces])
+    d = c2 - a
+    l2 = d[:, 0] * d[:, 0] + d[:, 1] * d[:, 1]
+    wx = bx - a[:, 0]
+    wy = by - a[:, 1]
+    with np.errstate(divide="ignore", invalid="ignore"):
+        t = np.where(l2 >= 1e-20, (wx * d[:, 0] + wy * d[:, 1]) / np.where(l2 >= 1e-20, l2, 1.0), 0.0)
+    t = np.clip(t, 0.0, 1.0)
+    dist = np.sqrt((wx - t * d[:, 0]) ** 2 + (wy - t * d[:, 1]) ** 2)
+    dist = np.where(dist > tolerance_grid, np.inf, dist)
+    i = int(np.argmin(dist))   # (the first of equal distances, as one by one)
+    best_dist = float(dist[i])
+    best_name = names[i] if np.isfinite(best_dist) else ""
+    if stopped_early:
+        return best_name
+    if best_dist == float("inf"):
+        return ""
+    if max_distance_grid is not None and best_dist > float(max_distance_grid):
+        return ""
+    return best_name
+
+
+def _get_nearest_road_name_for_point_loop(game_map, x: float, y: float, current_year: int, bounds=None,
+                                          tolerance_grid: float = 10.0, max_segments: int = 80,
+                                          max_distance_grid: float = None) -> str:
+    """get_nearest_road_name_for_point one segment at a time (kept to check the numpy version)."""
     _build_road_spatial_index(game_map)
     bx, by = float(x), float(y)
     lat, lon = _grid_to_latlon(bx, by, game_map, bounds)
@@ -1966,6 +2337,32 @@ def route_segment_is_osm_polyline_edge(
     if not polylines:
         return False
 
+    best_ratio = _best_polyline_path_ratio(ax, ay, bx, by, seg_len, polylines, max_d)
+    return best_ratio + 1e-9 >= float(min_path_ratio)
+
+
+def _best_polyline_path_ratio(ax, ay, bx, by, seg_len, polylines, max_d) -> float:
+    """Largest segment length / path length along one polyline between the points nearest the
+    segment's ends (polylines with both ends within max_d), from the nearby segments only."""
+    if not polylines:
+        return 0.0
+    index = _segment_index(polylines)
+    own_a, _da, arc_a = index.closest_per_polyline(ax, ay, max_d)
+    own_b, _db, arc_b = index.closest_per_polyline(bx, by, max_d)
+    if not len(own_a) or not len(own_b):
+        return 0.0
+    both, ia, ib = np.intersect1d(own_a, own_b, assume_unique=True, return_indices=True)
+    if not len(both):
+        return 0.0
+    path = np.abs(arc_b[ib] - arc_a[ia])
+    path = path[path > 1e-9]
+    if not len(path):
+        return 0.0
+    return float(max(0.0, (seg_len / path).max()))
+
+
+def _best_polyline_path_ratio_loop(ax, ay, bx, by, seg_len, polylines, max_d) -> float:
+    """_best_polyline_path_ratio one polyline at a time (kept to check the numpy version)."""
     best_ratio = 0.0
     for poly in polylines:
         if len(poly) < 2:
@@ -1983,17 +2380,45 @@ def route_segment_is_osm_polyline_edge(
         ratio = seg_len / path_len
         if ratio > best_ratio:
             best_ratio = ratio
-    return best_ratio + 1e-9 >= float(min_path_ratio)
+    return best_ratio
 
 
 _POINT_ON_ROAD_CACHE: dict = {}
+_ROAD_CHANGE_YEARS = None
+_ROAD_CHANGE_YEARS_SIG = None
+
+
+def road_network_epoch(current_year, game_map=None):
+    """A key that is the same for any two years with the same roads and bridges: how many road
+    or bridge openings and closings there have been up to ``current_year``. Caches of street
+    checks keyed by it stay valid from year to year while no road changes."""
+    import bisect
+    global _ROAD_CHANGE_YEARS, _ROAD_CHANGE_YEARS_SIG
+    _build_road_spatial_index(game_map)
+    sig = _SPATIAL_INDEX_BOUNDS_SIG
+    if _ROAD_CHANGE_YEARS is None or _ROAD_CHANGE_YEARS_SIG != sig:
+        years = set()
+        seen = set()
+        for index in (_ROAD_SPATIAL_INDEX, _BRIDGE_SPATIAL_INDEX):
+            for entries in (index or {}).values():
+                for _name, road, _seg in entries:
+                    if id(road) in seen:
+                        continue
+                    seen.add(id(road))
+                    years.add(float(road.get("year", 1800)))
+                    if road.get("removed_year") is not None:
+                        years.add(float(road.get("removed_year")))
+        _ROAD_CHANGE_YEARS = sorted(years)
+        _ROAD_CHANGE_YEARS_SIG = sig
+    return ("roads", bisect.bisect_right(_ROAD_CHANGE_YEARS, float(current_year)))
 
 
 def is_point_on_road_at_year(x: float, y: float, current_year: int, game_map, bounds=None) -> bool:
     """Check if grid point (x, y) is on a road that exists at current_year in NYC.
     Uses cached grid polylines near the point (avoids false negatives from dense segment caps)."""
     sig = _spatial_index_bounds_signature(game_map) if game_map is not None else None
-    cache_key = (round(float(x), 2), round(float(y), 2), int(current_year), sig)
+    # (keyed by the road network's state, not the year: the answer only changes with the roads)
+    cache_key = (round(float(x), 2), round(float(y), 2), road_network_epoch(current_year, game_map), sig)
     cached = _POINT_ON_ROAD_CACHE.get(cache_key)
     if cached is not None:
         return cached

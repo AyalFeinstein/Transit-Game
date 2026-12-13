@@ -28,7 +28,7 @@ NYC_TIMELINE = {
 PUBLIC_TA_CONFIG = {
     'establishment_year': 1930,
     'annual_funding': 50000,
-    'starting_money': 100000,
+    'starting_money': 140000,   # (x1.4 with the players' starting money on 13 December 2026)
 }
 
 # Zoom settings
@@ -312,28 +312,40 @@ AI_LINE_SPECIALTIES = (
 # Sources: NYC Planning, US Census. Growth was rapid 1830-1900, moderate 1900-1950, flat 1950-2000.
 NYC_POPULATION = {
     'base_year': 1830,
-    'total_population_1830': 100226,  # NYC population 1830 (historical)
+    'total_population_1830': 242_278,  # the five boroughs in 1830 (US Census)
     'min_population_per_location': 0,
     'max_population_per_location_1830': 5000,
     'population_growth_rate': 0.02,  # Fallback when targets not used
     'population_variation': (-0.01, 0.03),
     'location_growth_variation': (0.9, 1.1),
     'max_population_per_location': 50000,
-    # Realistic historical targets (interpolated between years)
+    # US Census counts every decade for the five boroughs (present-day boundaries, so no jump at
+    # the 1898 consolidation; the map has no people in New Jersey). 2030-2050: NYMTC's 2055
+    # forecast. The starting grid is scaled to the 1830 figure.
     'population_targets_by_year': {
-        1830: 100226,
-        1850: 515547,
-        1870: 942292,
-        1890: 1515301,
-        1900: 3437202,
-        1920: 5620048,
-        1940: 7454995,
-        1950: 7891957,
-        1970: 7894863,
-        1990: 7322564,
-        2000: 8008278,
-        2020: 8336817,
-        2050: 9000000,  # Modest projected growth
+        1830: 242_278,
+        1840: 391_114,
+        1850: 696_115,
+        1860: 1_174_779,
+        1870: 1_478_103,
+        1880: 1_911_698,
+        1890: 2_507_414,
+        1900: 3_437_202,
+        1910: 4_766_883,
+        1920: 5_620_048,
+        1930: 6_930_446,
+        1940: 7_454_995,
+        1950: 7_891_957,
+        1960: 7_781_984,
+        1970: 7_894_862,
+        1980: 7_071_639,
+        1990: 7_322_564,
+        2000: 8_008_278,
+        2010: 8_175_133,
+        2020: 8_804_190,
+        2030: 8_763_000,  # projected (NYMTC 2055 forecast)
+        2040: 9_136_000,  # projected (NYMTC 2055 forecast)
+        2050: 9_419_000,  # projected (NYMTC 2055 forecast)
     },
 }
 
@@ -478,6 +490,14 @@ def is_point_on_road_at_year(x: float, y: float, current_year: int, game_map) ->
     """Check if grid point is on a road at current_year. Used by map_preset_loader."""
     from map_presets_nyc_road_utils import is_point_on_road_at_year as _impl
     return _impl(x, y, current_year, game_map, bounds=get_nyc_bounds())
+
+
+def get_land_crossings(game_map, current_year: int) -> list:
+    """Bridges and tunnels riders can walk or drive across in ``current_year`` (grid polylines)."""
+    from map_presets_nyc_road_utils import _latlon_to_grid as _to_grid
+    from nyc_city_data import land_crossings_at_year
+    bounds = get_nyc_bounds()
+    return land_crossings_at_year(current_year, lambda lat, lon: _to_grid(lat, lon, game_map, bounds))
 
 
 def is_point_on_bridge_at_year(x: float, y: float, current_year: int, game_map) -> bool:

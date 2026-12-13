@@ -16,6 +16,8 @@ from __future__ import annotations
 
 import heapq
 import math
+
+import numpy as np
 from collections import OrderedDict
 
 MAX_CONNECTOR_M = 10.0          # longest off-street link between two polylines
@@ -843,6 +845,125 @@ def ai_route_rule_error(
 
 
 def route_doubles_back(
+    points: list,
+    mx: float,
+    my: float,
+    *,
+    lateral_m: float = 300.0,
+    min_run_m: float = 150.0,
+    hairpin_deg: float = 150.0,
+    step_m: float = 5.0,
+    revisit_m: float = 60.0,
+    min_end_ratio: float = 0.3,
+) -> bool:
+    """True when a route doubles back on itself.
+
+    * loop: the route returns within ``revisit_m`` of a point it passed at least 300 m
+      earlier (closing a loop or crossing itself), or its two ends are closer together
+      than ``min_end_ratio`` of its length (curling back toward its own start);
+    * hairpin: a turn of ``hairpin_deg`` or more between two segments longer than 3 m;
+    * reversal: for at least ``min_run_m`` the route heads the opposite way (within 30
+      degrees) within ``lateral_m`` of an earlier part of itself - back along the same
+      street, the other carriageway, or a nearby parallel street or avenue (city
+      avenues can be ~250 m apart).
+
+    Same-direction parallel legs (a "staircase" through a street grid) are not doubling back.
+    """
+    pts = [(float(p[0]) * mx, float(p[1]) * my) for p in (points or [])]
+    if len(pts) < 3:
+        return False
+    # Curling back toward its own start: on a line over 1 km, the two ends must be at least
+    # ``min_end_ratio`` of the route length apart (an L is ~0.7, a wide U ~0.33, a loop ~0).
+    total_m = sum(
+        math.hypot(pts[i + 1][0] - pts[i][0], pts[i + 1][1] - pts[i][1]) for i in range(len(pts) - 1)
+    )
+    if total_m > 1000.0:
+        ends_m = math.hypot(pts[-1][0] - pts[0][0], pts[-1][1] - pts[0][1])
+        if ends_m < min_end_ratio * total_m:
+            return True
+    cos_hairpin = math.cos(math.radians(hairpin_deg))
+    for i in range(1, len(pts) - 1):
+        ax, ay = pts[i][0] - pts[i - 1][0], pts[i][1] - pts[i - 1][1]
+        bx, by = pts[i + 1][0] - pts[i][0], pts[i + 1][1] - pts[i][1]
+        la, lb = math.hypot(ax, ay), math.hypot(bx, by)
+        if la < 3.0 or lb < 3.0:
+            continue
+        if (ax * bx + ay * by) / (la * lb) <= cos_hairpin:
+            return True
+
+    samples = []  # (x, y, arc, ux, uy)
+    arc = 0.0
+    for i in range(len(pts) - 1):
+        (x1, y1), (x2, y2) = pts[i], pts[i + 1]
+        seg = math.hypot(x2 - x1, y2 - y1)
+        if seg <= 0:
+            continue
+        ux, uy = (x2 - x1) / seg, (y2 - y1) / seg
+        n = max(1, int(seg // step_m))
+        for k in range(n):
+            t = k / n
+            samples.append((x1 + (x2 - x1) * t, y1 + (y2 - y1) * t, arc + seg * t, ux, uy))
+        arc += seg
+    cos_rev = -math.cos(math.radians(30.0))
+    lat2 = lateral_m * lateral_m
+    revisit2 = revisit_m * revisit_m
+    revisit_gap = max(4.0 * revisit_m, 300.0)  # arc distance that makes a nearby sample a "return"
+    kind = _doubling_back_sample_kinds(samples, lateral_m, lat2, revisit2, revisit_gap, cos_rev)
+    run = 0.0
+    prev_flag = False
+    for flag in kind.tolist():
+        if flag == 2:
+            return True  # came back to a place the route already passed (a loop)
+        flagged = flag == 1
+        if flagged:
+            run = run + step_m if prev_flag else step_m
+            if run >= min_run_m:
+                return True
+        prev_flag = flagged
+    return False
+
+
+def _doubling_back_sample_kinds(samples, lateral_m, lat2, revisit2, revisit_gap, cos_rev,
+                                block: int = 256):
+    """For each sample: 2 when it returns to a place passed earlier, 1 when it heads back the
+    opposite way beside an earlier part of the route, else 0. Earlier samples in the 3 x 3 grid
+    cells around it are looked at in the same order as the loop in _route_doubles_back_loop
+    (cell by cell, then oldest first), and the first one that is a return or a reversal decides,
+    as there; blocks of samples are compared with all the earlier ones at once."""
+    n = len(samples)
+    kind = np.zeros(n, dtype=np.int8)
+    if n < 2:
+        return kind
+    arr = np.asarray(samples, dtype=np.float64)
+    x, y, s, ux, uy = arr[:, 0], arr[:, 1], arr[:, 2], arr[:, 3], arr[:, 4]
+    gx = np.floor_divide(x, lateral_m).astype(np.int64)
+    gy = np.floor_divide(y, lateral_m).astype(np.int64)
+    never = np.iinfo(np.int64).max
+    for lo in range(1, n, block):
+        hi = min(n, lo + block)
+        rows = np.arange(lo, hi)
+        near = ((gx[:hi - 1] >= gx[lo:hi].min() - 1) & (gx[:hi - 1] <= gx[lo:hi].max() + 1)
+                & (gy[:hi - 1] >= gy[lo:hi].min() - 1) & (gy[:hi - 1] <= gy[lo:hi].max() + 1))
+        cols = np.flatnonzero(near)
+        if not len(cols):
+            continue
+        dcx = gx[cols][None, :] - gx[rows][:, None]
+        dcy = gy[cols][None, :] - gy[rows][:, None]
+        valid = (np.abs(dcx) <= 1) & (np.abs(dcy) <= 1) & (cols[None, :] < rows[:, None])
+        d2 = (x[cols][None, :] - x[rows][:, None]) ** 2 + (y[cols][None, :] - y[rows][:, None]) ** 2
+        back = valid & (d2 <= revisit2) & ((s[rows][:, None] - s[cols][None, :]) >= revisit_gap)
+        dot = ux[rows][:, None] * ux[cols][None, :] + uy[rows][:, None] * uy[cols][None, :]
+        beside = valid & (dot <= cos_rev) & (d2 <= lat2)
+        order = ((dcx + 1) * 3 + (dcy + 1)) * n + cols[None, :]
+        key = np.where(back | beside, order, never)
+        first = key.argmin(axis=1)
+        hit = key[np.arange(len(rows)), first] != never
+        took_back = back[np.arange(len(rows)), first]
+        kind[lo:hi] = np.where(hit, np.where(took_back, 2, 1), 0)
+    return kind
+
+
+def _route_doubles_back_loop(
     points: list,
     mx: float,
     my: float,

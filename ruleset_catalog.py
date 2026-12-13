@@ -49,6 +49,7 @@ def _locomotive_to_dict(loco: Locomotive) -> dict:
         "year_introduced": loco.year_introduced,
         "base_price": loco.base_price,
         "obsolete_by": loco.obselete_by,
+        **({"category": loco.category} if getattr(loco, "category", None) else {}),
     }
 
 
@@ -113,9 +114,12 @@ def registry_to_vehicles_data(registry) -> dict:
     }
 
 
+from vehicle_names import canonical_vehicle_name, renamed_vehicle_name
+
+
 def _dict_to_locomotive(d: dict) -> Locomotive:
     return Locomotive(
-        name=d["name"],
+        name=renamed_vehicle_name(d["name"], d.get("associated_railcar_name")),
         fuel=_fuel_from_name(d.get("fuel", "Coal")),
         miles_per_unit=float(d.get("miles_per_unit", 0.1)),
         top_speed=float(d.get("top_speed", 30)),
@@ -128,29 +132,30 @@ def _dict_to_locomotive(d: dict) -> Locomotive:
         year_introduced=d.get("year_introduced"),
         can_have_railcars=bool(d.get("can_have_railcars", True)),
         max_cars=d.get("max_cars"),
-        associated_railcar_name=d.get("associated_railcar_name"),
+        associated_railcar_name=canonical_vehicle_name(d.get("associated_railcar_name")),
         quality=float(d.get("quality", 1.0)),
         base_price=d.get("base_price"),
-        obselete_by=d.get("obsolete_by"),
+        obselete_by=canonical_vehicle_name(d.get("obsolete_by")),
+        category=d.get("category"),
     )
 
 
 def _dict_to_railcar(d: dict) -> Railcar:
     return Railcar(
-        name=d["name"],
+        name=canonical_vehicle_name(d["name"]),
         object_id=int(d.get("object_id", 0)),
         capacity=int(d.get("capacity", 60)),
         maitnance_costs=int(d.get("maitnance_costs", 50)),
         quality=float(d.get("quality", 1.0)),
         year_introduced=d.get("year_introduced"),
         base_price=d.get("base_price"),
-        obselete_by=d.get("obsolete_by"),
+        obselete_by=canonical_vehicle_name(d.get("obsolete_by")),
     )
 
 
 def _dict_to_ferry(d: dict) -> Ferry:
     return Ferry(
-        name=d["name"],
+        name=canonical_vehicle_name(d["name"]),
         fuel=_fuel_from_name(d.get("fuel", "Coal")),
         miles_per_unit=float(d.get("miles_per_unit", 0.1)),
         top_speed=float(d.get("top_speed", 10)),
@@ -161,13 +166,13 @@ def _dict_to_ferry(d: dict) -> Ferry:
         year_introduced=d.get("year_introduced"),
         quality=float(d.get("quality", 1.0)),
         base_price=d.get("base_price"),
-        obselete_by=d.get("obsolete_by"),
+        obselete_by=canonical_vehicle_name(d.get("obsolete_by")),
     )
 
 
 def _dict_to_bus(d: dict) -> Bus:
     return Bus(
-        name=d["name"],
+        name=canonical_vehicle_name(d["name"]),
         fuel=_fuel_from_name(d.get("fuel", "Gasoline")),
         miles_per_unit=float(d.get("miles_per_unit", 0.2)),
         top_speed=float(d.get("top_speed", 30)),
@@ -178,7 +183,7 @@ def _dict_to_bus(d: dict) -> Bus:
         year_introduced=d.get("year_introduced"),
         quality=float(d.get("quality", 1.0)),
         base_price=d.get("base_price"),
-        obselete_by=d.get("obsolete_by"),
+        obselete_by=canonical_vehicle_name(d.get("obsolete_by")),
     )
 
 

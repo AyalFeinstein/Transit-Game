@@ -27,7 +27,7 @@ STANDARD_TIMELINE = MAP_TIMELINE
 PUBLIC_TA_CONFIG = {
     'establishment_year': 1930,
     'annual_funding': 50000,
-    'starting_money': 100000,
+    'starting_money': 140000,   # (x1.4 with the players' starting money on 13 December 2026)
 }
 
 # Zoom settings

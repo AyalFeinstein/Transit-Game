@@ -732,6 +732,10 @@ def _store_water_cells(cache_key: str, cells: list, wet: list, data_stamp: str =
         pass
 
 
+# People found on water move to the land cells from the nearest one out to this many cells farther.
+WATER_SPREAD_EXTRA_CELLS = 2.0
+
+
 def remove_water_population_cells(
     population: dict, cell_to_latlon, max_shift: int = 6, cache_key: str = None, mask=None,
 ) -> tuple[dict, int]:
@@ -739,8 +743,13 @@ def remove_water_population_cells(
 
     ``mask`` is the map's ``water_mask.WaterMask``; without one nothing is removed.
 
-    Each removed cell's population moves to the nearest land cell within ``max_shift``
-    cells, so totals are preserved where possible. Returns (new_population, removed_count).
+    Each removed cell's population moves to land within ``max_shift`` cells, so totals are
+    preserved where possible: it is shared among the populated land cells from the nearest one
+    out to WATER_SPREAD_EXTRA_CELLS farther, in proportion to their people, so a shore town
+    keeps its shape instead of one shore cell taking everyone off the water next to it. No land
+    cell takes more than its own people from the water (an islet would otherwise collect a whole
+    bay); the rest are left out (the map's yearly growth scales its total to its targets).
+    Returns (new_population, removed_count).
     """
     if not population or mask is None or not mask.has_data():
         return population, 0
@@ -762,18 +771,35 @@ def remove_water_population_cells(
         return population, 0
     wet_set = set(wet)
     result = {pt: p for pt, p in population.items() if pt not in wet_set}
+    base = dict(result)   # (shares go by the land's own people, not what earlier moves added)
+    received: dict = {}   # people each land cell has taken from the water so far
     for x, y in sorted(wet):
         pop = int(population[(x, y)] or 0)
-        for r in range(1, max_shift + 1):
-            ring = [
-                (x + dx, y + dy)
-                for dx in range(-r, r + 1) for dy in range(-r, r + 1)
-                if max(abs(dx), abs(dy)) == r and int(result.get((x + dx, y + dy)) or 0) > 0
-            ]
-            if ring:
-                best = min(ring, key=lambda c: (c[0] - x) ** 2 + (c[1] - y) ** 2)
-                result[best] = int(result[best]) + pop
-                break
+        if pop <= 0:
+            continue
+        land = [
+            ((dx * dx + dy * dy) ** 0.5, (x + dx, y + dy))
+            for dx in range(-max_shift, max_shift + 1) for dy in range(-max_shift, max_shift + 1)
+            if int(base.get((x + dx, y + dy)) or 0) > 0
+        ]
+        land = [(d, c) for d, c in land if d <= max_shift]
+        if not land:
+            continue
+        nearest = min(d for d, _c in land)
+        near = [c for d, c in land if d <= nearest + WATER_SPREAD_EXTRA_CELLS]
+        weights = [float(base[c]) for c in near]
+        total_w = sum(weights)
+        # (whole people: the largest remainders get the leftover ones)
+        exact = [pop * w / total_w for w in weights]
+        shares = [int(e) for e in exact]
+        left = pop - sum(shares)
+        for k in sorted(range(len(near)), key=lambda k: (shares[k] - exact[k], near[k]))[:left]:
+            shares[k] += 1
+        for c, add in zip(near, shares):
+            add = min(add, int(base[c]) - received.get(c, 0))
+            if add > 0:
+                result[c] = int(result[c]) + add
+                received[c] = received.get(c, 0) + add
     return result, len(wet)
 
 
@@ -996,6 +1022,6 @@ def ai_ferry_segment_candidates(preset_name: str, bounds: dict, game_map, max_po
             continue
         seen.add(key)
         out.append([(x1s, y1s), (x2s, y2s)])
-        if len(out) >= max(1, min(10, max_points)):
+        if len(out) >= max(1, int(max_points)):
             return out
     return out

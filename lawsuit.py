@@ -13,8 +13,9 @@ class LawsuitExcuse:
     def get_damages(self, current_year: int) -> int:
         """Calculate damages with inflation"""
         from inflation_utils import get_inflation_factor
+        from game_presets import LAWSUIT_DAMAGES_MULTIPLIER
         inflation_factor = get_inflation_factor(current_year, max_factor=5.5)
-        return int(self.base_damages * inflation_factor)
+        return int(self.base_damages * LAWSUIT_DAMAGES_MULTIPLIER * inflation_factor)
 
 
 # Define lawsuit excuses
@@ -48,8 +49,9 @@ class Lawsuit:
             self.cause = excuse.cause
         else:
             from inflation_utils import get_inflation_factor
+            from game_presets import LAWSUIT_DAMAGES_MULTIPLIER
             avg_base = sum(e.base_damages for e in LAWSUIT_EXCUSES) // len(LAWSUIT_EXCUSES)
-            self.damages = int(avg_base * get_inflation_factor(year))
+            self.damages = int(avg_base * LAWSUIT_DAMAGES_MULTIPLIER * get_inflation_factor(year))
             self.cause = made_up_cause
         self.resolved = False
         self.winner = None

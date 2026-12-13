@@ -6,6 +6,7 @@ import math
 import tempfile
 from dataclasses import dataclass
 from pathlib import Path
+from money_format import fmt_money
 
 logger = logging.getLogger(__name__)
 
@@ -451,6 +452,23 @@ def player_owned_line_combo_entries(
     return entries
 
 
+def vehicle_fuel_name(vehicle) -> str:
+    """What a vehicle runs on (a train's locomotive's fuel; 'Food' feeds horses), or '' for
+    something with no fuel of its own (a railcar)."""
+    unit = getattr(vehicle, 'locomotive', None) or vehicle
+    fuel = getattr(unit, 'fuel', None)
+    if fuel is None:
+        return ''
+    name = str(getattr(fuel, 'name', None) or type(fuel).__name__)
+    return 'Food (horses)' if name == 'Food' else name
+
+
+def marketplace_fuel_text(vehicle) -> str:
+    """' | Fuel: <fuel>' for a marketplace listing, '' when it has none."""
+    name = vehicle_fuel_name(vehicle)
+    return f" | Fuel: {name}" if name else ''
+
+
 def marketplace_sale_html_suffix(sale_item, current_year: int, *, max_inflation_factor: float | None = None) -> str:
     """Rich-text HTML fragment for an active marketplace sale discount, or empty string."""
     if not (
@@ -468,7 +486,7 @@ def marketplace_sale_html_suffix(sale_item, current_year: int, *, max_inflation_
         original_price = int(get_inflation_factor(current_year) * original_base_price)
     return (
         f" <span style='color: red; font-weight: bold;'>"
-        f"SALE: {sale_item.discount_percent}% OFF (was ${original_price})</span>"
+        f"SALE: {sale_item.discount_percent}% OFF (was ${fmt_money(original_price)})</span>"
     )
 
 
@@ -491,6 +509,65 @@ def locomotive_marketplace_category(item) -> str:
     if not can_have_cars:
         return 'trainset'
     return 'locomotive'
+
+
+def multiple_unit_listing_text(operations, sale_item, current_year: int, player=None) -> str | None:
+    """Marketplace text for a multiple unit (sold whole, its size picked when bought), or None
+    for any other listing."""
+    from vehicle import is_multiple_unit
+    loco = sale_item.get_item()
+    if not is_multiple_unit(loco):
+        return None
+    options = operations.multiple_unit_purchase_options(sale_item, player, current_year)
+    if not options:
+        return None
+    one_cars, one_seats, one_price = options[0]
+    most_cars, most_seats, most_price = options[-1]
+    per_car = (most_price - one_price) // max(1, most_cars - 1) if most_cars > 1 else 0
+    per_seats = (most_seats - one_seats) // max(1, most_cars - 1) if most_cars > 1 else 0
+    return (f"Multiple unit ({loco.name}): {one_cars}–{most_cars} cars, picked when bought; "
+            f"{one_seats} seats + {per_seats} per added car; ${fmt_money(one_price)} + about ${fmt_money(per_car)} per added car")
+
+
+def ask_multiple_unit_size(parent, operations, sale_item, player, current_year: int) -> int | None:
+    """Ask how many cars a multiple unit should have (it cannot be changed later). Returns the
+    number of cars, or None if cancelled."""
+    from PyQt6.QtWidgets import QInputDialog
+    loco = sale_item.get_item()
+    options = operations.multiple_unit_purchase_options(sale_item, player, current_year)
+    if not options:
+        return None
+    money = operations.get_player_money(player) if player is not None else None
+    labels = []
+    default = 0
+    for i, (cars, seats, price) in enumerate(options):
+        label = f"{cars} car{'s' if cars != 1 else ''}: {seats} seats, ${fmt_money(price)}"
+        if money is not None and price > money:
+            label += " (cannot afford)"
+        elif money is not None:
+            default = i
+        labels.append(label)
+    choice, ok = QInputDialog.getItem(
+        parent, f"Buy {loco.name}",
+        f"{loco.name} is a multiple unit: pick how many cars it has.\n"
+        "Its size is fixed once bought (no cars can be added or removed later).",
+        labels, default, False,
+    )
+    if not ok:
+        return None
+    return options[labels.index(choice)][0]
+
+
+def multiple_unit_purchase_message(result: dict) -> str:
+    """Purchase confirmation text for a multiple unit."""
+    return (
+        f"Multiple unit purchased!\n"
+        f"Name: {result['item_name']}\n"
+        f"Capacity: {result['capacity']}\n"
+        f"Cost: ${fmt_money(result['price'])}\n"
+        f"Remaining Money: ${fmt_money(result['remaining_money'])}\n\n"
+        f"It is self-contained: its size is fixed and it is ready to assign to a line."
+    )
 
 
 @dataclass
@@ -806,24 +883,28 @@ def build_osm_map_html(
                     keyboard: true
                 }}).setView([{center_lat}, {center_lon}], {zoom_level});
             
-            // OpenStreetMap tiles (standard OSM display)
-            var osmTiles = L.tileLayer('https://tile.openstreetmap.org/{{z}}/{{x}}/{{y}}.png', {{
-                attribution: '© <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors',
+            // A plain basemap (Esri World Light Gray Canvas): streets, street names, water and
+            // parks, without the hospital, shop and real-world station symbols of OSM's standard
+            // tiles, which have nothing to do with the game. Its own tiles stop at zoom 16 and
+            // are enlarged beyond it.
+            var baseTiles = L.tileLayer('https://server.arcgisonline.com/ArcGIS/rest/services/Canvas/World_Light_Gray_Base/MapServer/tile/{{z}}/{{y}}/{{x}}', {{
+                attribution: 'Tiles © Esri — Esri, HERE, Garmin, © OpenStreetMap contributors, and the GIS user community',
                 minZoom: {min_zoom},
                 maxZoom: {max_zoom},
+                maxNativeZoom: 16,
                 tileSize: 256,
                 zoomOffset: 0,
                 keepBuffer: 4  // keep nearby tiles when panning instead of fetching them again
             }}).addTo(mapInstance);
-            // OSM's tile servers answer 403 to some clients (usage policy / blocked networks):
-            // after a few failed tiles switch to a fallback basemap so the map is never blank.
-            var osmTileErrors = 0;
-            osmTiles.on('tileerror', function() {{
-                if (++osmTileErrors !== 4) return;
-                mapInstance.removeLayer(osmTiles);
-                L.tileLayer('https://{{s}}.basemaps.cartocdn.com/rastertiles/voyager/{{z}}/{{x}}/{{y}}.png', {{
-                    attribution: '© <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors © <a href="https://carto.com/attributions">CARTO</a>',
-                    subdomains: 'abcd', minZoom: {min_zoom}, maxZoom: {max_zoom}
+            // If that server refuses tiles (blocked networks), fall back to OSM's standard tiles
+            // after a few failures so the map is never blank.
+            var baseTileErrors = 0;
+            baseTiles.on('tileerror', function() {{
+                if (++baseTileErrors !== 4) return;
+                mapInstance.removeLayer(baseTiles);
+                L.tileLayer('https://tile.openstreetmap.org/{{z}}/{{x}}/{{y}}.png', {{
+                    attribution: '© <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors',
+                    minZoom: {min_zoom}, maxZoom: {max_zoom}, keepBuffer: 4
                 }}).addTo(mapInstance);
             }});
             window.mapInstance = mapInstance;
@@ -991,6 +1072,11 @@ def build_osm_map_html(
                 
                 // Add click handler for station creation mode - intercept clicks before popup opens
                 lineLayer.on('click', function(e) {{
+                    // While drawing a route, a click on a line places a route point there (its
+                    // popup handler stops the click before it reaches the map).
+                    if (window.routeDrawingClick && window.routeDrawingClick(e)) {{
+                        return false;
+                    }}
                     // Store click location for Add Station (popup will use this)
                     window.lastLineClickLatLng = {{ lat: e.latlng.lat, lon: e.latlng.lng }};
                     window.lastLineClickName = line.name;
@@ -1111,6 +1197,9 @@ def build_osm_map_html(
             }};
             var roadLayer = L.polyline(road.points, roadOptions);
             roadLayer.bindPopup('<div><b>' + (road.name || 'Road') + '</b></div>');
+            roadLayer.on('click', function(e) {{
+                if (window.routeDrawingClick) {{ window.routeDrawingClick(e); }}
+            }});
             roadLayer.addTo(mapInstance);
             roadLayers.push(roadLayer);
         }});
@@ -1594,6 +1683,15 @@ def build_osm_map_html(
             window.isMapRouteDrawing = function() {{
                 return !!(isCreatingLine || isExtendingLine);
             }};
+            // A click on a map object (line, road...) while drawing: close its popup and add a
+            // route point where it was clicked, as a click anywhere else would. True if handled.
+            window.routeDrawingClick = function(e) {{
+                if (!window.isMapRouteDrawing() || !e || !e.latlng) return false;
+                mapInstance.closePopup();
+                if (e.originalEvent) {{ L.DomEvent.stop(e.originalEvent); }}
+                mapInstance.fire('click', {{ latlng: e.latlng, _fromRouteObject: true }});
+                return true;
+            }};
             // Keep a CSS class on the map while drawing (labels and special locations then
             // ignore clicks). Checked every frame: cheap, and covers every way drawing starts/ends.
             function syncRouteDrawingClass() {{
@@ -1616,6 +1714,13 @@ def build_osm_map_html(
             }});
 
             mapInstance.on('click', function(e) {{
+                // The same click can reach the map twice (from an object and by bubbling): once.
+                var now = Date.now(), last = window._lastRouteClick;
+                if ((isCreatingLine || isExtendingLine) && last && now - last.t < 250 &&
+                        Math.abs(last.lat - e.latlng.lat) < 1e-9 && Math.abs(last.lng - e.latlng.lng) < 1e-9) {{
+                    return;
+                }}
+                window._lastRouteClick = {{ t: now, lat: e.latlng.lat, lng: e.latlng.lng }};
                 if (isCreatingLine) {{
                     addLinePoint(e.latlng.lat, e.latlng.lng);
                 }} else if (isExtendingLine) {{

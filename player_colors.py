@@ -22,6 +22,9 @@ PLAYER_COLORS = [QColor(int(h[1:3], 16), int(h[3:5], 16), int(h[5:7], 16)) for h
 
 NO_ALLEGIANCE_HEX = '#C0C0C0'
 NO_ALLEGIANCE_COLOR = QColor(192, 192, 192)
+# The anti-transit party's seats in the National Congress (dark brown).
+ANTI_TRANSIT_PARTY_HEX = '#4A2C17'
+ANTI_TRANSIT_PARTY_COLOR = QColor(0x4A, 0x2C, 0x17)
 
 
 def get_player_color_index(player) -> int:

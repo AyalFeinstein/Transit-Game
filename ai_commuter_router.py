@@ -24,6 +24,8 @@ from __future__ import annotations
 import heapq
 import math
 
+import numpy as np
+
 from ai_street_router import (
     MAX_CONNECTOR_M,
     MAX_ROUTE_SPAN_GRID,
@@ -76,6 +78,7 @@ class _Roads:
         self.year = int(current_year)
         self.mx, self.my = grid_metric_scale(game_map)
         self.segs: list[tuple[float, float, float, float]] = []
+        self._segs_np = np.empty((0, 4))   # self.segs as an array (grown when segs grows)
         self.buckets: dict[tuple[int, int], list[int]] = {}
         self.loaded_cells: set = set()
         self._density: dict = {}
@@ -154,8 +157,47 @@ class _Roads:
             sids.update(self.buckets.get(cell, ()))
         return sids
 
+    def _segment_array(self):
+        """self.segs as an (n, 4) numpy array, extended with any segments added since."""
+        have = len(self._segs_np)
+        if have < len(self.segs):
+            self._segs_np = np.concatenate(
+                (self._segs_np, np.array(self.segs[have:], dtype=np.float64).reshape(-1, 4)))
+        return self._segs_np
+
     def crossings_m(self, ax, ay, bx, by) -> list[float]:
-        """Distances (m) from A at which the section A-B crosses a street (one per road)."""
+        """Distances (m) from A at which the section A-B crosses a street (one per road); the
+        nearby street segments are tested all at once with numpy."""
+        mx, my = self.mx, self.my
+        px, py = ax * mx, ay * my
+        rx, ry = (bx - ax) * mx, (by - ay) * my
+        length = math.hypot(rx, ry)
+        if length <= 0:
+            return []
+        sids = self._segments_along(ax, ay, bx, by)
+        if not sids:
+            return []
+        seg = self._segment_array()[np.fromiter(sids, dtype=np.int64, count=len(sids))]
+        qx, qy = seg[:, 0] * mx, seg[:, 1] * my
+        ux, uy = (seg[:, 2] - seg[:, 0]) * mx, (seg[:, 3] - seg[:, 1]) * my
+        den = rx * uy - ry * ux
+        ok = np.abs(den) >= 1e-9      # parallel: running beside a street is not crossing it
+        if not ok.any():
+            return []
+        qx, qy, ux, uy, den = qx[ok], qy[ok], ux[ok], uy[ok], den[ok]
+        t = ((qx - px) * uy - (qy - py) * ux) / den
+        u = ((qx - px) * ry - (qy - py) * rx) / den
+        d = t * length
+        hit = ((t >= 0.0) & (t <= 1.0) & (u >= 0.0) & (u <= 1.0)
+               & (d > CROSSING_IGNORE_END_M) & (d < length - CROSSING_IGNORE_END_M))
+        merged = []
+        for dist in np.sort(d[hit]).tolist():
+            if not merged or dist - merged[-1] > SAME_ROAD_M:
+                merged.append(dist)
+        return merged
+
+    def _crossings_m_loop(self, ax, ay, bx, by) -> list[float]:
+        """crossings_m one segment at a time (kept to check the numpy version)."""
         mx, my = self.mx, self.my
         px, py = ax * mx, ay * my
         rx, ry = (bx - ax) * mx, (by - ay) * my
@@ -169,7 +211,7 @@ class _Roads:
             ux, uy = (sx2 - sx1) * mx, (sy2 - sy1) * my
             den = rx * uy - ry * ux
             if abs(den) < 1e-9:
-                continue  # parallel: running beside a street is not crossing it
+                continue
             t = ((qx - px) * uy - (qy - py) * ux) / den
             u = ((qx - px) * ry - (qy - py) * rx) / den
             if 0.0 <= t <= 1.0 and 0.0 <= u <= 1.0:
@@ -593,12 +635,13 @@ def _without_loops_and_spikes(pts: list, mx: float, my: float) -> list:
 def _doubles_back(game_map, pts: list) -> bool:
     """The game's own checks for AI lines that overlap, cross or double back on themselves."""
     try:
-        from operations import _ai_route_has_backtracking, _require_ai_route_not_returning
+        from operations import _ai_route_has_backtracking, _require_ai_route_not_returning, ai_plan_checks
 
         class _AI:
             is_ai = True
 
-        _require_ai_route_not_returning(_AI(), pts, game_map)
+        with ai_plan_checks():
+            _require_ai_route_not_returning(_AI(), pts, game_map)
         return bool(_ai_route_has_backtracking(pts, game_map))
     except ValueError:
         return True

@@ -30,61 +30,13 @@ import threading
 import weakref
 from typing import Any, Callable
 
-# Operations methods that change the game state. Everything else a client calls
-# (getters, cost estimates, ...) only reads its local copy and stays local.
+# What a client may ask the server's game to do: a player's moves (Operations.submit_move,
+# see moves.py; the server checks they are the client's own company's) and the host's game
+# settings. Everything else a client calls (getters, cost estimates, ...) only reads its local
+# copy and stays local; a move's own game changes run inside it and are not sent separately.
 NETWORK_OPERATIONS = frozenset({
-    'acquire_locomotive_for_player',
-    'acquire_railcar_for_player',
-    'acquire_trainset_for_player',
+    'submit_move',
     'apply_runtime_game_settings',
-    'add_railcar_to_trainset',
-    'add_railcar_to_trainset_for_player',
-    'assemble_trainset_complete',
-    'assign_trainset_to_line',
-    'assign_workers_to_build',
-    'auto_assign_unassigned_workers',
-    'buy_line_by_purchase',
-    'buy_vehicle_complete',
-    'cancel_build',
-    'close_station',
-    'create_line_complete',
-    'create_station_complete',
-    'create_station_immediate',
-    'deduct_player_money',
-    'enforce_line_schedule_limits',
-    'expand_station_to_line',
-    'extend_line_complete',
-    'fire_workers',
-    'marketplace_deduct_worker_supply',
-    'merge_players',
-    'modify_station_lines',
-    'remove_player_trainset',
-    'remove_railcar_from_trainset_for_player',
-    'rename_line',
-    'rename_station',
-    'rent_workers_for_player',
-    'repay_loan',
-    'reorder_build_queue',
-    'replace_trainset_locomotive_for_player',
-    'sell_line_complete',
-    'sell_line_segment_complete',
-    'sell_locomotive_for_half_price',
-    'sell_player_line_to_marketplace',
-    'sell_railcar_for_half_price',
-    'sell_to_historical_society_complete',
-    'sell_trainset_for_half_price',
-    'set_line_fare',
-    'set_line_maintenance_workers',
-    'set_line_schedule',
-    'set_worker_salary_multiplier',
-    'start_law_draft',
-    'submit_law_draft',
-    'take_loan',
-    'try_file_lawsuit',
-    'try_lobby',
-    'unassign_trainset_complete',
-    'unassign_trainset_from_line',
-    'upgrade_line_complete',
 })
 
 _PROJECT_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -558,6 +510,9 @@ def install_network_operations(operations, send: Callable[[dict], None]) -> None
                 return method(*args, **kwargs)
             message = encode_operations_call(operations.game, name, args, kwargs, replaced_games)
             message['seed'] = random.SystemRandom().getrandbits(63)
+            # Run locally on the same objects the server will use: ones a dialog still holds
+            # from a replaced state become the current game's (moves check them).
+            _name, args, kwargs = decode_operations_call(operations.game, message)
             nesting.depth = depth + 1
             try:
                 with seeded_random(message['seed']):

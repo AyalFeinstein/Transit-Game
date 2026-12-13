@@ -60,6 +60,9 @@ PROFILES = {
         'mode': 'rail', 'service': 'commuter', 'vehicle': 'heavy',
         'min_route': None, 'max_route': None,
         'min_route_miles': 6.0, 'max_route_miles': 25.0,
+        # A company's first commuter line is shorter, so it opens within a year or two and
+        # earns before the money runs out.
+        'first_line_min_route_miles': 4.0, 'first_line_max_route_miles': 8.0,
         # Endpoints: the most populous 2% of qualifying places (see ai._try_build_commuter_rail_line).
         'top_population_fraction': 0.02,
         'stop_spacing_miles': 3.0,
@@ -199,7 +202,10 @@ def assign_specialty(game, player, rng: random.Random = None) -> Optional[str]:
     second = getattr(player, 'ai_second_line_specialty', None)
     if second is not None and (second not in allowed or second == first):
         player.ai_second_line_specialty = second = None
-    if second is None and first is not None and _ai_player_count(game) < SMALL_GAME_AI_COUNT:
+    # Companies that join during the game get a second kind of line too: on a crowded map one
+    # kind alone may leave them nowhere to build.
+    joined_late = isinstance(getattr(player, '_ai_join_game_year', None), int)
+    if second is None and first is not None and (_ai_player_count(game) < SMALL_GAME_AI_COUNT or joined_late):
         player.ai_second_line_specialty = pick(exclude=(first,))
     return first
 
@@ -213,46 +219,49 @@ def ensure_specialties(game) -> None:
             assign_specialty(game, player)
 
 
-STARTING_FLEET_SIZE = 3  # vehicles an AI company starts with
+from game_presets import STARTING_TRAINSETS as STARTING_FLEET_SIZE  # vehicles an AI company starts with
 
 
-def _starting_vehicle(specialty: str):
-    """One new starting vehicle suited to a specialty: ('trainset', Trainset) or ('ferry', Ferry)."""
-    import copy
-    from vehicle import Railcar, Trainset
-    import vehicle_presets as vp
+def starting_vehicle_choice(specialty: str, options: list):
+    """The starting option (from Operations.starting_vehicle_options) a company with this
+    specialty picks: a boat for ferries, the roomiest bus for buses, a train that runs alone
+    (a horsecar) for light rail, and a locomotive that pulls a coach for rail. None when the
+    first year offers nothing for it."""
     mode = (PROFILES.get(specialty) or {}).get('mode')
     if mode == 'ferry':
-        return 'ferry', copy.deepcopy(vp.early_ferry)
-    if mode == 'bus':
-        return 'trainset', Trainset(locomotive=copy.deepcopy(vp.horse_omnibus), cars=[])
-    if specialty == LIGHT_RAIL:
-        return 'trainset', Trainset(locomotive=copy.deepcopy(vp.horse_streetcar), cars=[])
-    earliest_car = vp.get_vehicle_registry().get_earliest_railcar()
-    car = Railcar("Standard Passenger", 0, earliest_car.capacity, earliest_car.maitnance_costs)
-    return 'trainset', Trainset(locomotive=copy.deepcopy(vp.rocket_coal), cars=[car])
+        fits = [o for o in options if o['kind'] == 'ferry']
+    elif mode == 'bus':
+        fits = [o for o in options if o['kind'] == 'bus']
+    elif specialty == LIGHT_RAIL:
+        fits = [o for o in options if o['kind'] == 'trainset' and not o.get('pulls_cars')]
+    else:
+        fits = [o for o in options if o['kind'] == 'trainset' and o.get('pulls_cars')]
+    fits = fits or [o for o in options if o['kind'] == 'trainset']
+    if not fits:
+        return None
+    return max(fits, key=lambda o: o.get('capacity', 0))['key']
 
 
-def give_starting_fleet(game, player) -> None:
-    """Replace a new AI company's starting vehicles with ones suited to its specialties: steam
-    locomotive and coach for commuter and in-city rail, horse-drawn omnibuses for buses,
-    horse-drawn streetcars for light rail, boats for ferries. With two specialties the first gets
-    two of the three vehicles and the second one. Runs once, before the company has any lines."""
-    if not getattr(player, 'is_ai', False) or getattr(player, 'ai_starting_fleet_given', False):
-        return
-    if player.get_line_names():
+def give_starting_fleet(ops, player) -> None:
+    """A new AI company picks its starting vehicles to suit its line specialties (its focus):
+    steam locomotive and coach for commuter and in-city rail, omnibuses for buses, horsecars for
+    light rail, boats for ferries (STARTING_TRAINSETS in all; with two specialties the second
+    gets one of them). It picks with the same move a human player uses
+    (choose_starting_vehicles), once, before it has any lines."""
+    if not getattr(player, 'is_ai', False) or not ops.starting_vehicles_choosable(player):
         return
     own = specialties_of(player)
     if not own:
         return
+    options = ops.starting_vehicle_options()
     plan = [own[0]] * (STARTING_FLEET_SIZE - (1 if len(own) > 1 else 0)) + list(own[1:2])
-    trainsets, ferries = [], []
-    for spec in plan:
-        kind, vehicle = _starting_vehicle(spec)
-        (ferries if kind == 'ferry' else trainsets).append(vehicle)
-    player.trainsets = trainsets
-    player.ferries = list(getattr(player, 'ferries', None) or []) + ferries
-    player.ai_starting_fleet_given = True
+    choices = [starting_vehicle_choice(spec, options) for spec in plan]
+    if None in choices:
+        return
+    try:
+        ops.submit_move(player, 'choose_starting_vehicles', choices=choices)
+    except Exception:
+        pass   # (refused: the company keeps its default starting trains)
 
 
 def is_profitable(ops, player) -> bool:
@@ -317,7 +326,8 @@ def choose_build_specialty(ops, player, rng: random.Random) -> Optional[str]:
 
 
 def build_mode(specialty: Optional[str], buses_available: bool) -> Optional[str]:
-    """'rail', 'bus' or 'ferry'. Bus companies run horse cars on rails until buses exist."""
+    """'rail', 'bus' or 'ferry'. Bus companies run horse cars on rails if the game has no buses
+    yet (with the horse omnibus, buses exist from the start)."""
     profile = PROFILES.get(specialty or '')
     if profile is None:
         return None
@@ -374,6 +384,18 @@ def route_length_bounds(specialty: Optional[str], game_map=None) -> tuple:
     if lo is not None and hi is not None:
         hi = max(hi, lo + 1.0)
     return lo, hi
+
+
+def first_line_length_bounds(specialty: Optional[str], game_map=None) -> tuple:
+    """(shortest, longest) first line for the specialty in grid units, or (None, None) when it
+    has no separate first-line lengths."""
+    profile = PROFILES.get(specialty or '') or {}
+    lo_mi, hi_mi = profile.get('first_line_min_route_miles'), profile.get('first_line_max_route_miles')
+    if lo_mi is None and hi_mi is None:
+        return None, None
+    mpg = miles_per_grid_unit(game_map)
+    return (float(lo_mi) / mpg if lo_mi is not None else None,
+            float(hi_mi) / mpg if hi_mi is not None else None)
 
 
 def stop_spacing_grid(specialty: Optional[str], game_map) -> Optional[float]:

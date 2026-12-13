@@ -238,21 +238,44 @@ NY_METRO_ZOOM = {
 # Population settings — OSM NYC land cells + Long Island (OSM relation 3955977)
 NY_METRO_POPULATION = {
     'base_year': 1830,
-    'total_population_1830': 1027866,
+    'total_population_1830': 639_400,
     'min_population_per_location': 0,
     'max_population_per_location_1830': 8000,
     'population_growth_rate': 0.02,
     'population_variation': (-0.01, 0.03),
     'location_growth_variation': (0.9, 1.1),
     'max_population_per_location': 500000,
+    # US Census counts every decade for the land this map populates: New York City, Nassau,
+    # Suffolk, Westchester and Rockland; Hudson, Essex, Union, Bergen and Passaic, and the parts
+    # of Morris, Middlesex, Somerset and Monmouth inside the map; Connecticut's Fairfield, New
+    # Haven and Middlesex, and the parts of New London, Hartford, Litchfield, Tolland and
+    # Windham inside it (present-day county boundaries; partial counties from their towns'
+    # counts). Orange, Putnam, Dutchess and Ulster are left out: the map has (almost) no people
+    # there. 2030-2050: NYMTC's 2055 forecast. The starting grid is scaled to the 1830 figure.
     'population_targets_by_year': {
-        1830: 1027866,
-        # (No 1850 milestone: 900,000 was below the 1830 start, so the region shrank for 20
-        # years. It now grows steadily, about 2.3% a year, from 1830 to 1900.)
-        1900: 5000000,
-        1950: 11500000,
-        2000: 13000000,
-        2050: 14500000,
+        1830: 639_400,
+        1840: 842_100,
+        1850: 1_272_000,
+        1860: 1_986_000,
+        1870: 2_548_000,
+        1880: 3_237_000,
+        1890: 4_239_000,
+        1900: 5_754_000,
+        1910: 7_936_000,
+        1920: 9_618_000,
+        1930: 12_170_000,
+        1940: 13_049_000,
+        1950: 14_521_000,
+        1960: 16_690_000,
+        1970: 18_361_000,
+        1980: 17_400_000,
+        1990: 17_749_000,
+        2000: 19_014_000,
+        2010: 19_553_000,
+        2020: 20_721_000,
+        2030: 20_920_000,  # projected (NYMTC 2055 forecast)
+        2040: 21_969_000,  # projected (NYMTC 2055 forecast)
+        2050: 22_607_000,  # projected (NYMTC 2055 forecast)
     },
 }
 
@@ -486,6 +509,14 @@ def is_point_on_road_at_year(x: float, y: float, current_year: int, game_map) ->
     """Check if grid point is on a road at current_year. Used by map_preset_loader."""
     from map_presets_nyc_road_utils import is_point_on_road_at_year as _impl
     return _impl(x, y, current_year, game_map, bounds=get_ny_metro_bounds())
+
+
+def get_land_crossings(game_map, current_year: int) -> list:
+    """Bridges and tunnels riders can walk or drive across in ``current_year`` (grid polylines)."""
+    from map_presets_nyc_road_utils import _latlon_to_grid as _to_grid
+    from nyc_city_data import land_crossings_at_year
+    bounds = get_ny_metro_bounds()
+    return land_crossings_at_year(current_year, lambda lat, lon: _to_grid(lat, lon, game_map, bounds))
 
 
 def is_point_on_bridge_at_year(x: float, y: float, current_year: int, game_map) -> bool:
@@ -871,6 +902,12 @@ _QUEENS_AREAS = (
     {'min_lat': 40.765, 'max_lat': 40.80, 'min_lon': -73.935, 'max_lon': -73.70},   # Astoria to Bayside
     {'min_lat': 40.68, 'max_lat': 40.735, 'min_lon': -73.90, 'max_lon': -73.70},    # Ridgewood to Queens Village
     {'min_lat': 40.54, 'max_lat': 40.68, 'min_lon': -73.86, 'max_lon': -73.70},     # Jamaica, Rockaways
+)
+# Starting population moved at map load (map_preset_loader.apply_preset_population_moves): half
+# the people of these Newark, Harrison and Kearny cells live in Brooklyn and Queens instead.
+POPULATION_MOVES = (
+    {'from_cells': ((26, 30), (27, 30), (28, 30), (29, 30), (30, 30), (26, 32), (28, 28), (26, 26)),
+     'share': 0.5, 'to_areas': _BROOKLYN_AREAS + _QUEENS_AREAS},
 )
 # (name, first year, last year, areas, extra yearly growth, description)
 AREA_GROWTH_BONUSES = (

@@ -90,6 +90,12 @@ class NetworkClient(QObject):
         self.player_name: Optional[str] = None
         self.connected_flag = False
         self.client_id: Optional[str] = None  # set on first connect (persistent_client_id)
+        # Game-changing actions sent but not yet answered by the server (their numbers). While
+        # any are pending, state broadcasts made before them are not adopted (they would undo
+        # the action on screen until the server's answer arrives).
+        self.next_action_seq = 0
+        self.pending_action_seqs: set = set()
+        self.pending_since: float = 0.0
         
     def connect_to_server(self):
         """Connect to the game server"""
@@ -258,11 +264,39 @@ class NetworkClient(QObject):
             self.error_received.emit("Not in a game session")
             return
         
+        import time as _time
+        self.next_action_seq += 1
+        seq = self.next_action_seq
+        if not self.pending_action_seqs:
+            self.pending_since = _time.monotonic()
+        self.pending_action_seqs.add(seq)
         self.sio.emit('player_action', {
             'session_id': self.session_id,
             'action_type': action_type,
-            'action_data': action_data
+            'action_data': action_data,
+            'client_seq': seq,
         })
+
+    def note_action_answered(self, action_result: dict) -> None:
+        """The server answered one of this client's actions: it and every earlier one are done."""
+        if not isinstance(action_result, dict):
+            return
+        if action_result.get('client_id') != self.client_id:
+            return
+        seq = action_result.get('client_seq')
+        if isinstance(seq, int):
+            self.pending_action_seqs = {s for s in self.pending_action_seqs if s > seq}
+
+    def has_unanswered_actions(self, timeout_sec: float = 30.0) -> bool:
+        """True while an action this client sent has not been answered (for at most
+        ``timeout_sec``, after which broadcasts are adopted anyway)."""
+        import time as _time
+        if not self.pending_action_seqs:
+            return False
+        if _time.monotonic() - self.pending_since > timeout_sec:
+            self.pending_action_seqs.clear()
+            return False
+        return True
     
     def end_year(self):
         """Signal ready to end the year - year advances when all players are ready"""
