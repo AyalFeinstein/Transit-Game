@@ -732,6 +732,10 @@ def _store_water_cells(cache_key: str, cells: list, wet: list, data_stamp: str =
         pass
 
 
+# People found on water move to the land cells from the nearest one out to this many cells farther.
+WATER_SPREAD_EXTRA_CELLS = 2.0
+
+
 def remove_water_population_cells(
     population: dict, cell_to_latlon, max_shift: int = 6, cache_key: str = None, mask=None,
 ) -> tuple[dict, int]:
@@ -739,8 +743,13 @@ def remove_water_population_cells(
 
     ``mask`` is the map's ``water_mask.WaterMask``; without one nothing is removed.
 
-    Each removed cell's population moves to the nearest land cell within ``max_shift``
-    cells, so totals are preserved where possible. Returns (new_population, removed_count).
+    Each removed cell's population moves to land within ``max_shift`` cells, so totals are
+    preserved where possible: it is shared among the populated land cells from the nearest one
+    out to WATER_SPREAD_EXTRA_CELLS farther, in proportion to their people, so a shore town
+    keeps its shape instead of one shore cell taking everyone off the water next to it. No land
+    cell takes more than its own people from the water (an islet would otherwise collect a whole
+    bay); the rest are left out (the map's yearly growth scales its total to its targets).
+    Returns (new_population, removed_count).
     """
     if not population or mask is None or not mask.has_data():
         return population, 0
@@ -762,18 +771,35 @@ def remove_water_population_cells(
         return population, 0
     wet_set = set(wet)
     result = {pt: p for pt, p in population.items() if pt not in wet_set}
+    base = dict(result)   # (shares go by the land's own people, not what earlier moves added)
+    received: dict = {}   # people each land cell has taken from the water so far
     for x, y in sorted(wet):
         pop = int(population[(x, y)] or 0)
-        for r in range(1, max_shift + 1):
-            ring = [
-                (x + dx, y + dy)
-                for dx in range(-r, r + 1) for dy in range(-r, r + 1)
-                if max(abs(dx), abs(dy)) == r and int(result.get((x + dx, y + dy)) or 0) > 0
-            ]
-            if ring:
-                best = min(ring, key=lambda c: (c[0] - x) ** 2 + (c[1] - y) ** 2)
-                result[best] = int(result[best]) + pop
-                break
+        if pop <= 0:
+            continue
+        land = [
+            ((dx * dx + dy * dy) ** 0.5, (x + dx, y + dy))
+            for dx in range(-max_shift, max_shift + 1) for dy in range(-max_shift, max_shift + 1)
+            if int(base.get((x + dx, y + dy)) or 0) > 0
+        ]
+        land = [(d, c) for d, c in land if d <= max_shift]
+        if not land:
+            continue
+        nearest = min(d for d, _c in land)
+        near = [c for d, c in land if d <= nearest + WATER_SPREAD_EXTRA_CELLS]
+        weights = [float(base[c]) for c in near]
+        total_w = sum(weights)
+        # (whole people: the largest remainders get the leftover ones)
+        exact = [pop * w / total_w for w in weights]
+        shares = [int(e) for e in exact]
+        left = pop - sum(shares)
+        for k in sorted(range(len(near)), key=lambda k: (shares[k] - exact[k], near[k]))[:left]:
+            shares[k] += 1
+        for c, add in zip(near, shares):
+            add = min(add, int(base[c]) - received.get(c, 0))
+            if add > 0:
+                result[c] = int(result[c]) + add
+                received[c] = received.get(c, 0) + add
     return result, len(wet)
 
 
@@ -860,9 +886,13 @@ def fill_population_in_regions(
 
 def ai_ferry_segment_candidates(preset_name: str, bounds: dict, game_map, max_points: int = 12,
                                 rng=None, min_population: int = 120, pop_radius: int = 3,
-                                min_len: float = 0.8, max_len: float = 4.8) -> list:
+                                min_len: float = 0.8, max_len: float = 4.8, start_near=None,
+                                start_radius: float = 2.0) -> list:
     """Ferry route candidates for the AI: straight grid segments between water points that lie
     near populated places, kept mostly over water. Shared by presets that have water.
+
+    ``start_near`` (grid x, y), e.g. a company's main terminal: only routes with one end on the
+    water within ``start_radius`` of it, that end first.
 
     Only water cells within ``pop_radius`` of a cell with ``min_population`` are considered, so
     large maps are not scanned cell by cell.
@@ -903,6 +933,11 @@ def ai_ferry_segment_candidates(preset_name: str, bounds: dict, game_map, max_po
         (float(x), float(y), pop) for (x, y), pop in near_pop.items() if is_water(float(x), float(y))
     ]
     water_points.sort(key=lambda t: (-t[2], t[0], t[1]))
+    anchors = None
+    if start_near is not None:
+        sx, sy = float(start_near[0]), float(start_near[1])
+        anchors = sorted((t for t in water_points if math.hypot(t[0] - sx, t[1] - sy) <= start_radius),
+                         key=lambda t: math.hypot(t[0] - sx, t[1] - sy))[:12]
     if rng:
         top = water_points[:180]
         rng.shuffle(top)
@@ -955,36 +990,38 @@ def ai_ferry_segment_candidates(preset_name: str, bounds: dict, game_map, max_po
     out = []
     seen = set()
     ts = getattr(game_map, "tile_system", None)
-    for i in range(len(water_points)):
-        x1, y1, _p1 = water_points[i]
-        for j in range(i + 1, len(water_points)):
-            x2, y2, _p2 = water_points[j]
-            d = math.hypot(x2 - x1, y2 - y1)
-            if d < min_len or d > max_len:
-                continue
-            samples = (0.15, 0.3, 0.45, 0.6, 0.75, 0.9)
-            hits = sum(1 for t in samples if is_water(x1 + t * (x2 - x1), y1 + t * (y2 - y1)))
-            if hits / len(samples) < 0.70:
-                continue
-            # Terminals stand on the shore: end the route just ashore on each side.
-            a, b = to_shore(x1, y1), to_shore(x2, y2)
-            if a is None or b is None or math.hypot(b[0] - a[0], b[1] - a[1]) < min_len:
-                continue
-            x1s, y1s, x2s, y2s = a[0], a[1], b[0], b[1]
-            hits = sum(1 for t in samples if is_water(x1s + t * (x2s - x1s), y1s + t * (y2s - y1s)))
-            if hits / len(samples) < 0.70:
-                continue
-            if ts and hasattr(ts, "ferry_corridor_interior_mostly_water"):
-                try:
-                    if not ts.ferry_corridor_interior_mostly_water(x1s, y1s, x2s, y2s, skip_osm=False, min_fraction=0.88):
-                        continue
-                except Exception:
+    if anchors is not None:
+        pairs = ((a, b) for a in anchors for b in water_points if b is not a)
+    else:
+        pairs = ((water_points[i], water_points[j])
+                 for i in range(len(water_points)) for j in range(i + 1, len(water_points)))
+    for (x1, y1, _p1), (x2, y2, _p2) in pairs:
+        d = math.hypot(x2 - x1, y2 - y1)
+        if d < min_len or d > max_len:
+            continue
+        samples = (0.15, 0.3, 0.45, 0.6, 0.75, 0.9)
+        hits = sum(1 for t in samples if is_water(x1 + t * (x2 - x1), y1 + t * (y2 - y1)))
+        if hits / len(samples) < 0.70:
+            continue
+        # Terminals stand on the shore: end the route just ashore on each side.
+        a, b = to_shore(x1, y1), to_shore(x2, y2)
+        if a is None or b is None or math.hypot(b[0] - a[0], b[1] - a[1]) < min_len:
+            continue
+        x1s, y1s, x2s, y2s = a[0], a[1], b[0], b[1]
+        hits = sum(1 for t in samples if is_water(x1s + t * (x2s - x1s), y1s + t * (y2s - y1s)))
+        if hits / len(samples) < 0.70:
+            continue
+        if ts and hasattr(ts, "ferry_corridor_interior_mostly_water"):
+            try:
+                if not ts.ferry_corridor_interior_mostly_water(x1s, y1s, x2s, y2s, skip_osm=False, min_fraction=0.88):
                     continue
-            key = tuple(sorted(((int(round(x1s)), int(round(y1s))), (int(round(x2s)), int(round(y2s))))))
-            if key in seen:
+            except Exception:
                 continue
-            seen.add(key)
-            out.append([(x1s, y1s), (x2s, y2s)])
-            if len(out) >= max(1, min(10, max_points)):
-                return out
+        key = tuple(sorted(((int(round(x1s)), int(round(y1s))), (int(round(x2s)), int(round(y2s))))))
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append([(x1s, y1s), (x2s, y2s)])
+        if len(out) >= max(1, int(max_points)):
+            return out
     return out

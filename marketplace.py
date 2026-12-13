@@ -1,6 +1,13 @@
 from line import Line
 from player import Player
-from vehicle import Bus, Ferry, Locomotive, Railcar, Trainset, Vehicle
+from vehicle import Bus, Ferry, Locomotive, Railcar, Trainset, Vehicle, is_multiple_unit
+
+def _loose_railcars_by_year(registry) -> list:
+    """(railcar, year) of the railcars sold on their own (not a multiple unit's cars)."""
+    from vehicle_presets import multiple_unit_car_names
+    unit_cars = multiple_unit_car_names()
+    return [(car, year) for car, year in registry.get_railcars_by_year() if car.name not in unit_cars]
+
 
 class SaleItem:
     def __init__(self,
@@ -133,9 +140,16 @@ class Marketplace:
         # Add all lines
         all_items.extend(self.available_lines)
         
-        # Add all vehicles, filtering by year if needed
+        # Add all vehicles, filtering by year if needed. (A multiple unit is sold whole: listings of
+        # its cars alone, or of a ready-made one, from older saves are left out.)
+        from vehicle_presets import multiple_unit_car_names
+        unit_cars = multiple_unit_car_names()
         for sale_item in self.available_vehicles:
             vehicle = sale_item.get_item()
+            if isinstance(vehicle, Railcar) and getattr(vehicle, 'name', None) in unit_cars:
+                continue
+            if isinstance(vehicle, Trainset) and is_multiple_unit(getattr(vehicle, 'locomotive', None)):
+                continue
             if isinstance(vehicle, Trainset):
                 # Check if trainset is available in current year
                 if current_year is not None:
@@ -424,8 +438,12 @@ class Marketplace:
             needs_third_rail = getattr(loco, 'needs_third_rail', False)
             needs_overhead_wire = getattr(loco, 'needs_overhead_wire', False)
             
+            multiple_unit = is_multiple_unit(loco)
+            # A vehicle that names its own category (e.g. a subway multiple unit) goes there.
+            if getattr(loco, 'category', None) in categories:
+                categories[loco.category].append(loco)
             # Horse-Drawn Vehicles - fuel is Food or name contains "horse"
-            if fuel_type == 'Food' or 'horse' in loco_name:
+            elif fuel_type == 'Food' or 'horse' in loco_name:
                 categories['Horse-Drawn Vehicles'].append(loco)
             # Subway Cars - third rail, self-contained
             elif needs_third_rail and not can_have_cars:
@@ -434,10 +452,10 @@ class Marketplace:
             elif needs_overhead_wire and not can_have_cars and not needs_third_rail:
                 categories['Trolleys/LRVs Cars'].append(loco)
             # Diesel Railcars - diesel fuel, self-contained or multiple unit
-            elif fuel_type == 'Oil' and ('railcar' in loco_name or 'multiple unit' in loco_name):
+            elif fuel_type == 'Oil' and (not can_have_cars or multiple_unit):
                 categories['Diesel Railcars'].append(loco)
-            # EMUs - electric, self-contained or multiple unit
-            elif fuel_type == 'Electricity' and ('emu' in loco_name or 'interurban' in loco_name or (not can_have_cars and needs_overhead_wire and 'subway' not in loco_name)):
+            # EMUs - electric multiple units (interurbans, commuter units)
+            elif fuel_type == 'Electricity' and multiple_unit:
                 categories['EMUs'].append(loco)
             # Electric Locomotives - electric, can have railcars, overhead wire
             elif fuel_type == 'Electricity' and can_have_cars and needs_overhead_wire:
@@ -449,9 +467,13 @@ class Marketplace:
             elif fuel_type in ('Coal', 'Wood'):
                 categories['Steam Locomotives'].append(loco)
         
-        # All railcars go to Passenger Railcars category
+        # Railcars go to Passenger Railcars category (not a multiple unit's own cars: they come
+        # only as part of the unit)
+        from vehicle_presets import multiple_unit_car_names
+        unit_cars = multiple_unit_car_names()
         for railcar in all_railcars:
-            categories['Passenger Railcars'].append(railcar)
+            if railcar.name not in unit_cars:
+                categories['Passenger Railcars'].append(railcar)
         
         return categories
 
@@ -561,7 +583,7 @@ class Marketplace:
         categories = self._get_vehicle_categories(registry)
         
         # Get all railcars for trainset creation
-        all_railcars = registry.get_railcars_by_year()
+        all_railcars = _loose_railcars_by_year(registry)
         available_railcars = [(car, year) for car, year in all_railcars if min_year <= year <= current_year]
         if not available_railcars:
             available_railcars = [(registry.get_earliest_railcar(), 1830)]
@@ -590,7 +612,8 @@ class Marketplace:
                 is_ferry = isinstance(vehicle, Ferry)
                 is_bus = isinstance(vehicle, Bus)
                 is_standalone = is_loco or is_ferry or is_bus
-                creates_trainset = is_loco and getattr(vehicle, 'can_have_railcars', True)
+                creates_trainset = (is_loco and getattr(vehicle, 'can_have_railcars', True)
+                                    and not is_multiple_unit(vehicle))
                 mult = 2 if (is_standalone and creates_trainset) else 1
                 type_list.append((vehicle.name, vehicle, year, mult))
         
@@ -700,71 +723,26 @@ class Marketplace:
                             loco_sale_item.discount_percent = int(loco_sale_discount * 100)
                         self.available_vehicles.append(loco_sale_item)
                         
-                        # Also create trainset if locomotive can have railcars (only for locomotives, not ferries/buses)
-                        if can_have_cars and is_locomotive:
+                        # Also create trainset if locomotive can have railcars (only for locomotives, not ferries/buses).
+                        # A multiple unit is sold whole, its size picked when it is bought: no ready-made trainset.
+                        if can_have_cars and is_locomotive and not is_multiple_unit(vehicle):
                             trainset_is_on_sale = random.random() < 0.15  # 15% chance of sale
                             trainset_sale_discount = random.uniform(0.05, 0.30) if trainset_is_on_sale else 0.0
                             
                             cars = []
-                            # Check if locomotive has an associated railcar (for EMUs/DMUs)
-                            associated_railcar_name = getattr(vehicle, 'associated_railcar_name', None)
-                            if associated_railcar_name:
-                                # Find the associated railcar
-                                chosen_car = None
-                                for car, car_year in available_railcars:
-                                    if car.name == associated_railcar_name and (min_year is None or min_year <= car_year) and car_year <= current_year:
-                                        chosen_car = car
-                                        break
-                                
-                                if not chosen_car:
-                                    # Try to find it in all railcars (might be outside year window)
-                                    all_railcars_list = registry.get_all_railcars()
-                                    for car in all_railcars_list:
-                                        if car.name == associated_railcar_name:
-                                            chosen_car = car
-                                            break
-                                
-                                if chosen_car:
-                                    # Use associated railcar - random number up to max_cars
-                                    max_cars = getattr(vehicle, 'max_cars', None) or 3
-                                    num_cars = random.randint(1, min(max_cars, 3))
-                                    for i in range(num_cars):
-                                        car = Railcar(f"{chosen_car.name}_{i}", i, chosen_car.capacity, chosen_car.maitnance_costs)
-                                        car.year_introduced = getattr(chosen_car, 'year_introduced', None)
-                                        cars.append(car)
-                                    
-                                    # Also add the associated railcar as a standalone item in marketplace
-                                    if chosen_car not in [item.item for item in self.available_vehicles if isinstance(item.item, Railcar) and item.item.name == chosen_car.name]:
-                                        # Get base price from railcar (if set), otherwise use default
-                                        if hasattr(chosen_car, 'base_price') and chosen_car.base_price is not None:
-                                            car_base_price = chosen_car.base_price
-                                        else:
-                                            # Fallback: calculate based on year
-                                            if chosen_car.year_introduced:
-                                                years_old = current_year - chosen_car.year_introduced
-                                                age_discount = min(0.5, years_old / 200.0)
-                                                car_base_price = int(200 * (1 - age_discount))
-                                            else:
-                                                car_base_price = 100
-                                        car_sale_item = SaleItem(item=chosen_car, price=car_base_price, seller="Manufacturer", year_added=current_year)
-                                        self.available_vehicles.append(car_sale_item)
-                                else:
-                                    print(f"WARNING: Could not find associated railcar '{associated_railcar_name}' for {vehicle.name}")
+                            # Choose railcar - prefer items within 20 year window if available
+                            recent_cars = [(car, y) for car, y in available_railcars if always_available_min_year <= y <= current_year]
+                            if recent_cars:
+                                chosen_car, car_year = random.choice(recent_cars)
                             else:
-                                # No associated railcar - choose random railcar
-                                # Choose railcar - prefer items within 20 year window if available
-                                recent_cars = [(car, y) for car, y in available_railcars if always_available_min_year <= y <= current_year]
-                                if recent_cars:
-                                    chosen_car, car_year = random.choice(recent_cars)
-                                else:
-                                    chosen_car, car_year = random.choice(available_railcars)
-                                
-                                # Random number of cars (1-3)
-                                num_cars = random.randint(1, 3)
-                                for i in range(num_cars):
-                                    car = Railcar(f"{chosen_car.name}_{i}", i, chosen_car.capacity, chosen_car.maitnance_costs)
-                                    car.year_introduced = getattr(chosen_car, 'year_introduced', None)
-                                    cars.append(car)
+                                chosen_car, car_year = random.choice(available_railcars)
+
+                            # Random number of cars (1-3)
+                            num_cars = random.randint(1, 3)
+                            for i in range(num_cars):
+                                car = Railcar(f"{chosen_car.name}_{i}", i, chosen_car.capacity, chosen_car.maitnance_costs)
+                                car.year_introduced = getattr(chosen_car, 'year_introduced', None)
+                                cars.append(car)
                             
                             trainset = Trainset(locomotive=vehicle, cars=cars)
                             # Get base price without inflation (reverse-calculate from inflated price)
@@ -838,7 +816,7 @@ class Marketplace:
                 categories = self._get_vehicle_categories(registry)
                 
                 # Get all railcars for trainset creation
-                all_railcars = registry.get_railcars_by_year()
+                all_railcars = _loose_railcars_by_year(registry)
                 available_railcars = [(car, year) for car, year in all_railcars if min_year <= year <= current_year]
                 if not available_railcars:
                     available_railcars = [(registry.get_earliest_railcar(), 1830)]
@@ -975,23 +953,13 @@ class Marketplace:
                             existing_vehicle_names.add(vehicle_key)
                             vehicle_counts[vehicle_key] = vehicle_counts.get(vehicle_key, 0) + 1
                             
-                            # Also create trainset if locomotive can have railcars (only for locomotives)
-                            if can_have_cars and is_locomotive:
+                            # Also create trainset if locomotive can have railcars (only for locomotives;
+                            # not a multiple unit, which is sold whole with its size picked at purchase)
+                            if can_have_cars and is_locomotive and not is_multiple_unit(vehicle):
                                 trainset_is_on_sale = random.random() < 0.15
                                 trainset_sale_discount = random.uniform(0.05, 0.30) if trainset_is_on_sale else 0.0
                                 
                                 cars = []
-                                associated_railcar_name = getattr(vehicle, 'associated_railcar_name', None)
-                                if associated_railcar_name:
-                                    # Find matching railcar from registry categories
-                                    for _vehicles in categories.values():
-                                        for railcar in _vehicles:
-                                            if isinstance(railcar, Railcar) and getattr(railcar, 'name', None) == associated_railcar_name:
-                                                cars = [railcar]
-                                                break
-                                        if cars:
-                                            break
-                                
                                 trainset = Trainset(locomotive=vehicle, cars=cars)
                                 
                                 if hasattr(trainset, 'get_price'):
@@ -1006,13 +974,45 @@ class Marketplace:
                                 self.available_vehicles.append(trainset_sale_item)
 
             railcar_target = self.target_railcar_total if self.target_railcar_total is not None else self._compute_target_railcar_total()
-            effective_railcar_target = int(railcar_target * multiplier)
+            from game_presets import MARKETPLACE_RAILCAR_REPLENISHMENT_MULTIPLIER
+            # Railcars restock faster: a larger stock, and more of the early shortfall each turn.
+            effective_railcar_target = int(railcar_target * multiplier * MARKETPLACE_RAILCAR_REPLENISHMENT_MULTIPLIER)
             railcars_needed = effective_railcar_target - self._count_standalone_railcar_quantity()
             if current_year <= MARKETPLACE_EARLY_REPLENISHMENT_END_YEAR:
-                railcars_needed = max(0, int(railcars_needed * early_scale))
+                railcar_scale = min(1.0, early_scale * MARKETPLACE_RAILCAR_REPLENISHMENT_MULTIPLIER)
+                railcars_needed = max(0, int(railcars_needed * railcar_scale))
             self._replenish_standalone_railcars(current_year, min_year, registry, railcars_needed)
+        self._replenish_boats(current_year, registry)
         self._ensure_minimum_category_stock(current_year, registry)
         self.last_generation_year = current_year
+
+    def _replenish_boats(self, current_year: int, registry) -> None:
+        """Boats restock on their own each year (they would otherwise wait their turn among all
+        the trains): each boat model on sale this year gets MARKETPLACE_BOAT_REPLENISHMENT_PER_YEAR
+        more copies, up to MARKETPLACE_BOAT_MAX_STOCK."""
+        from game_presets import MARKETPLACE_BOAT_MAX_STOCK, MARKETPLACE_BOAT_REPLENISHMENT_PER_YEAR
+        min_year = current_year - self.marketplace_years_visible
+        seen = set()
+        for boat in list(registry.get_all_ferries() or []):
+            year = getattr(boat, 'year_introduced', None)
+            name = getattr(boat, 'name', None)
+            if name in seen or year is None or not (min_year <= year <= current_year):
+                continue
+            seen.add(name)
+            have = self._count_standalone_vehicle_qty(name, Ferry)
+            add = min(int(MARKETPLACE_BOAT_MAX_STOCK), have + int(MARKETPLACE_BOAT_REPLENISHMENT_PER_YEAR)) - have
+            if add <= 0:
+                continue
+            listing = next((si for si in self.available_vehicles
+                            if isinstance(si.get_item(), Ferry) and getattr(si.get_item(), 'name', None) == name), None)
+            if listing is None:
+                import copy
+                self.add_vehicle(copy.deepcopy(boat), current_year=current_year)   # one copy
+                add -= 1
+                listing = next((si for si in self.available_vehicles
+                                if isinstance(si.get_item(), Ferry) and getattr(si.get_item(), 'name', None) == name), None)
+            if listing is not None and add > 0:
+                listing.add_quantity(add)
     
     def _marketplace_new_locomotive_min_copies(self) -> int:
         from game_presets import (

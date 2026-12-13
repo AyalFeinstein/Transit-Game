@@ -25,7 +25,8 @@ class Player:
         self.is_eliminated = False
         self.is_ai = is_ai
         self.ai_focus = (ai_focus or 'balanced') if is_ai else None
-        self.ai_difficulty = (ai_difficulty or 'hard') if is_ai else None
+        from game_presets import AI_DEFAULT_DIFFICULTY
+        self.ai_difficulty = (ai_difficulty or AI_DEFAULT_DIFFICULTY) if is_ai else None
         if self.trainsets is None:
             self.trainsets = []
         if self.line_names is None:
@@ -33,6 +34,11 @@ class Player:
         self.buses = []
         self.ferries = []
         self.worker_rentals = {}
+        # Least pay (salary multiplier) workers accept from this company: 1x, raised by worker
+        # protection laws. worker_salary_multipliers remembers the pay set for each type.
+        self.worker_pay_floor = 1.0
+        self.worker_protection_laws = 0
+        self.worker_salary_multipliers = {}
         self.lawsuit_excuses = []
         # When a human is merged into another human, they control the acquirer's company (same tab content).
         self.merged_into_player_id = None
@@ -158,13 +164,44 @@ class Player:
                 assigned.append(trainset)
         return assigned
     
-    def rent_workers(self, worker_type, quantity: int, current_year: int):
-        """Rent workers of a given type"""
-        from worker import WorkerRental
+    def rent_workers(self, worker_type, quantity: int, current_year: int, least_accepted: float = None):
+        """Rent workers of a given type. Workers of a type not yet rented are hired at the least
+        pay they accept at the time (``least_accepted``, else this company's pay floor); more
+        workers of a type already rented join at that type's current pay."""
+        from worker import WorkerRental, clamp_salary_multiplier
         if worker_type.name in self.worker_rentals:
             self.worker_rentals[worker_type.name].quantity += quantity
         else:
-            self.worker_rentals[worker_type.name] = WorkerRental(worker_type, quantity, current_year)
+            floor = self.get_worker_pay_floor()
+            demand = max(floor, float(least_accepted)) if least_accepted is not None else floor
+            pay = clamp_salary_multiplier(demand)
+            self.get_worker_salary_multipliers()[worker_type.name] = pay
+            self.worker_rentals[worker_type.name] = WorkerRental(
+                worker_type, quantity, current_year, salary_multiplier=pay, demanded_multiplier=demand)
+
+    def get_worker_pay_floor(self) -> float:
+        return float(getattr(self, 'worker_pay_floor', 1.0) or 1.0)
+
+    def get_worker_salary_multipliers(self) -> dict:
+        if getattr(self, 'worker_salary_multipliers', None) is None:
+            self.worker_salary_multipliers = {}
+        return self.worker_salary_multipliers
+
+    def set_worker_salary_multiplier(self, worker_type_name: str, multiplier: float) -> float:
+        """Set this company's pay for one worker type; returns the pay set (0.5x-5x)."""
+        from worker import clamp_salary_multiplier
+        pay = clamp_salary_multiplier(multiplier)
+        self.get_worker_salary_multipliers()[worker_type_name] = pay
+        rental = self.worker_rentals.get(worker_type_name)
+        if rental is not None:
+            rental.set_salary_multiplier(pay)
+        return pay
+
+    def get_worker_salary_multiplier(self, worker_type_name: str) -> float:
+        rental = self.worker_rentals.get(worker_type_name)
+        if rental is not None:
+            return rental.get_salary_multiplier()
+        return float(self.get_worker_salary_multipliers().get(worker_type_name, 1.0))
     
     def get_worker_rental(self, worker_type_name: str):
         """Get worker rental for a type, or None if not rented"""

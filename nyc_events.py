@@ -250,7 +250,8 @@ class ManhattanLowerEastSideEvent(GameEvent):
 
 
 class CholeraEpidemicEvent(GameEvent):
-    """1832, 1849, 1866 Cholera Epidemics - reduce population"""
+    """1832, 1849, 1866 Cholera Epidemics - reduce population. No longer on the timeline (the
+    rare Cholera Epidemic disaster replaces it); kept so older saves still load."""
     def __init__(self, year: int):
         super().__init__(
             name=f"Cholera Epidemic ({year})",
@@ -289,7 +290,8 @@ class CholeraEpidemicEvent(GameEvent):
 
 
 class SpanishFluEpidemicEvent(GameEvent):
-    """1918 Spanish Flu Pandemic - reduces population"""
+    """1918 Spanish Flu Pandemic - reduces population. No longer on the timeline (the rare Global
+    Pandemic disaster replaces it); kept so older saves still load."""
     def __init__(self):
         super().__init__(
             name="Spanish Flu Pandemic",
@@ -333,11 +335,8 @@ def get_nyc_events():
         GreatDepressionNYCEvent(),
         PostWarBoomNYCEvent(),
         NYC1970sCrisisEvent(),
-        # Epidemic events
-        CholeraEpidemicEvent(1832),
-        CholeraEpidemicEvent(1849),
-        CholeraEpidemicEvent(1866),
-        SpanishFluEpidemicEvent(),
+        # (Epidemics and pandemics are no longer fixed-year events here: they are rare disasters
+        # that strike at random in years they could happen, events.RareDisasterEvent.)
         # The borough growth events above (Brooklyn, Queens, Bronx, Lower East Side) are not
         # listed: their yearly boosts (25-150%) overwhelm the population targets. The maps add
         # smaller Brooklyn and Queens boosts of their own (AREA_GROWTH_BONUSES in each map file).

@@ -1,10 +1,12 @@
 import os
 import sys
+import threading
 from map_preset_loader import DEFAULT_PRESET_NAME
 import pickle
 import logging
 from pathlib import Path
 import warnings
+from money_format import fmt_money
 
 logger = logging.getLogger(__name__)
 
@@ -49,6 +51,7 @@ from PyQt6.QtWidgets import (
     QScrollArea,
     QLineEdit,
     QFrame,
+    QGridLayout,
     QListWidget,
     QListWidgetItem,
     QSizePolicy,
@@ -62,7 +65,7 @@ from PyQt6.QtWidgets import (
     QHeaderView,
     QAbstractItemView,
 )
-from PyQt6.QtGui import QColor, QPainter, QPen, QBrush, QAction, QPixmap, QIcon
+from PyQt6.QtGui import QColor, QPainter, QPen, QBrush, QAction, QPixmap, QIcon, QGuiApplication
 from PyQt6.QtCore import Qt, QRectF, QPointF, QEvent
 from operations import Operations
 from game_presets import STARTING_MONEY
@@ -167,24 +170,29 @@ class _MapPaneResizeFilter(QObject):
 
 
 class _MapWebViewFocusFilter(QObject):
-    """Give the map web view focus on hover/click so Leaflet receives wheel events."""
+    """Give the map web view focus when it is clicked, so Leaflet gets keyboard and wheel input.
+
+    Never on hover: focusing a widget asks the compositor to activate its window, and on
+    Wayland that crashes Qt (QWaylandWindow::shellSurface) when the pointer enters the map
+    just as a dialog closes (e.g. after assigning a trainset), while the window that should
+    be activated has no surface. On a click the window is only focused when the system says
+    it already holds focus.
+    """
 
     def __init__(self, web_view):
         super().__init__(web_view)
         self._web_view = web_view
 
     def eventFilter(self, watched, event):
-        if watched is self._web_view and event.type() in (
-            QEvent.Type.Enter,
-            QEvent.Type.MouseButtonPress,
-        ):
-            # Only within the window that is already active: focusing a widget whose window
-            # is inactive asks the compositor to activate it, and on Wayland that crashes Qt
-            # when the window has no surface (e.g. right after a dialog closes).
+        if watched is self._web_view and event.type() == QEvent.Type.MouseButtonPress:
             win = watched.window()
+            handle = win.windowHandle() if win is not None else None
             if (
-                watched.isVisible() and win is not None and win.isActiveWindow()
-                and win.windowHandle() is not None and QApplication.activeModalWidget() is None
+                watched.isVisible() and handle is not None and handle.isExposed()
+                and QGuiApplication.focusWindow() == handle
+                and QApplication.activeModalWidget() is None
+                and QApplication.activePopupWidget() is None
+                and not watched.hasFocus()
             ):
                 watched.setFocus(Qt.FocusReason.MouseFocusReason)
         return False
@@ -311,6 +319,21 @@ def _load_map_from_file(web_view, html_content: str, player_id: int, on_load_fin
 sys.setswitchinterval(0.001)
 
 
+_WARM_CACHES_LOCK = threading.Lock()
+
+
+def _warm_caches(operations) -> None:
+    """Warm the start-of-game caches on a worker thread (the window deferred them)."""
+    warm = getattr(operations, 'warm_start_caches', None)
+    if warm is None:
+        return
+    with _WARM_CACHES_LOCK:
+        try:
+            warm()
+        except Exception as e:
+            logger.debug("Cache warm-up failed: %s", e)
+
+
 class AIInYearTurnsThread(QThread):
     """Runs in-year AI turns in the background while humans play the same calendar year."""
     finished_turns = pyqtSignal(object, object)  # ai_results_list, ai_build_failures
@@ -330,6 +353,7 @@ class AIInYearTurnsThread(QThread):
 
     def run(self):
         from ai import run_pending_ai_in_year_turns, AI_TURN_TIME_BUDGET_SEC
+        _warm_caches(self.operations)
         pending = self.operations.get_ai_players_needing_in_year_turn()
         ai_results_list, ai_build_failures = run_pending_ai_in_year_turns(
             self.operations,
@@ -368,6 +392,7 @@ class AdvanceYearThread(QThread):
             AI_TURN_TIME_BUDGET_SEC,
         )
         progress_cb = self._progress_cb
+        _warm_caches(self.operations)
         pending = self.operations.get_ai_players_needing_in_year_turn()
         deadline_sec = AI_TURN_TIME_BUDGET_SEC
         ai_results_list, ai_build_failures = run_pending_ai_in_year_turns(
@@ -403,21 +428,22 @@ class AdvanceYearThread(QThread):
                         deadline_sec=deadline_sec,
                     )
                     validate_ai_turn_results(self.operations, new_player, acts)
-                    self.operations.mark_ai_in_year_turn_completed(new_player)
                     ai_results_list.append((new_player, acts))
                 except AIIdleTurnError as e:
                     ai_results_list.append((new_player, []))
                     ai_build_failures.append((new_player.get_name(), str(e)))
                 except Exception as e:
-                    self.operations.mark_ai_in_year_turn_completed(new_player)
                     ai_results_list.append((new_player, []))
                     ai_build_failures.append((new_player.get_name(), str(e)))
+                finally:
+                    # Its one turn this year, however it went (as the server and the sims do).
+                    self.operations.mark_ai_in_year_turn_completed(new_player)
         if result is not None:
             result['ai_build_failures'] = ai_build_failures
         self.finished_with_result.emit(result, ai_results_list, error_occurred, error_message, ai_build_failures)
 
 
-from player_colors import PLAYER_COLORS, PLAYER_COLORS_HEX, NO_ALLEGIANCE_COLOR
+from player_colors import PLAYER_COLORS, PLAYER_COLORS_HEX, NO_ALLEGIANCE_COLOR, ANTI_TRANSIT_PARTY_COLOR
 
 
 def player_color_icon(color_index: int, size: int = 10) -> QIcon:
@@ -436,6 +462,60 @@ def create_player_color_swatch(color_index: int, size: int = 10) -> QLabel:
     color = PLAYER_COLORS_HEX[idx]
     swatch.setStyleSheet(f"background-color: {color}; border: 1px solid #666666;")
     return swatch
+
+
+class _WrappingColumns(QWidget):
+    """Columns side by side that fill the width; when they do not fit, they wrap onto more
+    rows (no horizontal scrolling)."""
+
+    def __init__(self, spacing: int = 8, parent=None):
+        super().__init__(parent)
+        self._columns = []
+        self._per_row = None
+        self._grid = QGridLayout(self)
+        self._grid.setContentsMargins(0, 0, 0, 0)
+        self._grid.setSpacing(spacing)
+        self._grid.setAlignment(Qt.AlignmentFlag.AlignTop)
+
+    def add_column(self, widget, min_width: int) -> None:
+        widget.setMinimumWidth(min_width)
+        widget.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Maximum)
+        self._columns.append(widget)
+        self._relayout(force=True)
+
+    def _fit(self, width: int) -> int:
+        spacing = self._grid.horizontalSpacing()
+        per_row, used = 0, 0
+        for widget in self._columns:
+            need = widget.minimumWidth() + (spacing if per_row else 0)
+            if per_row and used + need > width:
+                break
+            per_row += 1
+            used += need
+        return max(1, per_row)
+
+    def _relayout(self, force: bool = False) -> None:
+        per_row = self._fit(max(1, self.width()))
+        if not force and per_row == self._per_row:
+            return
+        self._per_row = per_row
+        for widget in self._columns:
+            self._grid.removeWidget(widget)
+        for c in range(self._grid.columnCount()):
+            self._grid.setColumnStretch(c, 0)
+        for i, widget in enumerate(self._columns):
+            self._grid.addWidget(widget, i // per_row, i % per_row, Qt.AlignmentFlag.AlignTop)
+        for c in range(per_row):
+            self._grid.setColumnStretch(c, 1)
+
+    def minimumSizeHint(self):
+        hint = super().minimumSizeHint()
+        widest = max((w.minimumWidth() for w in self._columns), default=0)
+        return hint.__class__(widest, hint.height())
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self._relayout()
 
 
 def create_player_color_name_row(color_index: int, name: str) -> QWidget:
@@ -482,7 +562,7 @@ def set_status_player_money_display(swatch: QLabel, text: QLabel, color_index: i
     color = PLAYER_COLORS_HEX[idx]
     swatch.setStyleSheet(f"background-color: {color}; border: 1px solid #666666;")
     if name:
-        full = f"{name}: ${money}"
+        full = f"{name}: ${fmt_money(money)}"
         text.setMinimumWidth(min(text.fontMetrics().horizontalAdvance(full) + 4, text.maximumWidth()))
         _elide_status_label(text, full)
         swatch.setVisible(True)
@@ -513,9 +593,8 @@ class GovernmentChamberWidget(QWidget):
         self.on_lobby_leader = on_lobby_leader
         self._seat_rects = []
         self._leader_rect = None
-        self.setMinimumSize(480, 360)
-        self.setFixedHeight(360)
-        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        self.setMinimumSize(420, 300)
+        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
         self.setMouseTracking(True)
         self.setAutoFillBackground(True)
         p = self.palette()
@@ -533,17 +612,19 @@ class GovernmentChamberWidget(QWidget):
     def _compute_layout(self):
         """Compute seat positions on an inverted semicircle (∪-shaped arc opening upward). 5 rows of 10 seats, no overlap. Leader centered at bottom."""
         import math
-        w, h = max(520, self.width()), max(360, self.height())
-        cx = w // 2
-        leader_y = h - 35
+        w, h = max(1, self.width()), max(1, self.height())
+        cx = w / 2.0
+        # Scaled to fill the widget: the design is 300 x 190 units (back row radius 120).
+        scale = max(1.0, min((w - 40) / 280.0, (h - 30) / 190.0))
         self._seat_rects = []
         self._leader_rect = None
-        seat_size = 10
-        leader_size = 40
-        # Arc center at bottom; seats on arcs bulging upward (∪ shape)
-        arc_center_y = h - 50
-        # 5 rows with radii 120, 100, 80, 60, 40 (back to front) - 20px vertical spacing at center
-        radii = [120, 100, 80, 60, 40]
+        seat_size = 10 * scale
+        leader_size = 40 * scale
+        # Arc center near the bottom; seats on arcs bulging upward (∪ shape)
+        arc_center_y = h - 15 - 35 * scale
+        leader_y = arc_center_y + 15 * scale
+        # 5 rows, back to front, 20 units apart
+        radii = [r * scale for r in (120, 100, 80, 60, 40)]
         for row in range(self.NUM_ROWS):
             r = radii[row]
             for col in range(self.SEATS_PER_ROW):
@@ -558,9 +639,12 @@ class GovernmentChamberWidget(QWidget):
         )
 
     def _color_for_allegiance(self, allegiance_player_id):
-        """Player color or light grey for no allegiance."""
-        if allegiance_player_id is None:
+        """Player color, the anti-transit party's color, or light grey for hidden seats."""
+        from government import ANTI_TRANSIT_PARTY_ID, UNAFFILIATED_SEAT
+        if allegiance_player_id is None or allegiance_player_id == UNAFFILIATED_SEAT:
             return NO_ALLEGIANCE_COLOR
+        if allegiance_player_id == ANTI_TRANSIT_PARTY_ID:
+            return ANTI_TRANSIT_PARTY_COLOR
         idx = self.player_color_by_id.get(allegiance_player_id, allegiance_player_id)
         idx = max(0, int(idx)) % len(PLAYER_COLORS)
         return PLAYER_COLORS[idx]
@@ -626,9 +710,17 @@ class GovernmentChamberWidget(QWidget):
         if self.seats_with_allegiance and seat_idx < len(self.seats_with_allegiance):
             allegiance, influence, _ = self.seats_with_allegiance[seat_idx]
             influence_str = f"  Influence: {influence:.2f}"
-            if allegiance is not None and allegiance < len(self.player_names):
+            from government import ANTI_TRANSIT_PARTY_ID, UNAFFILIATED_SEAT
+            if allegiance == UNAFFILIATED_SEAT:
+                allegiance_str = "Unaffiliated (until the next election)"
+            elif allegiance == ANTI_TRANSIT_PARTY_ID:
+                from game_presets import ANTI_TRANSIT_PARTY_NAME
+                allegiance_str = ANTI_TRANSIT_PARTY_NAME
+            elif allegiance is None:
+                allegiance_str = "Hidden (lobbied)"
+            elif allegiance < len(self.player_names):
                 allegiance_str = self.player_names[allegiance]
-            elif allegiance is not None:
+            else:
                 allegiance_str = f"Player {allegiance}"
         info_action = menu.addAction(f"Allegiance: {allegiance_str}{influence_str}")
         info_action.setEnabled(False)
@@ -734,8 +826,34 @@ class MainWindow(QMainWindow):
         self.SetupGameTab()
 
     def closeEvent(self, event):
+        # The window's close button (a close from the window system, not from code) asks first;
+        # "Yes" stops the client outright, background threads and all.
+        if event.spontaneous():
+            if not self._confirm_stop():
+                event.ignore()
+                return
+            self._stop_client()
+            return
         self._cleanup_network()
         super().closeEvent(event)
+
+    def _confirm_stop(self) -> bool:
+        """Ask before stopping: True when the player answers Yes."""
+        reply = QMessageBox.question(
+            self, "Stop", "Are you sure you want to stop?",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        return reply == QMessageBox.StandardButton.Yes
+
+    def _stop_client(self) -> None:
+        """Disconnect from any server and end this client's process immediately."""
+        try:
+            self._cleanup_network()
+        except Exception:
+            logger.debug("network cleanup before stopping failed", exc_info=True)
+        import os
+        os._exit(0)
 
     def _refresh_screen_geometry(self):
         """Track available screen area and cap maximum window size."""
@@ -1328,7 +1446,7 @@ class MainWindow(QMainWindow):
                 QMessageBox.StandardButton.No
             )
             if reply == QMessageBox.StandardButton.Yes:
-                result = self.operations.merge_players(effective, other)
+                result = self.operations.submit_move(effective, 'merge', target=other)
                 if result.get('success'):
                     self.add_message(f"You merged with {result['target_name']}. All their assets are now yours.")
                     QMessageBox.information(self, "Merger Complete", f"You have merged with {result['target_name']}. All their assets are now yours.")
@@ -1341,7 +1459,7 @@ class MainWindow(QMainWindow):
             )
             if ok and name:
                 other = next(p for p in targets if label(p) == name)
-                result = self.operations.merge_players(effective, other)
+                result = self.operations.submit_move(effective, 'merge', target=other)
                 if result.get('success'):
                     self.add_message(f"You merged with {result['target_name']}. All their assets are now yours.")
                     QMessageBox.information(self, "Merger Complete", f"You have merged with {result['target_name']}. All their assets are now yours.")
@@ -1349,6 +1467,7 @@ class MainWindow(QMainWindow):
     
     def on_new_game_clicked(self):
         """Handle New Game menu action - reset to game setup screen"""
+        self._winner_announced = False
         if self.operations is not None:
             reply = QMessageBox.question(
                 self,
@@ -1588,7 +1707,7 @@ class MainWindow(QMainWindow):
         human_count_layout = QHBoxLayout()
         human_count_layout.addWidget(QLabel("Number of human players:"))
         self.human_count_spin = QSpinBox()
-        self.human_count_spin.setMinimum(1)
+        self.human_count_spin.setMinimum(0)   # 0: an all-AI game to watch
         self.human_count_spin.setMaximum(8)
         self.human_count_spin.setValue(1)
         human_count_layout.addWidget(self.human_count_spin)
@@ -1608,7 +1727,8 @@ class MainWindow(QMainWindow):
         set_all_difficulty_layout.addWidget(QLabel("Set all AI difficulty:"))
         self.set_all_ai_difficulty_combo = QComboBox()
         self.set_all_ai_difficulty_combo.addItems(["Easy", "Medium", "Hard"])
-        self.set_all_ai_difficulty_combo.setCurrentIndex(2)  # Hard
+        from game_presets import AI_DEFAULT_DIFFICULTY
+        self.set_all_ai_difficulty_combo.setCurrentText(AI_DEFAULT_DIFFICULTY.capitalize())  # Easy
         self.set_all_ai_difficulty_combo.setToolTip(
             "Applies to every AI player below and sets the default for random AI spawns."
         )
@@ -1816,6 +1936,38 @@ class MainWindow(QMainWindow):
         inflation_layout.addWidget(self.inflation_rate_spin)
         inflation_layout.addWidget(QLabel("(1.0 = default, 0.5 = half, 2.0 = double)"))
         game_settings_layout.addLayout(inflation_layout)
+        self.endless_game_checkbox = QCheckBox("No end year (keep playing after the last year)")
+        self.endless_game_checkbox.setChecked(False)
+        self.endless_game_checkbox.setToolTip(
+            "Off: the game ends after its last year (2050) and the company with the most wealth wins.\n"
+            "On: play goes on for ever; after the last year the population, and with it the riders, "
+            "falls a little every year.")
+        game_settings_layout.addWidget(self.endless_game_checkbox)
+        from game_presets import LOBBY_DEFAULT_COST, LOBBY_DEFAULT_HIGH_CHANCE, LOBBY_MAX_CHANCE
+        lobby_cost_layout = QHBoxLayout()
+        lobby_cost_layout.addWidget(QLabel("Lobby cost (1830 dollars, rises with inflation): $"))
+        self.lobby_cost_spin = QSpinBox()
+        self.lobby_cost_spin.setRange(500, 100000)
+        self.lobby_cost_spin.setSingleStep(500)
+        self.lobby_cost_spin.setValue(LOBBY_DEFAULT_COST)
+        self.lobby_cost_spin.setToolTip(
+            "What a lobby for a Congress seat costs for the chance below; the lobby dialogs start at it.\n"
+            "Lobbies for bigger things (the tiebreaker, permanent tax changes) cost more in proportion.")
+        lobby_cost_layout.addWidget(self.lobby_cost_spin)
+        lobby_cost_layout.addStretch()
+        game_settings_layout.addLayout(lobby_cost_layout)
+        lobby_chance_layout = QHBoxLayout()
+        lobby_chance_layout.addWidget(QLabel("Chance a lobby paying that cost succeeds: "))
+        self.lobby_high_chance_spin = QSpinBox()
+        self.lobby_high_chance_spin.setRange(30, int(LOBBY_MAX_CHANCE * 100))
+        self.lobby_high_chance_spin.setSuffix(" %")
+        self.lobby_high_chance_spin.setValue(int(round(LOBBY_DEFAULT_HIGH_CHANCE * 100)))
+        self.lobby_high_chance_spin.setToolTip(
+            "Paying less gives a smaller chance (down to 20%); paying up to twice the cost raises it "
+            f"to at most {int(LOBBY_MAX_CHANCE * 100)}%.")
+        lobby_chance_layout.addWidget(self.lobby_high_chance_spin)
+        lobby_chance_layout.addStretch()
+        game_settings_layout.addLayout(lobby_chance_layout)
         settings_tabs.addTab(_wrap_settings_tab_scroll(game_settings_tab), "Game")
         game_tab_index = settings_tabs.indexOf(game_settings_tab)
         if game_tab_index > 0:
@@ -1938,8 +2090,8 @@ class MainWindow(QMainWindow):
                 focus_layout.addWidget(QLabel("Difficulty:"))
                 diff_combo = QComboBox()
                 diff_combo.addItems(difficulty_items)
-                diff_val = saved_difficulty_by_ai_index[ai_index] if ai_index < len(saved_difficulty_by_ai_index) else (self.set_all_ai_difficulty_combo.currentText() if hasattr(self, 'set_all_ai_difficulty_combo') else "Hard")
-                diff_idx = difficulty_items.index(diff_val) if diff_val in difficulty_items else 1
+                diff_val = saved_difficulty_by_ai_index[ai_index] if ai_index < len(saved_difficulty_by_ai_index) else (self.set_all_ai_difficulty_combo.currentText() if hasattr(self, 'set_all_ai_difficulty_combo') else "Easy")
+                diff_idx = difficulty_items.index(diff_val) if diff_val in difficulty_items else 0
                 diff_combo.setCurrentIndex(diff_idx)
                 diff_combo.setToolTip("Hard = construction/marketplace discounts, lobby bonus. Easy = penalties.")
                 focus_layout.addWidget(diff_combo)
@@ -1965,7 +2117,7 @@ class MainWindow(QMainWindow):
     
     def _on_set_all_ai_difficulty_changed(self):
         """Apply selected difficulty to all AI combos instantly."""
-        level = self.set_all_ai_difficulty_combo.currentText() if hasattr(self, 'set_all_ai_difficulty_combo') else "Hard"
+        level = self.set_all_ai_difficulty_combo.currentText() if hasattr(self, 'set_all_ai_difficulty_combo') else "Easy"
         for combo in getattr(self, 'ai_difficulty_combos', []):
             if combo is not None:
                 idx = combo.findText(level)
@@ -2027,7 +2179,7 @@ class MainWindow(QMainWindow):
                 if focus_val:
                     ai_focus_per_player[i] = focus_val
             if i < len(getattr(self, 'ai_difficulty_combos', [])) and self.ai_difficulty_combos[i]:
-                diff_val = ai_difficulty_map.get(self.ai_difficulty_combos[i].currentText(), "hard")
+                diff_val = ai_difficulty_map.get(self.ai_difficulty_combos[i].currentText(), "easy")
                 ai_difficulty_per_player[i] = diff_val
         ai_watch_enabled = ai_count > 0 and getattr(self, 'ai_watch_checkbox', None) and self.ai_watch_checkbox.isChecked()
         ai_debug_notifications_enabled = (
@@ -2035,6 +2187,10 @@ class MainWindow(QMainWindow):
             or self.ai_debug_notifications_checkbox.isChecked()
         )
         random_ai_spawn_enabled = getattr(self, 'random_ai_spawn_checkbox', None) and self.random_ai_spawn_checkbox.isChecked()
+        endless_game = bool(getattr(self, 'endless_game_checkbox', None) and self.endless_game_checkbox.isChecked())
+        lobby_cost = self.lobby_cost_spin.value() if hasattr(self, 'lobby_cost_spin') else None
+        lobby_high_chance = (self.lobby_high_chance_spin.value() / 100.0
+                             if hasattr(self, 'lobby_high_chance_spin') else None)
         random_ai_spawn_interval = self.random_ai_spawn_interval_spin.value() if hasattr(self, 'random_ai_spawn_interval_spin') else 30
         merge_enabled = getattr(self, 'merge_enabled_checkbox', None) and self.merge_enabled_checkbox.isChecked()
         merge_ai_ai_enabled = getattr(self, 'merge_ai_ai_checkbox', None) and self.merge_ai_ai_checkbox.isChecked()
@@ -2064,6 +2220,9 @@ class MainWindow(QMainWindow):
             ai_debug_notifications_enabled=ai_debug_notifications_enabled,
             random_ai_spawn_enabled=random_ai_spawn_enabled,
             random_ai_spawn_interval_years=random_ai_spawn_interval,
+            endless_game=endless_game,
+            lobby_cost=lobby_cost,
+            lobby_high_chance=lobby_high_chance,
             merge_enabled=merge_enabled,
             merge_ai_ai_enabled=merge_ai_ai_enabled,
             merge_ai_human_enabled=merge_ai_human_enabled,
@@ -2087,7 +2246,7 @@ class MainWindow(QMainWindow):
         self.get_player_info_button.clicked.connect(self.on_player_info_button_clicked)
         self.info_layout.addWidget(self.get_player_info_button)
 
-    def new_game_operations_kwargs(self, map_width: int = 100, map_height: int = 100, starting_money: int = 50000, worker_replenishment_rate: float = 1.0, natural_disaster_frequency: float = 1.0, marketplace_years_visible: int = None, line_build_speed_multiplier: float = None, construction_cost_multiplier: float = None, marketplace_bulk_discount_percent: float = None, marketplace_bulk_discount_threshold: int = None, marketplace_railcars_per_player_factor: float = None, ai_player_indices: list[int] = None, ai_focus_per_player: dict = None, ai_difficulty_per_player: dict = None, ai_debug_notifications_enabled: bool = True, random_ai_spawn_enabled: bool = True, random_ai_spawn_interval_years: int = 30, merge_enabled: bool = True, merge_ai_ai_enabled: bool = True, merge_ai_human_enabled: bool = True, merge_human_human_enabled: bool = True, inflation_rate: float = 1.0, default_ai_difficulty_for_spawns: str = None, ai_min_population: int = 100, ai_route_candidate_count: int = 6, merge_ai_healthy_profit_threshold_pct: float = 25.0, merge_ai_reject_chance_pct: float = 90.0, merge_ai_min_turns_to_live_for_accept: int = 10, merge_ai_min_years_before_consider: int = None, merge_ai_auto_fail_first_n_years: int = None, war_start_chance_per_year: float = None, war_end_chance_per_year: float = None, war_worker_draft_chance_per_year: float = None, war_new_worker_cost_multiplier: float = None, ai_specialty_per_player: dict = None) -> dict:
+    def new_game_operations_kwargs(self, map_width: int = 100, map_height: int = 100, starting_money: int = STARTING_MONEY, worker_replenishment_rate: float = 1.0, natural_disaster_frequency: float = 1.0, marketplace_years_visible: int = None, line_build_speed_multiplier: float = None, construction_cost_multiplier: float = None, marketplace_bulk_discount_percent: float = None, marketplace_bulk_discount_threshold: int = None, marketplace_railcars_per_player_factor: float = None, ai_player_indices: list[int] = None, ai_focus_per_player: dict = None, ai_difficulty_per_player: dict = None, ai_debug_notifications_enabled: bool = True, random_ai_spawn_enabled: bool = True, random_ai_spawn_interval_years: int = 30, merge_enabled: bool = True, merge_ai_ai_enabled: bool = True, merge_ai_human_enabled: bool = True, merge_human_human_enabled: bool = True, inflation_rate: float = 1.0, default_ai_difficulty_for_spawns: str = None, ai_min_population: int = 100, ai_route_candidate_count: int = 6, merge_ai_healthy_profit_threshold_pct: float = 25.0, merge_ai_reject_chance_pct: float = 90.0, merge_ai_min_turns_to_live_for_accept: int = 10, merge_ai_min_years_before_consider: int = None, merge_ai_auto_fail_first_n_years: int = None, war_start_chance_per_year: float = None, war_end_chance_per_year: float = None, war_worker_draft_chance_per_year: float = None, war_new_worker_cost_multiplier: float = None, ai_specialty_per_player: dict = None, endless_game: bool = False, lobby_cost: int = None, lobby_high_chance: float = None) -> dict:
         """Operations keyword arguments for a new game (map and ruleset come from the setup tabs)."""
         # Map selection from dynamic preset discovery (map type combo)
         combo_index = self.map_type_combo.currentIndex()
@@ -2103,7 +2262,7 @@ class MainWindow(QMainWindow):
         default_diff = default_ai_difficulty_for_spawns
         if default_diff is None and hasattr(self, 'set_all_ai_difficulty_combo'):
             t = self.set_all_ai_difficulty_combo.currentText()
-            default_diff = {'Easy': 'easy', 'Medium': 'medium', 'Hard': 'hard'}.get(t, 'hard')
+            default_diff = {'Easy': 'easy', 'Medium': 'medium', 'Hard': 'hard'}.get(t, 'easy')
         from ruleset_loader import get_active_ruleset
         ruleset_name = (
             self.game_ruleset_combo.currentText()
@@ -2127,12 +2286,15 @@ class MainWindow(QMainWindow):
             ai_difficulty_per_player=ai_difficulty_per_player or {},
             random_ai_spawn_enabled=random_ai_spawn_enabled,
             random_ai_spawn_interval_years=random_ai_spawn_interval_years,
+            endless_game=bool(endless_game),
+            lobby_cost=lobby_cost,
+            lobby_high_chance=lobby_high_chance,
             merge_enabled=merge_enabled,
             merge_ai_ai_enabled=merge_ai_ai_enabled,
             merge_ai_human_enabled=merge_ai_human_enabled,
             merge_human_human_enabled=merge_human_human_enabled,
             inflation_rate=inflation_rate,
-            default_ai_difficulty_for_spawns=default_diff or 'hard',
+            default_ai_difficulty_for_spawns=default_diff or 'easy',
             ai_min_population=ai_min_population,
             ai_route_candidate_count=ai_route_candidate_count,
             merge_ai_healthy_profit_threshold_pct=merge_ai_healthy_profit_threshold_pct,
@@ -2150,7 +2312,8 @@ class MainWindow(QMainWindow):
 
     def start_game_with_players(self, player_names: list[str], ai_watch_enabled: bool = False, **settings):
         ops_kwargs = self.new_game_operations_kwargs(**settings)
-        self.operations = Operations(player_names, **ops_kwargs)
+        # Road/AI caches are warmed by the background AI thread, not while the window waits.
+        self.operations = Operations(player_names, defer_cache_warming=True, **ops_kwargs)
         inflation_rate = ops_kwargs['inflation_rate']
         from inflation_utils import set_inflation_rate_multiplier
         set_inflation_rate_multiplier(inflation_rate)
@@ -2176,8 +2339,60 @@ class MainWindow(QMainWindow):
             pass
         self._setup_game_tabs(initial_player_index=0)
         self.add_message(f"Game started. Players: {players_str}.")
+        picked = [self._prompt_starting_vehicles(_p) for _p in self.operations.get_players()
+                  if not getattr(_p, 'is_ai', False)]
+        if any(picked):
+            self.refresh_all_displays()
         QTimer.singleShot(100, self._start_background_ai_in_year_turns)
         QTimer.singleShot(150, self._maybe_auto_advance_year_if_ai)
+
+    def _prompt_starting_vehicles(self, player):
+        """Before play starts, ``player`` picks its starting vehicles from the first year's list
+        (the choose_starting_vehicles move). Cancel keeps the default starting trains. True when
+        the player picked."""
+        ops = self.operations
+        try:
+            if ops is None or not ops.starting_vehicles_choosable(player):
+                return False
+            options = ops.starting_vehicle_options()
+        except Exception:
+            return False
+        if not options:
+            return False
+        from PyQt6.QtWidgets import QDialogButtonBox
+        from game_presets import STARTING_TRAINSETS
+        dialog = QDialog(self)
+        dialog.setWindowTitle(f"Starting vehicles: {ops.get_player_name(player)}")
+        layout = QVBoxLayout(dialog)
+        layout.addWidget(QLabel(
+            f"{ops.get_player_name(player)}, pick your {int(STARTING_TRAINSETS)} starting vehicles.\n"
+            "Trains run on rail lines, buses on bus lines and ferries on ferry lines."))
+        boxes = []
+        default = next((i for i, o in enumerate(options) if o['kind'] == 'trainset' and o.get('pulls_cars')), 0)
+        for n in range(int(STARTING_TRAINSETS)):
+            box = QComboBox(dialog)
+            for option in options:
+                box.addItem(option['text'], option['key'])
+            box.setCurrentIndex(default)
+            layout.addWidget(QLabel(f"Vehicle {n + 1}:"))
+            layout.addWidget(box)
+            boxes.append(box)
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
+        buttons.accepted.connect(dialog.accept)
+        buttons.rejected.connect(dialog.reject)
+        layout.addWidget(buttons)
+        if dialog.exec() != QDialog.DialogCode.Accepted:
+            self.add_message(f"{ops.get_player_name(player)} keeps the default starting trains.")
+            return False
+        choices = [box.currentData() for box in boxes]
+        try:
+            result = ops.submit_move(player, 'choose_starting_vehicles', choices=choices)
+            message = result.get('message') if isinstance(result, dict) else None
+            self.add_message(f"{ops.get_player_name(player)}: {message or 'starting vehicles picked'}.")
+            return True
+        except Exception as exc:
+            QMessageBox.warning(self, "Starting vehicles", str(exc))
+            return False
 
     def _is_current_player_ai(self) -> bool:
         """True if current player is AI and not eliminated."""
@@ -2189,6 +2404,8 @@ class MainWindow(QMainWindow):
     def _maybe_auto_advance_year_if_ai(self):
         """All-AI games: run in-year turns in background, then end the year when every AI is done."""
         if not self.operations or self.is_network_mode or getattr(self, '_advance_year_in_progress', False):
+            return
+        if self.operations.is_game_over():
             return
         active = self.operations.get_active_players()
         if not active:
@@ -2235,6 +2452,10 @@ class MainWindow(QMainWindow):
             QTimer.singleShot(0, self._try_complete_year_end)
 
     def _on_background_ai_in_year_turns_finished(self, ai_results_list, ai_build_failures):
+        # Every AI has finished: line pop-ups show the current figures again.
+        self._line_popup_snapshot = None
+        # (Shortly after: the worker thread reports itself running until its run() returns.)
+        QTimer.singleShot(300, self._refresh_after_ai_turns)
         if ai_build_failures:
             self._show_ai_build_failure_popup(ai_build_failures)
         if ai_results_list and hasattr(self, 'ai_watch_text') and self.ai_watch_text:
@@ -2306,11 +2527,50 @@ class MainWindow(QMainWindow):
         ):
             QTimer.singleShot(0, self._try_complete_year_end)
 
+    def _announce_winner_if_any(self) -> None:
+        """Once one company is the last left standing, say so (once) and stop the years."""
+        if not self.operations or not hasattr(self.operations, 'check_last_survivor_winner'):
+            return
+        winner = self.operations.check_last_survivor_winner()
+        if winner is None or getattr(self, '_winner_announced', False):
+            return
+        self._winner_announced = True
+        name = self.operations.get_player_name(winner)
+        if getattr(self.operations.game, 'ended_at_end_year', False):
+            standings = sorted(self.operations.get_active_players(),
+                               key=lambda p: int(self.operations.game.company_wealth(p)), reverse=True)
+            lines = "\n".join(f"{i + 1}. {self.operations.get_player_name(p)}: "
+                              f"${fmt_money(self.operations.game.company_wealth(p))}"
+                              for i, p in enumerate(standings))
+            self.add_message(f"The last year is over. {name} wins with the most wealth.")
+            QMessageBox.information(
+                self, "The Game Is Over",
+                f"The game's last year ({self.operations.get_timeline_end_year()}) is over.\n\n"
+                f"{name} wins with the most wealth (cash less loans owed):\n\n{lines}\n\n"
+                f"(To play on past the last year, start a game with \"No end year\" ticked.)",
+            )
+            self._update_end_year_button_state()
+            return
+        self.add_message(f"{name} wins: the last company standing.")
+        QMessageBox.information(
+            self, "We Have a Winner",
+            f"{name} is the last company still in business and wins the game.\n\n"
+            f"Every rival has gone bankrupt. The game is over.",
+        )
+        self._update_end_year_button_state()
+
     def _update_end_year_button_state(self):
         enabled = not getattr(self, '_advance_year_in_progress', False) and not any(
             self.operations and self.operations.human_ready_for_year_end(p)
             for p in self._humans_to_mark_ready_on_end_year()
         )
+        if self.operations and getattr(self.operations, 'is_game_over', None) and self.operations.is_game_over():
+            enabled = False  # someone has won
+        spectating = self._is_spectating()
+        if spectating:
+            enabled = False  # out of the game: the remaining companies end the year
+        if self.status_end_year_btn:
+            self.status_end_year_btn.setToolTip(self.SPECTATOR_MESSAGE if spectating else "")
         if getattr(self, 'advance_year_action', None) is not None and self.operations:
             self.advance_year_action.setEnabled(enabled)
         if self.status_end_year_btn:
@@ -2341,6 +2601,8 @@ class MainWindow(QMainWindow):
         """Run advance_year_complete once every active player has finished the year."""
         if not self.operations or getattr(self, '_advance_year_in_progress', False):
             return
+        if self.operations.is_game_over():
+            return   # (someone has won, or the last year is over)
         if not self.operations.all_players_completed_year_actions():
             return
         if self._all_active_players_are_ai():
@@ -2353,7 +2615,7 @@ class MainWindow(QMainWindow):
             return
         self._launch_advance_year_thread()
 
-    def start_networked_game(self, game, assigned_player_id: int, network_client, network_thread, network_session_id: str, all_players_info: list, ai_watch_enabled: bool = False):
+    def start_networked_game(self, game, assigned_player_id: int, network_client, network_thread, network_session_id: str, all_players_info: list, ai_watch_enabled: bool = False, rejoined: bool = False):
         """Start game UI with server-provided game state. Used when joining/creating a networked game."""
         while self.tabs.count() > 0:
             self.tabs.removeTab(0)
@@ -2393,20 +2655,67 @@ class MainWindow(QMainWindow):
                 network_client.end_year_status.connect(self._on_network_end_year_status)
             if hasattr(network_client, 'chat_received'):
                 network_client.chat_received.connect(lambda d: self.add_message(f"{d.get('sender', '?')}: {d.get('message', '')}"))
+            # A dropped connection reconnects by itself and the server gives this player their
+            # company back (it sends game_created again).
+            network_client.disconnected.connect(self._on_network_connection_lost)
+            network_client.game_created.connect(self._on_network_rejoined)
         self._setup_game_tabs(initial_player_index=assigned_player_id)
         if all_players_info:
             players_list = "\n".join([f"  - {p['player_name']} (Player {p['player_id'] + 1})" for p in all_players_info])
             player_name = game.get_players()[assigned_player_id].get_name()
-            QMessageBox.information(self, "Network Game Started",
-                f"Welcome {player_name}!\n\n"
-                f"Session ID: {network_session_id}\n\n"
-                f"Connected Players:\n{players_list}\n\n"
-                f"You are controlling: {player_name}")
+            if rejoined:
+                QMessageBox.information(self, "Rejoined Game",
+                    f"Welcome back! You are again in control of {player_name}.\n\n"
+                    f"Session ID: {network_session_id}\n\n"
+                    f"Connected Players:\n{players_list}")
+            else:
+                QMessageBox.information(self, "Network Game Started",
+                    f"Welcome {player_name}!\n\n"
+                    f"Session ID: {network_session_id}\n\n"
+                    f"Connected Players:\n{players_list}\n\n"
+                    f"You are controlling: {player_name}")
+        if not rejoined and 0 <= assigned_player_id < len(game.get_players()):
+            self._prompt_starting_vehicles(game.get_players()[assigned_player_id])
+
+    def _on_network_connection_lost(self):
+        """The connection dropped; the client keeps reconnecting and the server keeps our seat."""
+        if not getattr(self, 'is_network_mode', False) or self.network_client is None:
+            return
+        self.add_message("Connection to the server lost. Reconnecting...")
+        if self.status_end_year_btn is not None:
+            self.status_end_year_btn.setEnabled(False)
+
+    def _on_network_rejoined(self, data):
+        """The server put us back in our game after a reconnect: take its current state."""
+        if data.get('session_id') != self.network_session_id or self.operations is None:
+            return
+        if data.get('player_id') != self.assigned_player_id:
+            self.add_message("Reconnected, but the server gave this window a different company; "
+                             "restart the game window to play it.")
+            return
+        game = self.network_client.deserialize_game_state(data.get('game_state') or {})
+        if game is None:
+            return
+        self._adopt_network_game(game)
+        self._sync_missing_competitor_tabs_from_operations()
+        self.refresh_all_displays()
+        self._update_end_year_button_state()
+        name = game.get_players()[self.assigned_player_id].get_name()
+        self.add_message(f"Reconnected to the server. You are still playing {name}.")
 
     def _on_network_game_state_received(self, data):
-        """Handle game state update from server."""
+        """Handle game state update from server. While an action this client sent is still
+        unanswered, a broadcast made before it would undo it on screen: it is held, and the
+        newest held one is adopted once the answer arrives."""
+        action_result = data.get('action_result', {}) or {}
+        client = self.network_client
+        if client is not None and hasattr(client, 'note_action_answered'):
+            client.note_action_answered(action_result)
+            if client.has_unanswered_actions():
+                self._held_network_state = data
+                return
+        self._held_network_state = None
         game_state = data.get('game_state', {})
-        action_result = data.get('action_result', {})
         game = self.network_client.deserialize_game_state(game_state)
         if game is not None and self.operations:
             self._adopt_network_game(game)
@@ -2440,8 +2749,11 @@ class MainWindow(QMainWindow):
         QMessageBox.warning(self, "Network Error", message)
 
     def _on_network_player_joined(self, data):
-        """Handle player joining."""
+        """Handle player joining (or coming back to their company)."""
         player_name = data.get('player_name')
+        if data.get('rejoined'):
+            self.add_message(f"{player_name} rejoined the game.")
+            return
         QMessageBox.information(self, "Player Joined", f"{player_name} joined the game.")
 
     def _on_network_player_left(self, data):
@@ -2506,8 +2818,73 @@ class MainWindow(QMainWindow):
             if self.statusBar():
                 self.statusBar().showMessage(status_msg, 3000)
 
+    SPECTATOR_MESSAGE = "Your company is out of the game: you can watch, but not act."
+
+    def _is_spectating(self) -> bool:
+        """True when this window has no living company to play: a network client whose company
+        has lost, or a local game whose human players have all lost."""
+        ops = getattr(self, 'operations', None)
+        if ops is None:
+            return False
+        try:
+            players = list(ops.get_players())
+            if getattr(self, 'is_network_mode', False) and hasattr(self, 'assigned_player_id'):
+                pid = self.assigned_player_id
+                return 0 <= pid < len(players) and ops.is_player_eliminated(players[pid])
+            humans = [p for p in players if not getattr(p, 'is_ai', False)]
+            # (An all-AI game has nobody who lost: whoever watches it may still adjust it.)
+            return bool(humans) and all(ops.is_player_eliminated(p) for p in humans)
+        except Exception:
+            return False
+
+    def _spectator_block_reason(self, args, kwargs):
+        """Why a game-changing call from this window is refused (None when allowed)."""
+        if self._is_spectating():
+            return self.SPECTATOR_MESSAGE
+        from network_rpc import lines_in_call, players_in_call
+        acting = players_in_call(args, kwargs)
+        if acting:
+            if getattr(acting[0], 'is_eliminated', False):
+                return f"{acting[0].get_name()} is out of the game and can no longer act."
+            return None
+        for line in lines_in_call(args, kwargs):
+            owner = getattr(line, 'owner', None)
+            if owner is not None and getattr(owner, 'is_eliminated', False):
+                return f"{line.name} belongs to a company that is out of the game."
+        return None
+
+    def _install_spectator_gate(self, operations) -> None:
+        """Companies that have lost (humans included) keep watching but cannot change the game:
+        every game-changing Operations call made from this window (the UI thread, outside the
+        year end) is refused for them. AI turns and the year end run on worker threads and are
+        not affected."""
+        import threading
+        from network_rpc import NETWORK_OPERATIONS
+        if operations is None or getattr(operations, '_spectator_gate_installed', False):
+            return
+        window = self
+
+        def gate(name, method):
+            def call(*args, **kwargs):
+                if (threading.current_thread() is threading.main_thread()
+                        and not getattr(window, '_advance_year_in_progress', False)):
+                    reason = window._spectator_block_reason(args, kwargs)
+                    if reason:
+                        raise ValueError(reason)
+                return method(*args, **kwargs)
+            call.__name__ = name
+            call.__wrapped__ = method
+            return call
+
+        for name in NETWORK_OPERATIONS:
+            method = getattr(operations, name, None)
+            if callable(method):
+                setattr(operations, name, gate(name, method))
+        operations._spectator_gate_installed = True
+
     def _setup_game_tabs(self, initial_player_index: int = 0):
         """Shared setup for game tabs - used by both local and networked play."""
+        self._install_spectator_gate(self.operations)
         players = self.operations.get_players()
         self.current_player_index = initial_player_index
         self._game_messages = []
@@ -2541,12 +2918,16 @@ class MainWindow(QMainWindow):
             other_container = QTabWidget()
             for pid in other_player_ids:
                 other_player = next((p for p in players if self.operations.get_player_id(p) == pid), None)
-                if other_player:
+                # (Companies that have gone bankrupt get no tab: e.g. in a loaded game.)
+                if other_player and not self.operations.is_player_eliminated(other_player):
                     other_tabs = self._create_player_tabs(other_player, for_other_player=True)
                     sub_idx = other_container.addTab(other_tabs, other_player.get_name())
                     other_container.setTabIcon(sub_idx, player_color_icon(self.operations.get_player_color_index(other_player)))
-            self._other_players_container = other_container
-            self.tabs.addTab(other_container, "Other Players")
+            if other_container.count():
+                self._other_players_container = other_container
+                self.tabs.addTab(other_container, "Other Players")
+            else:
+                self._other_players_container = None
         else:
             self._other_players_container = None
         if getattr(self, 'ai_watch_enabled', False) and any(getattr(p, 'is_ai', False) for p in players):
@@ -2653,6 +3034,7 @@ class MainWindow(QMainWindow):
                 self._game_session_update_refs_for_player(opids[inner_idx])
         else:
             self._game_session_update_refs_for_player(our_player_id)
+        self._refresh_finance_if_showing()
 
     def _on_game_session_other_subtab_changed(self, inner_idx):
         if self.tabs.currentIndex() != 1 or getattr(self, '_other_players_container', None) is None:
@@ -2666,6 +3048,7 @@ class MainWindow(QMainWindow):
         other_player = next((p for p in players_live if self.operations.get_player_id(p) == opids[inner_idx]), None)
         if other_player and hasattr(self, 'DisplayLinesControls'):
             self.DisplayLinesControls(other_player)
+        self._refresh_finance_if_showing()
 
     def _register_midgame_other_player_ui(self, new_player):
         """Add Other Players sub-tabs for a competitor created after session start (e.g. random AI spawn)."""
@@ -2707,13 +3090,56 @@ class MainWindow(QMainWindow):
         self._apply_view_tab_visibility()
         self._apply_view_only_state()
 
+    def _remove_eliminated_competitor_tabs(self):
+        """Take companies that have gone bankrupt out of the Other Players tab (the tab itself
+        goes when nobody is left in it)."""
+        container = getattr(self, '_other_players_container', None)
+        if not getattr(self, 'operations', None) or container is None:
+            return
+        our_id = getattr(self, '_our_player_id', None)
+        for p in self.operations.get_players():
+            if not self.operations.is_player_eliminated(p):
+                continue
+            pid = self.operations.get_player_id(p)
+            if pid == our_id:
+                continue
+            entry = self.player_tabs_dict.get(pid)
+            if not isinstance(entry, dict) or not entry.get('for_other_player'):
+                continue
+            widget = entry.get('player_tabs')
+            name = self.operations.get_player_name(p)
+            try:
+                index = container.indexOf(widget) if widget is not None else -1
+                if index < 0:
+                    index = next((i for i in range(container.count()) if container.tabText(i) == name), -1)
+                if index >= 0:
+                    page = container.widget(index)
+                    container.removeTab(index)
+                    if page is not None:
+                        page.deleteLater()
+            except RuntimeError:
+                pass
+            del self.player_tabs_dict[pid]
+            self._other_player_ids = [i for i in (getattr(self, '_other_player_ids', None) or []) if i != pid]
+        try:
+            if container.count() == 0:
+                index = self.tabs.indexOf(container)
+                if index >= 0:
+                    self.tabs.removeTab(index)
+                container.deleteLater()
+                self._other_players_container = None
+        except RuntimeError:
+            self._other_players_container = None
+
     def _sync_missing_competitor_tabs_from_operations(self):
-        """Ensure every non-eliminated competitor has a player_tabs_dict entry (spawn / network resync)."""
+        """Other Players tab kept in step with the game: bankrupt companies leave it, and every
+        other competitor has a tab (new AI companies, network resync)."""
         if not getattr(self, 'operations', None) or not getattr(self, 'tabs', None):
             return
         our_id = getattr(self, '_our_player_id', None)
         if our_id is None:
             return
+        self._remove_eliminated_competitor_tabs()
         for p in self.operations.get_players():
             if self.operations.is_player_eliminated(p):
                 continue
@@ -2792,9 +3218,12 @@ class MainWindow(QMainWindow):
             try:
                 if _norm_tab_title(tabs.tabText(j)) != want:
                     continue
+                already_open = tabs.currentIndex() == j
                 tabs.setTabVisible(j, True)
                 tabs.setCurrentIndex(j)
                 matched = True
+                if want == 'Finance' and already_open:
+                    self._on_finance_tab_shown()   # (opening it again refreshes it too)
                 break
             except Exception:
                 continue
@@ -2868,6 +3297,11 @@ class MainWindow(QMainWindow):
         random_spawn_cb = QCheckBox("Random AI spawn (new AI joins periodically)")
         random_spawn_cb.setChecked(bool(current.get('random_ai_spawn_enabled', False)))
         ai_layout.addWidget(random_spawn_cb)
+        endless_cb = QCheckBox("No end year (keep playing after the last year)")
+        endless_cb.setChecked(bool(current.get('endless_game', False)))
+        endless_cb.setToolTip("After the last year the population, and with it the riders, falls a little every year.")
+        endless_cb.setEnabled(not (self.operations and self.operations.is_game_over()))
+        ai_layout.addWidget(endless_cb)
         spawn_row = QHBoxLayout()
         spawn_row.addWidget(QLabel("Spawn interval (years):"))
         spawn_interval_spin = QSpinBox()
@@ -2917,10 +3351,10 @@ class MainWindow(QMainWindow):
 
         inflation_spin = _add_double_row(economy_layout, "Inflation rate:", current.get('inflation_rate', 1.0), 0.25, 3.0, 0.25)
         loan_rate_spin = _add_double_row(
-            economy_layout, "Loan interest rate:", current.get('loan_base_interest_rate', 0.06) * 100.0,
+            economy_layout, "Loan interest rate:", current.get('loan_base_interest_rate', 0.01) * 100.0,
             0.0, 50.0, 0.5, 1, suffix="%",
         )
-        loan_rate_spin.setToolTip("Base yearly interest on loans; riskier borrowers pay more.")
+        loan_rate_spin.setToolTip("Base yearly interest on new loans, for a borrower sure to repay. Each loan is priced once, when taken: the base plus up to 25% more for a risky borrower and a little for long terms, all then halved (0.5% to about 13% at the default 1%).")
         replen_spin = _add_double_row(economy_layout, "Worker replenishment:", current.get('worker_replenishment_rate', 1.0), 0.1, 5.0, 0.1, 1)
         disaster_spin = _add_double_row(economy_layout, "Disaster frequency:", current.get('natural_disaster_frequency', 1.0), 0.1, 5.0, 0.1, 1)
         build_speed_spin = _add_double_row(economy_layout, "Line build speed:", current.get('line_build_speed_multiplier', 1.0), 0.5, 5.0, 0.1, 1)
@@ -2933,6 +3367,21 @@ class MainWindow(QMainWindow):
         construction_cost_spin.setToolTip(
             "Multiplier for all construction (lines, extensions, stations, upgrades, ferries)."
         )
+        tax_multiplier_spin = _add_double_row(
+            economy_layout, "Poll & property tax multiplier:", current.get('tax_multiplier', 3.375), 0.0, 10.0, 0.25, 2,
+        )
+        tax_multiplier_spin.setToolTip("The property tax is its base rates times this (the wealth and income taxes have their own rates).")
+        income_fav_spin = _add_double_row(
+            economy_layout, "Income tax full rate, favoured:", current.get('income_tax_full_rate_favored', 0.25) * 100.0,
+            0.0, 100.0, 1.0, 1, suffix="%",
+        )
+        income_fav_spin.setToolTip("Full income tax rate for a company the National Congress fully favours.")
+        income_unfav_spin = _add_double_row(
+            economy_layout, "Income tax full rate, unfavoured:", current.get('income_tax_full_rate_unfavored', 0.40) * 100.0,
+            0.0, 100.0, 1.0, 1, suffix="%",
+        )
+        income_unfav_spin.setToolTip("Full income tax rate for a company the National Congress fully opposes "
+                                     "(in proportion between the two for everyone else).")
         layout.addWidget(economy_group)
 
         merge_group = QGroupBox("Mergers")
@@ -3054,6 +3503,7 @@ class MainWindow(QMainWindow):
         settings = {
             'ai_debug_notifications_enabled': ai_debug_cb.isChecked(),
             'random_ai_spawn_enabled': random_spawn_cb.isChecked(),
+            'endless_game': endless_cb.isChecked(),
             'random_ai_spawn_interval_years': spawn_interval_spin.value(),
             'ai_min_population': ai_min_pop_spin.value(),
             'ai_route_candidate_count': ai_route_cand_spin.value(),
@@ -3080,6 +3530,9 @@ class MainWindow(QMainWindow):
             'war_end_chance_per_year': war_end_spin.value() / 100.0,
             'war_worker_draft_chance_per_year': war_draft_spin.value() / 100.0,
             'war_new_worker_cost_multiplier': war_cost_spin.value(),
+            'tax_multiplier': tax_multiplier_spin.value(),
+            'income_tax_full_rate_favored': income_fav_spin.value() / 100.0,
+            'income_tax_full_rate_unfavored': income_unfav_spin.value() / 100.0,
         }
         self.operations.apply_runtime_game_settings(settings)
 
@@ -3123,8 +3576,9 @@ class MainWindow(QMainWindow):
         lines_tab.setLayout(lines_layout)
         lines_scroll, lines_scroll_layout = _make_tab_body_scroll()
         if getattr(player, 'is_ai', False):
-            from ai_specialties import label as specialty_label, specialty_of
-            spec_text = specialty_label(specialty_of(player))
+            from ai_specialties import label as specialty_label, specialties_of
+            spec_names = [specialty_label(sp) for sp in specialties_of(player)]
+            spec_text = " and ".join(spec_names) + (" (taking turns)" if len(spec_names) > 1 else "")
             if spec_text:
                 spec_label = QLabel(f"Specializes in: {spec_text}")
                 spec_label.setToolTip(
@@ -3145,37 +3599,44 @@ class MainWindow(QMainWindow):
         workers_scroll, workers_scroll_layout = _make_tab_body_scroll()
         workers_layout.addWidget(workers_scroll, 1)
         assets_subtabs.addTab(workers_tab, "Workers")
-        # Rolling Stock sub-tabs
+        # Rolling Stock: one page, no sub-tabs. Full trainsets first; spare locomotives and
+        # railcars (not in any trainset) are listed underneath them.
         rolling_stock_tab = QWidget()
         rolling_stock_main_layout = QVBoxLayout()
         rolling_stock_tab.setLayout(rolling_stock_main_layout)
-        rolling_stock_tabs = QTabWidget()
-        rolling_stock_main_layout.addWidget(rolling_stock_tabs)
+        rolling_stock_tabs = None  # (kept for older references; there are no sub-tabs now)
+        rolling_stock_body_scroll, rolling_stock_body_layout = _make_tab_body_scroll()
+        rolling_stock_main_layout.addWidget(rolling_stock_body_scroll, 1)
+
+        def _rolling_stock_section(title):
+            header = QLabel(title)
+            header.setStyleSheet("font-weight: bold; font-size: 13px; margin-top: 6px;")
+            rolling_stock_body_layout.addWidget(header)
+            section = QWidget()
+            section_layout = QVBoxLayout()
+            section_layout.setContentsMargins(0, 0, 0, 0)
+            section.setLayout(section_layout)
+            rolling_stock_body_layout.addWidget(section)
+            return section, section_layout
+
         rolling_stock_trainsets_tab = QWidget()
         rolling_stock_trainsets_layout = QVBoxLayout()
+        rolling_stock_trainsets_layout.setContentsMargins(0, 0, 0, 0)
         rolling_stock_trainsets_tab.setLayout(rolling_stock_trainsets_layout)
-        rolling_stock_tabs.addTab(rolling_stock_trainsets_tab, "Trainsets")
-        rolling_stock_locomotives_tab = QWidget()
-        rolling_stock_locomotives_layout = QVBoxLayout()
-        rolling_stock_locomotives_tab.setLayout(rolling_stock_locomotives_layout)
-        locomotives_scroll, rolling_stock_locomotives_content_layout = _make_tab_body_scroll()
-        rolling_stock_locomotives_layout.addWidget(locomotives_scroll, 1)
-        rolling_stock_tabs.addTab(rolling_stock_locomotives_tab, "Locomotives")
-        rolling_stock_railcars_tab = QWidget()
-        rolling_stock_railcars_layout = QVBoxLayout()
-        rolling_stock_railcars_tab.setLayout(rolling_stock_railcars_layout)
-        railcars_scroll, rolling_stock_railcars_content_layout = _make_tab_body_scroll()
-        rolling_stock_railcars_layout.addWidget(railcars_scroll, 1)
-        rolling_stock_tabs.addTab(rolling_stock_railcars_tab, "Railcars")
-
-        def on_rolling_stock_tab_changed(idx, p=player, rs_tabs=rolling_stock_tabs, rc_tab=rolling_stock_railcars_tab):
-            if rs_tabs.widget(idx) == rc_tab:
-                self.DisplayRailcarsInfo(p)
-
-        rolling_stock_tabs.currentChanged.connect(on_rolling_stock_tab_changed)
+        rolling_stock_body_layout.insertWidget(0, rolling_stock_trainsets_tab)
+        trainsets_header = QLabel("Trainsets")
+        trainsets_header.setStyleSheet("font-weight: bold; font-size: 13px;")
+        rolling_stock_trainsets_layout.addWidget(trainsets_header)
+        rolling_stock_trainsets_content_layout = QVBoxLayout()
+        rolling_stock_trainsets_layout.addLayout(rolling_stock_trainsets_content_layout)
+        rolling_stock_locomotives_tab, rolling_stock_locomotives_layout = _rolling_stock_section(
+            "Spare locomotives (not in a trainset)")
+        rolling_stock_locomotives_content_layout = rolling_stock_locomotives_layout
+        rolling_stock_railcars_tab, rolling_stock_railcars_layout = _rolling_stock_section(
+            "Spare railcars (not in a trainset)")
+        rolling_stock_railcars_content_layout = rolling_stock_railcars_layout
+        rolling_stock_body_layout.addStretch()
         assets_subtabs.addTab(rolling_stock_tab, "Rolling Stock")
-        trainsets_scroll, rolling_stock_trainsets_content_layout = _make_tab_body_scroll()
-        rolling_stock_trainsets_layout.addWidget(trainsets_scroll, 1)
         if for_other_player:
             # Other players: subtabs are Lines, Rolling Stock, Workers, Construction (no Assets wrapper)
             player_tabs.addTab(lines_tab, "Lines")
@@ -3196,55 +3657,107 @@ class MainWindow(QMainWindow):
             propose_merge_btn.setToolTip("Propose a merger with another company (AI or human). You can propose at any time. Desperate targets will accept.")
             propose_merge_btn.clicked.connect(lambda checked=False, p=player: self._on_propose_merge_clicked(p))
             law_layout.addWidget(propose_merge_btn)
-            # Finance tab: profit/expense summary and AI first-5-turns debug
+            # Finance tab: side-by-side columns (this year, next year predicted, active loans,
+            # borrowing), so everything is visible at once without scrolling one long list.
             finance_tab = QWidget()
             finance_layout = QVBoxLayout()
             finance_tab.setLayout(finance_layout)
             finance_label = QLabel("Finance")
             finance_label.setStyleSheet("font-weight: bold; font-size: 14px;")
-            finance_layout.addWidget(finance_label)
-            finance_text = QLabel("")
-            finance_text.setWordWrap(True)
-            finance_text.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
-            finance_scroll = QScrollArea()
-            finance_scroll.setWidget(finance_text)
-            finance_scroll.setWidgetResizable(True)
-            finance_scroll.setMinimumHeight(120)
-            finance_scroll.setMaximumHeight(500)
-            finance_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-            finance_layout.addWidget(finance_scroll)
-            loans_group = QGroupBox("Loans")
+            finance_header = QHBoxLayout()
+            finance_header.addWidget(finance_label)
+            finance_status_label = QLabel("")
+            finance_status_label.setStyleSheet("color: #666;")
+            finance_header.addWidget(finance_status_label, 1)
+            finance_refresh_btn = QPushButton("Refresh")
+            finance_refresh_btn.setToolTip("Work this tab's forecasts out again from the game as it is now "
+                                           "(they take a few seconds).")
+            finance_refresh_btn.clicked.connect(lambda: self._refresh_finance_now())
+            finance_header.addWidget(finance_refresh_btn)
+            finance_layout.addLayout(finance_header)
+            # Compact columns that share the pane's width and wrap onto a second row when they
+            # do not fit (no horizontal scrolling).
+            finance_tab.setStyleSheet("QGroupBox, QLabel, QPushButton, QSpinBox { font-size: 11px; }")
+            finance_columns = _WrappingColumns(spacing=8)
+
+            def _finance_column(title, min_width):
+                group = QGroupBox(title)
+                col = QVBoxLayout()
+                col.setContentsMargins(6, 4, 6, 4)
+                col.setSpacing(3)
+                group.setLayout(col)
+                finance_columns.add_column(group, min_width)
+                return col
+
+            finance_this_year_layout = _finance_column("This year", 175)
+            finance_next_year_layout = _finance_column("Next year (predicted)", 175)
+            earnings_layout = _finance_column("Earnings report", 260)
+            loans_list_layout = _finance_column("Active loans", 170)
+            borrow_group = QGroupBox("Borrow")
             loans_layout = QVBoxLayout()
-            loans_group.setLayout(loans_layout)
-            loans_list_layout = QVBoxLayout()
-            loans_layout.addLayout(loans_list_layout)
-            loan_row = QHBoxLayout()
-            loan_row.addWidget(QLabel("Borrow:"))
+            loans_layout.setContentsMargins(6, 4, 6, 4)
+            loans_layout.setSpacing(3)
+            borrow_group.setLayout(loans_layout)
+            amount_row = QHBoxLayout()
+            amount_row.addWidget(QLabel("Amount:"))
             loan_amount_spin = QSpinBox()
             loan_amount_spin.setRange(0, 0)
             loan_amount_spin.setSingleStep(1000)
             loan_amount_spin.setPrefix("$")
-            loan_row.addWidget(loan_amount_spin)
-            loan_row.addWidget(QLabel("over"))
+            loan_amount_spin.setGroupSeparatorShown(True)
+            amount_row.addWidget(loan_amount_spin, 1)
+            loans_layout.addLayout(amount_row)
+            years_row = QHBoxLayout()
+            years_row.addWidget(QLabel("Term:"))
             loan_years_spin = QSpinBox()
             from game_presets import LOAN_MAX_TERM_YEARS, LOAN_MIN_TERM_YEARS
             loan_years_spin.setRange(LOAN_MIN_TERM_YEARS, LOAN_MAX_TERM_YEARS)
             loan_years_spin.setSuffix(" years")
             loan_years_spin.setToolTip("Longer loans have smaller yearly payments but a slightly higher rate.")
-            loan_row.addWidget(loan_years_spin)
+            years_row.addWidget(loan_years_spin, 1)
+            loans_layout.addLayout(years_row)
             take_loan_btn = QPushButton("Take Loan")
-            loan_row.addWidget(take_loan_btn)
-            loan_row.addStretch()
-            loans_layout.addLayout(loan_row)
+            loans_layout.addWidget(take_loan_btn)
             loan_terms_label = QLabel("")
             loan_terms_label.setWordWrap(True)
             loans_layout.addWidget(loan_terms_label)
+            loans_layout.addStretch()
+            finance_columns.add_column(borrow_group, 175)
+            give_group = QGroupBox("Give money")
+            give_layout = QVBoxLayout()
+            give_layout.setContentsMargins(6, 4, 6, 4)
+            give_layout.setSpacing(3)
+            give_group.setLayout(give_layout)
+            give_to_row = QHBoxLayout()
+            give_to_row.addWidget(QLabel("To:"))
+            give_recipient_combo = QComboBox()
+            give_to_row.addWidget(give_recipient_combo, 1)
+            give_layout.addLayout(give_to_row)
+            give_amount_row = QHBoxLayout()
+            give_amount_row.addWidget(QLabel("Amount:"))
+            give_amount_spin = QSpinBox()
+            give_amount_spin.setRange(0, 0)
+            give_amount_spin.setSingleStep(1000)
+            give_amount_spin.setPrefix("$")
+            give_amount_spin.setGroupSeparatorShown(True)
+            give_amount_row.addWidget(give_amount_spin, 1)
+            give_layout.addLayout(give_amount_row)
+            give_money_btn = QPushButton("Give Money")
+            give_layout.addWidget(give_money_btn)
+            give_layout.addStretch()
+            finance_columns.add_column(give_group, 175)
+            give_money_btn.clicked.connect(lambda _c=False, p=player: self._on_give_money_clicked(p))
+            finance_scroll = QScrollArea()
+            finance_scroll.setWidget(finance_columns)
+            finance_scroll.setWidgetResizable(True)
+            finance_scroll.setFrameShape(QFrame.Shape.NoFrame)
+            finance_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+            finance_layout.addWidget(finance_scroll, 1)
             loan_amount_spin.valueChanged.connect(
                 lambda _v, p=player: self._update_loan_terms(p))
             loan_years_spin.valueChanged.connect(
                 lambda _v, p=player: self._update_loan_terms(p))
             take_loan_btn.clicked.connect(lambda _c=False, p=player: self._on_take_loan_clicked(p))
-            finance_layout.addWidget(loans_group)
             player_tabs.addTab(finance_tab, "Finance")
             # Chat input in Law tab (messages display in status bar box)
             chat_layout = QHBoxLayout()
@@ -3354,10 +3867,6 @@ class MainWindow(QMainWindow):
         marketplace_resources_layout = QVBoxLayout()
         marketplace_resources_tab.setLayout(marketplace_resources_layout)
         marketplace_tabs.addTab(marketplace_resources_tab, "Resources")
-        marketplace_workers_tab = QWidget()
-        marketplace_workers_layout = QVBoxLayout()
-        marketplace_workers_tab.setLayout(marketplace_workers_layout)
-        marketplace_tabs.addTab(marketplace_workers_tab, "Workers")
         if not for_other_player:
             player_tabs.addTab(marketplace_tab, "Marketplace")
         map_tab = QWidget()
@@ -3631,7 +4140,7 @@ class MainWindow(QMainWindow):
                 elif law_tab and player_tabs.widget(idx) == law_tab:
                     self.DisplayLawInfo(player)
                 elif finance_tab and player_tabs.widget(idx) == finance_tab:
-                    self.DisplayFinanceTab()
+                    self._on_finance_tab_shown()
 
             player_tabs.currentChanged.connect(on_player_tab_changed)
             # Player subtabs closable; reopen via Corporation menu; lighter grey x for visibility
@@ -3675,12 +4184,20 @@ class MainWindow(QMainWindow):
         if not for_other_player:
             player_tabs_dict['propose_merge_btn'] = propose_merge_btn
             player_tabs_dict['finance_tab'] = finance_tab
-            player_tabs_dict['finance_text'] = finance_text
+            player_tabs_dict['finance_status_label'] = finance_status_label
+            player_tabs_dict['finance_refresh_btn'] = finance_refresh_btn
+            player_tabs_dict['finance_this_year_layout'] = finance_this_year_layout
+            player_tabs_dict['finance_next_year_layout'] = finance_next_year_layout
+            player_tabs_dict['earnings_layout'] = earnings_layout
+            player_tabs_dict['borrow_group'] = borrow_group
             player_tabs_dict['loan_amount_spin'] = loan_amount_spin
             player_tabs_dict['loan_years_spin'] = loan_years_spin
             player_tabs_dict['loan_terms_label'] = loan_terms_label
             player_tabs_dict['loans_list_layout'] = loans_list_layout
             player_tabs_dict['take_loan_btn'] = take_loan_btn
+            player_tabs_dict['give_recipient_combo'] = give_recipient_combo
+            player_tabs_dict['give_amount_spin'] = give_amount_spin
+            player_tabs_dict['give_money_btn'] = give_money_btn
         player_tabs_dict['marketplace_tab'] = marketplace_tab
         player_tabs_dict['marketplace_main_layout'] = marketplace_main_layout
         player_tabs_dict['marketplace_tabs'] = marketplace_tabs
@@ -3698,8 +4215,6 @@ class MainWindow(QMainWindow):
         player_tabs_dict['marketplace_railcars_layout'] = marketplace_railcars_layout
         player_tabs_dict['marketplace_resources_tab'] = marketplace_resources_tab
         player_tabs_dict['marketplace_resources_layout'] = marketplace_resources_layout
-        player_tabs_dict['marketplace_workers_tab'] = marketplace_workers_tab
-        player_tabs_dict['marketplace_workers_layout'] = marketplace_workers_layout
         player_tabs_dict['map_tab'] = map_tab
         player_tabs_dict['map_container'] = map_container
         player_tabs_dict['map_layout'] = map_layout
@@ -3741,14 +4256,49 @@ class MainWindow(QMainWindow):
         self._player_tabs_keepalive.append(root)
         return root
 
+    # A bankrupt player's own tab keeps only these, for watching the game.
+    ELIMINATED_PLAYER_TABS = ('Marketplace', 'Government')
+
+    def _eliminated_player_ids(self) -> set:
+        ops = getattr(self, 'operations', None)
+        if ops is None:
+            return set()
+        try:
+            return {ops.get_player_id(p) for p in ops.get_players() if ops.is_player_eliminated(p)}
+        except Exception:
+            return set()
+
+    def _reduce_eliminated_player_tabs(self) -> None:
+        """A player who has gone bankrupt keeps their tab, but with only the Marketplace and
+        Government tabs inside it (and no controls: see _strip_other_player_controls)."""
+        out = self._eliminated_player_ids()
+        for pid, tabs_dict in (getattr(self, 'player_tabs_dict', None) or {}).items():
+            if pid not in out or not isinstance(tabs_dict, dict):
+                continue
+            root = tabs_dict.get('player_tabs')
+            if root is None:
+                continue
+            try:
+                for i in reversed(range(root.count())):
+                    if root.tabText(i) not in self.ELIMINATED_PLAYER_TABS:
+                        root.removeTab(i)
+            except RuntimeError:
+                continue
+
     def _strip_other_player_controls(self) -> None:
-        """Other players' tabs are for viewing only: hide every control that acts (buttons,
-        check boxes, number and text inputs) wherever the displays rebuilt them."""
+        """Other players' tabs, and the tabs of a player who has gone bankrupt, are for viewing
+        only: hide every control that acts (buttons, check boxes, number and text inputs)
+        wherever the displays rebuilt them."""
         from PyQt6.QtWidgets import (
             QAbstractButton, QAbstractSpinBox, QLineEdit, QSlider, QTabBar,
         )
-        for tabs_dict in (getattr(self, 'player_tabs_dict', None) or {}).values():
-            if not isinstance(tabs_dict, dict) or not tabs_dict.get('for_other_player'):
+        out = self._eliminated_player_ids()
+        if out:
+            self._reduce_eliminated_player_tabs()
+        for pid, tabs_dict in (getattr(self, 'player_tabs_dict', None) or {}).items():
+            if not isinstance(tabs_dict, dict):
+                continue
+            if not tabs_dict.get('for_other_player') and pid not in out:
                 continue
             root = tabs_dict.get('player_tabs')
             if root is None:
@@ -3759,6 +4309,8 @@ class MainWindow(QMainWindow):
                 continue
             for widget in widgets:
                 try:
+                    if widget.isHidden():
+                        continue
                     parent = widget.parentWidget()
                     if isinstance(parent, QTabBar):
                         continue  # the tab bar's own scroll arrows
@@ -3841,33 +4393,17 @@ class MainWindow(QMainWindow):
         seats = self.operations.get_government_seats_for_display(player)
         next_elec = self.operations.get_government_next_election_year()
         tax_mult = self.operations.get_government_tax_multiplier(player)
-        layout.addWidget(QLabel(f"Next election: Year {next_elec} (every 6 years)"))
-        layout.addWidget(QLabel(f"Your tax multiplier: {tax_mult:.2f}x (1.0=normal, 0.75=favorable, 1.25=unfavorable)"))
-        ranking = self.operations.get_government_favor_ranking()
-        ranking_parts = []
-        for pid, inf in ranking:
-            if inf <= 0:
-                continue
-            try:
-                p = self.operations.get_player_by_id(pid)
-                name = self.operations.get_player_name(p)
-                seats_controlled = self.operations.get_player_seats_controlled(pid)
-                ranking_parts.append(f"{name} (influence: {inf:.1f}, seats controlled: {seats_controlled})")
-            except (KeyError, AttributeError, TypeError):
-                continue
-        ranking_label = QLabel("Government favor (by influence, seats controlled): " + (", ".join(ranking_parts) if ranking_parts else "No players with influence"))
-        ranking_label.setWordWrap(True)
-        layout.addWidget(ranking_label)
-        legend_row = QWidget()
-        legend_layout = QHBoxLayout(legend_row)
-        legend_layout.setContentsMargins(0, 0, 0, 0)
-        legend_layout.setSpacing(4)
-        for p in self.operations.get_active_players():
-            color_idx = self.operations.get_player_color_index(p)
-            legend_layout.addWidget(create_player_color_name_row(color_idx, self.operations.get_player_name(p)))
-        legend_layout.addStretch()
-        layout.addWidget(legend_row)
-        layout.addWidget(QLabel("Click or right-click a seat to lobby. Right-click for allegiance/influence. Grey=no allegiance. L=leader."))
+        # The National Congress chamber fills the left side; facts and controls on the right.
+        body = QWidget()
+        body_layout = QHBoxLayout(body)
+        body_layout.setContentsMargins(0, 0, 0, 0)
+        body_layout.setSpacing(12)
+        left = QWidget()
+        left_layout = QVBoxLayout(left)
+        left_layout.setContentsMargins(0, 0, 0, 0)
+        title = QLabel("National Congress")
+        title.setStyleSheet("font-weight: bold; font-size: 15px;")
+        left_layout.addWidget(title)
         seats_with_allegiance = self.operations.get_government_seats_with_allegiance()
         player_names = [self.operations.get_player_name(p) for p in self.operations.get_players()]
         player_color_by_id = {
@@ -3882,13 +4418,62 @@ class MainWindow(QMainWindow):
             player_names=player_names,
             player_color_by_id=player_color_by_id,
         )
-        layout.addWidget(chamber, 1)
+        left_layout.addWidget(chamber, 1)
+        legend_row = QWidget()
+        legend_layout = QHBoxLayout(legend_row)
+        legend_layout.setContentsMargins(0, 0, 0, 0)
+        legend_layout.setSpacing(4)
+        for p in self.operations.get_active_players():
+            color_idx = self.operations.get_player_color_index(p)
+            legend_layout.addWidget(create_player_color_name_row(color_idx, self.operations.get_player_name(p)))
+        from game_presets import ANTI_TRANSIT_PARTY_NAME
+        party_swatch = QLabel(f"<span style='color:{ANTI_TRANSIT_PARTY_COLOR.name()}'>&#9632;</span> {ANTI_TRANSIT_PARTY_NAME}")
+        legend_layout.addWidget(party_swatch)
+        legend_layout.addStretch()
+        left_layout.addWidget(legend_row)
+        body_layout.addWidget(left, 3)
+
+        right = QWidget()
+        right.setMaximumWidth(360)
+        right_layout = QVBoxLayout(right)
+        right_layout.setContentsMargins(0, 0, 0, 0)
+        for text in (f"Next election: Year {next_elec} (every 6 years)",
+                     f"Your tax multiplier: {tax_mult:.2f}x (1.0=normal, 0.75=favorable, 1.25=unfavorable)"):
+            lbl = QLabel(text)
+            lbl.setWordWrap(True)
+            right_layout.addWidget(lbl)
+        ranking = self.operations.get_government_favor_ranking()
+        ranking_lines = []
+        for pid, inf in ranking:
+            if inf <= 0:
+                continue
+            try:
+                p = self.operations.get_player_by_id(pid)
+                name = self.operations.get_player_name(p)
+                seats_controlled = self.operations.get_player_seats_controlled(pid)
+                ranking_lines.append(f"• {name}: influence {inf:.1f}, {seats_controlled} seats")
+            except (KeyError, AttributeError, TypeError):
+                continue
+        party_info = self.operations.get_anti_transit_party_summary()
+        if party_info:
+            ranking_lines.append(f"• {party_info['name']}: {party_info['seats']} seats, "
+                                 f"funds ${party_info['money']:,} (income ${party_info['income']:,} a year)")
+        ranking_label = QLabel("<b>Favor (by influence)</b><br>" + ("<br>".join(ranking_lines) if ranking_lines else "No players with influence"))
+        ranking_label.setWordWrap(True)
+        right_layout.addWidget(ranking_label)
+        help_label = QLabel("Click or right-click a seat to lobby. Right-click for allegiance/influence. "
+                            "Grey = unaffiliated, or hidden until the election. L = leader.")
+        help_label.setWordWrap(True)
+        right_layout.addWidget(help_label)
         lobby_btn = QPushButton("Lobby seats (pay government)")
         lobby_btn.clicked.connect(lambda checked=False, p=player: self.on_government_lobby_clicked(p))
-        layout.addWidget(lobby_btn)
+        right_layout.addWidget(lobby_btn)
         refresh_btn = QPushButton("Refresh Government")
         refresh_btn.clicked.connect(lambda checked=False, p=player: self._display_government_for_player(p, layout))
-        layout.addWidget(refresh_btn)
+        right_layout.addWidget(refresh_btn)
+        right_layout.addStretch()
+        body_layout.addWidget(right, 2)
+        layout.addWidget(body, 1)
 
     def DisplayGovernmentInfo(self, player=None):
         """Display government seats and lobby controls. If player is None, refreshes all players' government tabs."""
@@ -4227,7 +4812,7 @@ class MainWindow(QMainWindow):
             return
         out = []
         for p in players:
-            header = f"{self.operations.get_player_name(p)}: Money: ${self.operations.get_player_money(p)}"
+            header = f"{self.operations.get_player_name(p)}: Money: ${fmt_money(self.operations.get_player_money(p))}"
             out.append(header)
             current_year = self.operations.get_year()
             line_names = self.operations.get_player_line_names(p)
@@ -4239,7 +4824,7 @@ class MainWindow(QMainWindow):
                         length = len(self.operations.get_line_route(line))
                         profit = self.operations.calc_line_profit(line, current_year)
                         mait = self.operations.calc_line_maintenance(line, current_year)
-                        out.append(f"    - {lname}: points={length}, profit=${int(profit)}, maintenance=${int(mait)}")
+                        out.append(f"    - {lname}: points={length}, profit=${fmt_money(int(profit))}, maintenance=${fmt_money(int(mait))}")
                     else:
                         out.append(f"    - {lname}")
             else:
@@ -4271,7 +4856,7 @@ class MainWindow(QMainWindow):
                                 assign = self.operations.get_trainset_line_assignment(ts)
                             except Exception:
                                 pass
-                        out.append(f"    - Trainset {i}: loco={loco_name}, cars={cars}, cap={cap}, maintenance=${mait}, assigned_to={assign}")
+                        out.append(f"    - Trainset {i}: loco={loco_name}, cars={cars}, cap={cap}, maintenance=${fmt_money(mait)}, assigned_to={assign}")
                     except Exception as e:
                         error_msg = f"Error: {str(e)}"
                         out.append(f"    - Trainset {i}: {error_msg}")
@@ -4280,17 +4865,17 @@ class MainWindow(QMainWindow):
             try:
                 finances = self.operations.get_player_financial_summary(p, current_year)
                 out.append("  Financial Summary:")
-                out.append(f"    - Profit (lines): ${int(finances['profit'])}")
-                out.append(f"    - Trainset maintenance: ${int(finances['trainset_maintenance'])}")
-                out.append(f"    - Resource charges: ${int(finances['resource_charge'])}")
-                out.append(f"    - Line maintenance: ${int(finances['line_maintenance'])}")
-                tax_str = f"    - Taxes: poll=${finances['poll_tax']}, property=${finances['property_tax']}"
+                out.append(f"    - Profit (lines): ${fmt_money(int(finances['profit']))}")
+                out.append(f"    - Trainset maintenance: ${fmt_money(int(finances['trainset_maintenance']))}")
+                out.append(f"    - Resource charges: ${fmt_money(int(finances['resource_charge']))}")
+                out.append(f"    - Line maintenance: ${fmt_money(int(finances['line_maintenance']))}")
+                tax_str = f"    - Taxes: wealth=${fmt_money(finances['wealth_tax'])}, property=${fmt_money(finances['property_tax'])}"
                 if finances.get('income_tax', 0):
-                    tax_str += f", income=${finances['income_tax']}"
+                    tax_str += f", income=${fmt_money(finances['income_tax'])}"
                 out.append(tax_str)
                 if finances['worker_costs'] > 0:
-                    out.append(f"    - Worker costs: ${int(finances['worker_costs'])}")
-                out.append(f"    - Net this year: ${int(finances['net'])}")
+                    out.append(f"    - Worker costs: ${fmt_money(int(finances['worker_costs']))}")
+                out.append(f"    - Net this year: ${fmt_money(int(finances['net']))}")
             except Exception as e:
                 out.append(f"  Financial Summary: Error calculating finances: {str(e)}")
 
@@ -4337,6 +4922,14 @@ class MainWindow(QMainWindow):
             QMessageBox.warning(self, "Player Eliminated", loss_message)
 
         self.update_player_combo()
+        self._remove_eliminated_competitor_tabs()
+        self._announce_winner_if_any()
+        if self._is_spectating():
+            # Keep watching: the remaining companies play on (an all-AI game ends its own years).
+            self.add_message(self.SPECTATOR_MESSAGE)
+            self._update_end_year_button_state()
+            if not self.is_network_mode:
+                QTimer.singleShot(200, self._maybe_auto_advance_year_if_ai)
         
         active_players = self.operations.get_active_players()
         if not active_players:
@@ -4397,11 +4990,17 @@ class MainWindow(QMainWindow):
         dlg.setWindowTitle("Upgrade Line")
         dlg.setGeometry(200, 200, 400, 200)
         layout = QVBoxLayout()
+        available = self.operations.get_available_line_upgrades(line)
+        if not available:
+            QMessageBox.information(self, "Upgrade Line", f"{line_name} cannot be upgraded at this time.")
+            return
         layout.addWidget(QLabel(f"Upgrade: {line_name}"))
         overhead_chk = QCheckBox("Add Overhead Wire")
         thirdrail_chk = QCheckBox("Add Third Rail")
-        layout.addWidget(overhead_chk)
-        layout.addWidget(thirdrail_chk)
+        if 'overhead' in available:
+            layout.addWidget(overhead_chk)
+        if 'thirdrail' in available:
+            layout.addWidget(thirdrail_chk)
         note = QLabel("Costs will be based on line length.")
         layout.addWidget(note)
         btn_layout = QHBoxLayout()
@@ -4422,10 +5021,10 @@ class MainWindow(QMainWindow):
                 QMessageBox.warning(dlg, "Error", "Select at least one upgrade.")
                 return
             try:
-                result = self.operations.upgrade_line_complete(line_name, current_player, upgrades)
+                result = self.operations.submit_move(current_player, 'upgrade_line', line_name=line_name, upgrades=upgrades)
                 self.check_and_eliminate_player(current_player)
                 QMessageBox.information(self, "Upgraded",
-                    f"Upgraded {result['line_name']}. Cost: ${result['cost']}. Remaining money: ${result['remaining_money']}")
+                    f"Upgraded {result['line_name']}. Cost: ${fmt_money(result['cost'])}. Remaining money: ${fmt_money(result['remaining_money'])}")
                 dlg.close()
                 self.DisplayLinesControls(player)
             except Exception as e:
@@ -4521,13 +5120,16 @@ class MainWindow(QMainWindow):
                 "Highlighted segment(s) must follow streets at street/above-ground level, "
                 "or use underground to tunnel off-road."
             ))
-        else:
+        elif is_bus_line:
             elev_layout.addWidget(QLabel("Over-water segments: above-ground or underground only (default above-ground)."))
+        else:
+            elev_layout.addWidget(QLabel("Rail segments start out underground wherever a tunnel is allowed."))
         all_row = QHBoxLayout()
         all_row.addWidget(QLabel("Apply to all:"))
         all_combo = QComboBox()
         all_combo.addItems(list(_LAND_SEGMENT_ELEVATIONS))
-        all_combo.setCurrentText('street')
+        # (Rail lines go underground by default; buses stay on the streets.)
+        all_combo.setCurrentText('street' if is_bus_line else 'underground')
         all_row.addWidget(all_combo)
         elevation_combos = []
 
@@ -4552,14 +5154,26 @@ class MainWindow(QMainWindow):
         elev_scroll.setWidget(elev_widget)
         elev_layout.addWidget(elev_scroll)
 
+        # Only levels the route would be accepted at: a land segment off the streets cannot be set
+        # to a street-aligned level (street / above ground), one over water not to street level.
+        route = [segment_specs[0]['p1']] + [spec['p2'] for spec in segment_specs]
+        consecutive = all(
+            tuple(segment_specs[k]['p2']) == tuple(segment_specs[k + 1]['p1'])
+            for k in range(len(segment_specs) - 1)
+        )
+        if consecutive:
+            route_options = self.operations.get_route_segment_elevation_options(route, is_bus_line=is_bus_line)
+        else:  # (separate segments: each judged on its own)
+            route_options = [
+                self.operations.get_route_segment_elevation_options([spec['p1'], spec['p2']], is_bus_line=is_bus_line)[0]
+                for spec in segment_specs
+            ]
         for i, spec in enumerate(segment_specs):
             label_text = spec['label']
-            if i in invalid:
-                label_text += " — off-road at street/above-ground (use underground or reroute)"
+            choices, default = route_options[i]
+            if i in invalid or choices == ['underground']:
+                label_text += " — off the streets: underground only (or reroute along streets)"
             elev_widget_layout.addWidget(QLabel(label_text))
-            choices, default = self.operations.get_segment_elevation_options(
-                spec['p1'], spec['p2'], is_bus_line=is_bus_line,
-            )
             combo = QComboBox()
             combo.addItems(choices)
             initial = None
@@ -4567,6 +5181,8 @@ class MainWindow(QMainWindow):
                 initial = initial_elevation_levels[i]
             if initial and initial in choices:
                 combo.setCurrentText(initial)
+            elif not is_bus_line and 'underground' in choices:
+                combo.setCurrentText('underground')   # (rail segments default to a tunnel)
             else:
                 combo.setCurrentText(default if default in choices else choices[0])
             elev_widget_layout.addWidget(combo)
@@ -4603,6 +5219,7 @@ class MainWindow(QMainWindow):
         *,
         is_ferry_line: bool = False,
         is_bus_line: bool = False,
+        commuter_rail: bool = False,
         parent=None,
     ):
         """Prompt elevations and create a line; preserve per-segment choices on street errors."""
@@ -4638,16 +5255,15 @@ class MainWindow(QMainWindow):
 
             reply = QMessageBox.question(
                 dlg_parent, "Confirm Line Creation",
-                f"Creating this line will cost ${cost_info['cost']} "
+                f"Creating this line will cost ${fmt_money(cost_info['cost'])} "
                 f"(distance: {cost_info['length']:.2f} units). Proceed?",
                 QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
             )
             if reply != QMessageBox.StandardButton.Yes:
                 return None
 
-            result = self.operations.create_line_complete(
-                line_name, points, player, list(elevation_levels),
-                is_ferry_line=is_ferry_line, is_bus_line=is_bus_line, cost_info=cost_info,
+            result = self.operations.submit_move(player, 'create_line', name=line_name, points=points, elevation_levels=list(elevation_levels),
+                is_ferry_line=is_ferry_line, is_bus_line=is_bus_line, commuter_rail=commuter_rail,
             )
             if not result or result.get('success') is not False:
                 return result
@@ -4706,16 +5322,15 @@ class MainWindow(QMainWindow):
 
             reply = QMessageBox.question(
                 dlg_parent, "Confirm Line Extension",
-                f"Extending this line will cost ${cost_info['cost']} "
+                f"Extending this line will cost ${fmt_money(cost_info['cost'])} "
                 f"(distance: {cost_info['length']:.2f} units). Proceed?",
                 QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
             )
             if reply != QMessageBox.StandardButton.Yes:
                 return None
 
-            result = self.operations.extend_line_complete(
-                line_name, player, new_points, extend_from_end,
-                list(elevation_levels), cost_info=cost_info,
+            result = self.operations.submit_move(player, 'extend_line', line_name=line_name, additional_points=new_points,
+                extend_from_end=extend_from_end, elevation_levels=list(elevation_levels),
             )
             if not result or result.get('success') is not False:
                 return result
@@ -4743,14 +5358,25 @@ class MainWindow(QMainWindow):
             except Exception:
                 logger.exception("Refreshing %s failed", name)
 
-        for name in ('_update_propose_merge_action', 'DisplayMapInfo', 'DisplayMarketplaceInfo',
-                     'refresh_construction_tab', 'update_status_bar',
-                     'DisplayGovernmentInfo',  # all players' government tabs
-                     'DisplayFinanceTab', 'DisplayAIWatchFinances'):
-            refresh(name)
-        for player in self.operations.get_players():
-            for name in ('DisplayLinesControls', 'DisplayRollingStockInfo', 'DisplayWorkersControls', 'DisplayLawInfo'):
-                refresh(name, player)
+        # Other players' controls are hidden once at the end, not after each display (each pass
+        # searches every other player's tabs).
+        self._strip_controls_batch = getattr(self, '_strip_controls_batch', 0) + 1
+        try:
+            for name in ('_update_propose_merge_action', 'DisplayMapInfo', 'DisplayMarketplaceInfo',
+                         'refresh_construction_tab', 'update_status_bar',
+                         'DisplayGovernmentInfo',  # all players' government tabs
+                         'DisplayFinanceTab', 'DisplayAIWatchFinances'):
+                refresh(name)
+            for player in self.operations.get_players():
+                for name in ('DisplayLinesControls', 'DisplayRollingStockInfo', 'DisplayWorkersControls', 'DisplayLawInfo'):
+                    refresh(name, player)
+        finally:
+            self._strip_controls_batch -= 1
+        if not self._strip_controls_batch:
+            try:
+                self._strip_other_player_controls()
+            except Exception:
+                logger.debug("could not hide other-player controls", exc_info=True)
 
     def advance_year_button_clicked(self):
         if self.is_network_mode and self.network_client:
@@ -4893,6 +5519,12 @@ class MainWindow(QMainWindow):
         self.add_message(f"Year {new_year}.")
         if self.status_year_label:
             self.status_year_label.setText(f"Year: {new_year}")
+        # The finished year's riders and line profit go into the line pop-ups right away.
+        self._line_popup_snapshot = None
+        try:
+            self._refresh_map_overlays()
+        except Exception as e:
+            logger.debug("Map refresh after the year end failed: %s", e)
 
         ai_auto_advancing = self._is_current_player_ai()
 
@@ -4902,12 +5534,29 @@ class MainWindow(QMainWindow):
             if not ai_auto_advancing:
                 QMessageBox.warning(self, "Strike Warning", "⚠️ WORKERS THREATENING TO STRIKE ⚠️\n\n" + "\n\n".join(strike_warnings))
 
+        # Each company's trains that need the workshop this year (people's companies are told).
+        try:
+            ai_ids = {self.operations.get_player_id(p) for p in self.operations.get_players() if getattr(p, 'is_ai', False)}
+        except Exception:
+            ai_ids = set()
+        for entry in result.get('train_maintenance') or []:
+            if entry.get('player_id') in ai_ids:
+                continue
+            age = entry.get('age')
+            aged = f" ({age} years old)" if age is not None else ""
+            self.add_message(f"Maintenance: {entry.get('player')}'s {entry.get('trainset')}{aged} on "
+                             f"{entry.get('line')} is in the workshop and will not run this year.")
+
         if result.get('natural_disaster_info'):
             disaster_info = result['natural_disaster_info']
-            msg = f"⚠️ NATURAL DISASTER: {disaster_info['name']} ⚠️\n\n{disaster_info['description']}"
+            kind = "DISASTER" if disaster_info.get('rare') else "NATURAL DISASTER"
+            msg = f"⚠️ {kind}: {disaster_info['name']} ⚠️\n\n{disaster_info['description']}"
             msg += f"\n\nEffects:"
-            msg += f"\n- {disaster_info['damage_percent']:.0f}% of infrastructure damaged"
-            msg += f"\n- {disaster_info['profit_reduction']:.0f}% profit reduction for {disaster_info['recovery_years']} year(s)"
+            if disaster_info.get('damage_percent', 0) > 0:
+                msg += f"\n- {disaster_info['damage_percent']:.0f}% of infrastructure damaged"
+            if disaster_info.get('population_reduction', 0) > 0:
+                msg += f"\n- {disaster_info['population_reduction']:.1f}% of the population lost this year (less in the years after)"
+            msg += f"\n- {disaster_info['profit_reduction']:.0f}% profit reduction this year (effects last {disaster_info['recovery_years']} year(s))"
             
             
             damaged_lines = disaster_info.get('damaged_lines', [])
@@ -4970,9 +5619,20 @@ class MainWindow(QMainWindow):
             self.add_message(f"Lawsuit: {lawsuit['agency']} vs {lawsuit['player']} - {outcome}.")
             if not ai_auto_advancing:
                 if lawsuit['agency_won']:
-                    QMessageBox.warning(self, "Agency Lawsuit", f"{lawsuit['agency']} sued {lawsuit['player']} for {lawsuit['excuse']}! The agency won. {lawsuit['player']} lost ${lawsuit['penalty']}.")
+                    QMessageBox.warning(self, "Agency Lawsuit", f"{lawsuit['agency']} sued {lawsuit['player']} for {lawsuit['excuse']}! The agency won. {lawsuit['player']} lost ${fmt_money(lawsuit['penalty'])}.")
                 else:
                     QMessageBox.information(self, "Agency Lawsuit", f"{lawsuit['agency']} sued {lawsuit['player']} for {lawsuit['excuse']}. {lawsuit['player']} won.")
+
+        suit = result.get('leader_lawsuit_result')
+        if suit:
+            if suit.get('agency_won'):
+                text = (f"The {suit['agency']} sued {suit['player']}, the company that is winning, and won: "
+                        f"{suit['player']} paid ${int(suit.get('penalty', 0) or 0):,}.")
+            else:
+                text = f"The {suit['agency']} sued {suit['player']}, the company that is winning, and lost."
+            self.add_message(text)
+            if not ai_auto_advancing:
+                QMessageBox.information(self, "Neighborhood Association", text)
 
         for event in result.get('newly_triggered_events', []):
             self.add_message(f"Event: {event.name} ({event.year}).")
@@ -5017,7 +5677,8 @@ class MainWindow(QMainWindow):
         for seizure in result.get('loan_seizures', []):
             who = self.operations.get_player_name(seizure['player'])
             items = ', '.join(seizure['seized']) or 'nothing of value'
-            msg = (f"{who} stayed in debt too long: the lender seized {items}. "
+            import loans as _loans
+            msg = (f"{who} stayed in debt too long: the {_loans.bank_name(self.operations)} seized {items}. "
                    f"{who} will not be offered loans again.")
             self.add_message(msg)
             if not getattr(seizure['player'], 'is_ai', False) and not ai_auto_advancing:
@@ -5030,10 +5691,25 @@ class MainWindow(QMainWindow):
             target_name = self.operations.get_player_name(target)
             self.add_message(f"{acquirer_name} merged with {target_name}. {target_name} has been absorbed.")
 
+        from game_presets import ANTI_TRANSIT_PARTY_NAME
+        for suit in (result.get('anti_transit_party') or {}).get('lawsuits', []) or []:
+            if suit.get('party_won'):
+                self.add_message(f"The {ANTI_TRANSIT_PARTY_NAME} sued {suit.get('player')} and won "
+                                 f"${int(suit.get('damages', 0)):,} in damages.")
+            else:
+                self.add_message(f"The {ANTI_TRANSIT_PARTY_NAME} sued {suit.get('player')} and lost "
+                                 f"(it pays ${int(suit.get('reparations', 0)):,} in reparations).")
         for notif in result.get('lobby_seat_notifications', []):
             prev_owner_id = notif.get('previous_owner_id')
             lobbyist_name = notif.get('lobbyist_name', 'Unknown')
-            prev_owner_name = self.operations.get_player_name(next((p for p in self.operations.get_players() if self.operations.get_player_id(p) == prev_owner_id), None)) if prev_owner_id is not None else 'Unknown'
+            from government import UNAFFILIATED_SEAT
+            if prev_owner_id is None:
+                from game_presets import ANTI_TRANSIT_PARTY_NAME
+                prev_owner_name = f"the {ANTI_TRANSIT_PARTY_NAME}"
+            elif prev_owner_id == UNAFFILIATED_SEAT:
+                prev_owner_name = "no one (unaffiliated)"
+            else:
+                prev_owner_name = self.operations.get_player_name(next((p for p in self.operations.get_players() if self.operations.get_player_id(p) == prev_owner_id), None))
             if notif.get('type') == 'tiebreaker':
                 msg = f"{lobbyist_name} lobbied the tiebreaker (was favorable to {prev_owner_name}). They succeeded."
             else:
@@ -5058,14 +5734,14 @@ class MainWindow(QMainWindow):
                 QMessageBox.StandardButton.No
             )
             if reply == QMessageBox.StandardButton.Yes:
-                merge_result = self.operations.merge_players(human_player, ai_player)
+                merge_result = self.operations.submit_move(human_player, 'merge', target=ai_player)
                 if merge_result.get('success'):
                     self.add_message(f"{human_name} merged with {ai_name}. {ai_name} has been absorbed.")
                     QMessageBox.information(self, "Merger Complete", f"You have merged with {ai_name}. All their assets are now yours.")
 
         profit_info = "\n---Profit---\n"
         maintenance_info = "\n---Trainset Maintenance---\n"
-        resource_costs_info = "\n---Resource Costs---\n"
+        resource_costs_info = "\n---Train Operating Costs (fuel, crew, upkeep)---\n"
         line_maintenance_info = "\n---Line Maintenance---\n"
         tax_info = "\n---Taxes---\n"
         net_info = "\n---Net Change---\n"
@@ -5077,29 +5753,30 @@ class MainWindow(QMainWindow):
             finances = pf['finances']
             
             if finances['profit']:
-                profit_info += f"{self.operations.get_player_name(player)}: ${finances['profit']}\n"
+                profit_info += f"{self.operations.get_player_name(player)}: ${fmt_money(finances['profit'])}\n"
             if finances['trainset_maintenance']:
-                maintenance_info += f"{self.operations.get_player_name(player)}: ${finances['trainset_maintenance']}\n"
+                maintenance_info += f"{self.operations.get_player_name(player)}: ${fmt_money(finances['trainset_maintenance'])}\n"
             if finances['resource_charge']:
-                resource_costs_info += f"{self.operations.get_player_name(player)}: ${finances['resource_charge']}\n"
+                resource_costs_info += f"{self.operations.get_player_name(player)}: ${fmt_money(finances['resource_charge'])}\n"
             if finances['line_maintenance']:
-                line_maintenance_info += f"{self.operations.get_player_name(player)}: ${finances['line_maintenance']}\n"
+                line_maintenance_info += f"{self.operations.get_player_name(player)}: ${fmt_money(finances['line_maintenance'])}\n"
             if finances['worker_costs'] > 0:
-                maintenance_info += f"{self.operations.get_player_name(player)}: Worker costs=${finances['worker_costs']}\n"
-            tax_str = f"{self.operations.get_player_name(player)}: poll=${finances['poll_tax']}, property=${finances['property_tax']}"
+                maintenance_info += f"{self.operations.get_player_name(player)}: Worker costs=${fmt_money(finances['worker_costs'])}\n"
+            tax_str = f"{self.operations.get_player_name(player)}: wealth=${fmt_money(finances['wealth_tax'])}, property=${fmt_money(finances['property_tax'])}"
             if finances.get('income_tax', 0):
-                tax_str += f", income=${finances['income_tax']}"
+                tax_str += f", income=${fmt_money(finances['income_tax'])}"
             tax_info += tax_str + "\n"
             grant = finances.get('government_grant', 0)
             if grant:
-                tax_info += f"  (Gov grant: +${grant})\n"
+                tax_info += f"  (Gov grant: +${fmt_money(grant)})\n"
             net_val = finances['net']
             net_sign = "+" if net_val > 0 else ""
-            net_info += f"{self.operations.get_player_name(player)}: {net_sign}${net_val}\n"
+            net_info += f"{self.operations.get_player_name(player)}: {net_sign}${fmt_money(net_val)}\n"
 
         # advance_year_complete eliminated bankrupt players; tell everyone.
         for player in result.get('eliminated_players', []) or []:
             self._announce_player_eliminated(player)
+        self._announce_winner_if_any()
 
         new_laws_info = ""
         new_laws = result.get('new_government_laws', [])
@@ -5108,14 +5785,19 @@ class MainWindow(QMainWindow):
                 'reduce_property_tax_5': 'Property tax reduction (15%) for favored player(s)',
                 'reduce_property_tax_15': 'Property tax reduction (15%) for favored player(s)',
                 'increase_property_tax_5': 'Property tax increase (15%) for unfavored player(s)',
-                'increase_property_tax_15': 'Property tax increase (15%) for unfavored player(s)',
+                'wealth_tax_law': 'Wealth tax up 0.1 point',
+                'wealth_tax_cut': 'Wealth tax down 0.1 point',
                 'audit_target': 'Government audit ordered for unfavored player(s)',
+                'worker_protection': 'Worker protection law: workers accept 5% more pay at least',
+                'property_tax_law': 'Property tax law: property tax 2% higher for good',
                 'tax_break': 'Tax break granted to favored player(s)',
             }
             lines = []
             for eff in new_laws:
                 t = eff.get('type')
                 label = law_labels.get(t, t or 'New law')
+                if eff.get('global'):
+                    label += " for every company"
                 lines.append(f"• {label}")
             new_laws_info = "\n---New Government Laws---\n" + "\n".join(lines) + "\n"
 
@@ -5127,9 +5809,37 @@ class MainWindow(QMainWindow):
             strike_info = "\n---Strikes---\n" + "\n".join(strike_lines) + "\n"
         
         
-        info = "\n".join([f"{self.operations.get_player_name(p)}: Money: ${self.operations.get_player_money(p)}" for p in result['active_players']])
+        info = "\n".join([f"{self.operations.get_player_name(p)}: Money: ${fmt_money(self.operations.get_player_money(p))}" for p in result['active_players']])
         
-        summary = profit_info + maintenance_info + resource_costs_info + line_maintenance_info + tax_info + net_info + new_laws_info + strike_info + "\n" + info
+        # Every line whose trains were too full to take everyone this year.
+        full_info = ""
+        turned_away = result.get('turned_away_riders') or {}
+        if turned_away:
+            map_lines = self.operations.get_map_lines()
+            full_lines = []
+            for line_name, count in sorted(turned_away.items(), key=lambda kv: -kv[1]):
+                line_obj = map_lines.get(line_name)
+                owner = self.operations.get_line_owner(line_obj) if line_obj is not None else None
+                owner_name = self.operations.get_player_name(owner) if owner is not None else "?"
+                shown = self.operations.displayed_riders(count)
+                text = f"{line_name} ({owner_name}) was full and turned away {shown:,} riders"
+                full_lines.append(text)
+                self.add_message(f"Year {new_year}: {text}.")
+            full_info = "\n---Full Trains (riders turned away)---\n" + "\n".join(full_lines) + "\n"
+        # Every line so crowded that riders stayed away (more than CROWDING_COMFORT_LOAD full).
+        crowded = result.get('crowded_riders') or {}
+        if crowded:
+            map_lines = self.operations.get_map_lines()
+            crowded_lines = []
+            for line_name, count in sorted(crowded.items(), key=lambda kv: -kv[1]):
+                line_obj = map_lines.get(line_name)
+                owner = self.operations.get_line_owner(line_obj) if line_obj is not None else None
+                owner_name = self.operations.get_player_name(owner) if owner is not None else "?"
+                shown = self.operations.displayed_riders(count)
+                crowded_lines.append(f"{line_name} ({owner_name}) was so crowded {shown:,} riders stayed away")
+            full_info += "\n---Crowded Trains (riders put off)---\n" + "\n".join(crowded_lines) + "\n"
+
+        summary = profit_info + maintenance_info + resource_costs_info + line_maintenance_info + tax_info + net_info + new_laws_info + strike_info + full_info + "\n" + info
         self.add_message(f"Year {new_year}: {info}")
         # Defer End of Year Summary dialog so status bar, button, and refresh complete first (feels faster)
         if not ai_auto_advancing:
@@ -5441,8 +6151,6 @@ class MainWindow(QMainWindow):
             self.marketplace_horses_trolleys_layout = self.player_tabs_dict[first_player_id]['marketplace_horses_trolleys_layout']
             self.marketplace_railcars_tab = self.player_tabs_dict[first_player_id]['marketplace_railcars_tab']
             self.marketplace_railcars_layout = self.player_tabs_dict[first_player_id]['marketplace_railcars_layout']
-            self.marketplace_workers_tab = self.player_tabs_dict[first_player_id]['marketplace_workers_tab']
-            self.marketplace_workers_layout = self.player_tabs_dict[first_player_id]['marketplace_workers_layout']
             self.marketplace_layout = self.marketplace_lines_layout
             self.map_tab = self.player_tabs_dict[first_player_id]['map_tab']
             self.map_layout = self.player_tabs_dict[first_player_id]['map_layout']
@@ -5451,27 +6159,33 @@ class MainWindow(QMainWindow):
             self.construction_subtabs = self.player_tabs_dict[first_player_id]['construction_subtabs']
             self.in_progress_layout = self.player_tabs_dict[first_player_id]['in_progress_layout']
             self.complete_jobs_layout = self.player_tabs_dict[first_player_id]['complete_jobs_layout']
-        if players:
-            for player in players:
-                self.DisplayRollingStockInfo(player)
-                player_id = self.operations.get_player_id(player)
-                if player_id in self.player_tabs_dict:
+        # (the marketplace, map and construction displays fill every player's tabs at once:
+        # one call each; other players' controls are hidden once at the end)
+        self._strip_controls_batch = getattr(self, '_strip_controls_batch', 0) + 1
+        try:
+            if players:
+                for player in players:
+                    self.DisplayRollingStockInfo(player)
+                if any(self.operations.get_player_id(p) in self.player_tabs_dict for p in players):
                     self.DisplayMarketplaceInfo()
                     self.DisplayMapInfo()
-        if players:
-            for player in players:
-                self.DisplayLinesControls(player)
-                self.DisplayWorkersControls(player)
-                self.DisplayGovernmentInfo(player)
-                try:
-                    self.DisplayLawInfo(player)
-                except Exception as e:
-                    player_id = self.operations.get_player_id(player)
-                    if player_id in self.player_tabs_dict:
-                        self.player_tabs_dict[player_id]['law_layout'].addWidget(QLabel(f"Error loading lawsuit info: {str(e)}"))
-        if players:
-            for player in players:
+            if players:
+                for player in players:
+                    self.DisplayLinesControls(player)
+                    self.DisplayWorkersControls(player)
+                    self.DisplayGovernmentInfo(player)
+                    try:
+                        self.DisplayLawInfo(player)
+                    except Exception as e:
+                        player_id = self.operations.get_player_id(player)
+                        if player_id in self.player_tabs_dict:
+                            self.player_tabs_dict[player_id]['law_layout'].addWidget(QLabel(f"Error loading lawsuit info: {str(e)}"))
+            if players:
                 self.refresh_construction_tab()
+        finally:
+            self._strip_controls_batch -= 1
+        if not self._strip_controls_batch:
+            self._strip_other_player_controls()
         self._apply_view_tab_visibility()
         self._remove_game_tab_close_button()
         self._remove_assigned_player_tab_close_button()
@@ -5508,8 +6222,7 @@ class MainWindow(QMainWindow):
                               'marketplace_locomotives_tab', 'marketplace_locomotives_layout', 'marketplace_railcars_tab',
                               'marketplace_railcars_layout', 'marketplace_ferries_tab', 'marketplace_ferries_layout',
                               'marketplace_horses_trolleys_tab', 'marketplace_horses_trolleys_layout',
-                              'marketplace_resources_tab', 'marketplace_resources_layout', 'marketplace_workers_tab',
-                              'marketplace_workers_layout'):
+                              'marketplace_resources_tab', 'marketplace_resources_layout'):
                         if k in d:
                             setattr(self, k, d[k])
                     self.map_tab = d.get('map_tab')
@@ -5524,6 +6237,7 @@ class MainWindow(QMainWindow):
                 self._apply_view_only_state()
         self.tabs.currentChanged.connect(_on_tab_changed)
         self.tabs.currentChanged.connect(self._on_main_tab_shown_for_layout)
+        self.tabs.currentChanged.connect(lambda _i: self._refresh_finance_if_showing())
         self._on_main_tab_shown_for_layout(self.tabs.currentIndex())
         self._apply_view_only_state()
         self.update_status_bar()
@@ -5596,7 +6310,7 @@ class MainWindow(QMainWindow):
                 selected_cars = []
             
             try:
-                self.operations.assemble_trainset_complete(current_player, selected_loco, selected_cars)
+                self.operations.submit_move(current_player, 'assemble_trainset', locomotive=selected_loco, railcars=selected_cars)
                 self.add_message("Trainset created successfully.")
                 QMessageBox.information(dlg, "Trainset Created", "Trainset created successfully!")
                 dlg.close()
@@ -5642,8 +6356,12 @@ class MainWindow(QMainWindow):
     def AssignTrainsetButton(self, layout=None):
         self.assign_trainset_button = QPushButton("Assign Trainset to Line")
         self.assign_trainset_button.clicked.connect(self.on_assign_trainset_clicked)
+        # Buses go on bus lines and ferries on ferry lines (the same action the AIs use).
+        self.assign_road_water_button = QPushButton("Assign Bus / Ferry to Line")
+        self.assign_road_water_button.clicked.connect(self.on_assign_road_water_vehicle_clicked)
         if layout is not None:
             layout.addWidget(self.assign_trainset_button)
+            layout.addWidget(self.assign_road_water_button)
         elif hasattr(self, 'lines_layout') and self.lines_layout:
             self.lines_layout.addWidget(self.assign_trainset_button)
         else:
@@ -5692,6 +6410,14 @@ class MainWindow(QMainWindow):
             QMessageBox.warning(self, "No Active Players", "No active players remaining.")
             return
         current_year = self.operations.get_year()
+        # Multiple units: one size (cars per unit) for all of them.
+        from vehicle import is_multiple_unit
+        unit_size = None
+        if is_multiple_unit(sale_items[0].get_item()):
+            from qt_auxilliary import ask_multiple_unit_size
+            unit_size = ask_multiple_unit_size(self, self.operations, sale_items[0], current_player, current_year)
+            if unit_size is None:
+                return
         bought = []
         error = None
         for _ in range(quantity):
@@ -5700,7 +6426,7 @@ class MainWindow(QMainWindow):
                 error = "No more units are available."
                 break
             try:
-                bought.append(self.operations.buy_vehicle_complete(sale_item, current_player, current_year))
+                bought.append(self.operations.submit_move(current_player, 'buy_vehicle', sale_item=sale_item, unit_size=unit_size))
             except ValueError as e:
                 error = str(e)
                 break
@@ -5714,8 +6440,8 @@ class MainWindow(QMainWindow):
             self.check_and_eliminate_player(current_player)
             total = sum(int(r.get('price') or 0) for r in bought)
             name = bought[0].get('item_name') or 'item'
-            self.add_message(f"Purchased {len(bought)} × {name} for ${total}.")
-            msg = f"Bought {len(bought)} of {quantity} × {name} for ${total} in total."
+            self.add_message(f"Purchased {len(bought)} × {name} for ${fmt_money(total)}.")
+            msg = f"Bought {len(bought)} of {quantity} × {name} for ${fmt_money(total)} in total."
             if error:
                 msg += f"\n\nStopped: {error}"
             QMessageBox.information(self, "Purchase Complete", msg)
@@ -5731,13 +6457,13 @@ class MainWindow(QMainWindow):
         
         current_year = self.operations.get_year()
         try:
-            result = self.operations.buy_vehicle_complete(sale_item, current_player, current_year)
+            result = self.operations.submit_move(current_player, 'buy_vehicle', sale_item=sale_item)
             self.DisplayMarketplaceInfo()
             self.update_status_bar()
             self.DisplayRollingStockInfo(current_player)
             QApplication.processEvents()
             self.check_and_eliminate_player(current_player)
-            self.add_message(f"Purchased {result['item_name']} for ${result['price']}.")
+            self.add_message(f"Purchased {result['item_name']} for ${fmt_money(result['price'])}.")
             
             from vehicle import Trainset
             trainset = result['item']
@@ -5752,8 +6478,8 @@ class MainWindow(QMainWindow):
                     f"Locomotive: {result['item_name']}\n"
                     f"Capacity: {result['capacity']}\n"
                     f"{quality_text}"
-                    f"Cost: ${result['price']}\n"
-                    f"Remaining Money: ${result['remaining_money']}\n\n"
+                    f"Cost: ${fmt_money(result['price'])}\n"
+                    f"Remaining Money: ${fmt_money(result['remaining_money'])}\n\n"
                     f"Note: Line quality (affecting ridership) depends on maintenance workers assigned to the line."
                 )
                 QMessageBox.information(self, "Trainset Purchased", item_info)
@@ -5769,8 +6495,16 @@ class MainWindow(QMainWindow):
             return
         
         current_year = self.operations.get_year()
+        # A multiple unit is bought whole: ask how many cars it has (fixed from then on).
+        from vehicle import is_multiple_unit
+        unit_size = None
+        if is_multiple_unit(sale_item.get_item()):
+            from qt_auxilliary import ask_multiple_unit_size
+            unit_size = ask_multiple_unit_size(self, self.operations, sale_item, current_player, current_year)
+            if unit_size is None:
+                return
         try:
-            result = self.operations.buy_vehicle_complete(sale_item, current_player, current_year)
+            result = self.operations.submit_move(current_player, 'buy_vehicle', sale_item=sale_item, unit_size=unit_size)
             self.DisplayMarketplaceInfo()
             self.update_status_bar()
             from vehicle import Locomotive, Ferry, Bus, Railcar
@@ -5781,30 +6515,34 @@ class MainWindow(QMainWindow):
                 self.DisplayRollingStockInfo(current_player)
             QApplication.processEvents()
             self.check_and_eliminate_player(current_player)
-            self.add_message(f"Purchased {result['item_name']} for ${result['price']}.")
+            self.add_message(f"Purchased {result['item_name']} for ${fmt_money(result['price'])}.")
             
-            if isinstance(item, Locomotive):
+            from vehicle import Trainset as _Trainset
+            if isinstance(item, _Trainset):
+                from qt_auxilliary import multiple_unit_purchase_message
+                item_info = multiple_unit_purchase_message(result)
+            elif isinstance(item, Locomotive):
                 item_info = (
                     f"Locomotive purchased!\n"
                     f"Name: {result['item_name']}\n"
-                    f"Cost: ${result['price']}\n"
-                    f"Remaining Money: ${result['remaining_money']}\n\n"
+                    f"Cost: ${fmt_money(result['price'])}\n"
+                    f"Remaining Money: ${fmt_money(result['remaining_money'])}\n\n"
                     f"You can assemble this locomotive with railcars to create a trainset."
                 )
             elif isinstance(item, Ferry):
                 item_info = (
                     f"Ferry purchased!\n"
                     f"Name: {result['item_name']}\n"
-                    f"Cost: ${result['price']}\n"
-                    f"Remaining Money: ${result['remaining_money']}\n\n"
+                    f"Cost: ${fmt_money(result['price'])}\n"
+                    f"Remaining Money: ${fmt_money(result['remaining_money'])}\n\n"
                     f"Capacity: {result['capacity']} passengers"
                 )
             elif isinstance(item, Bus):
                 item_info = (
                     f"Bus purchased!\n"
                     f"Name: {result['item_name']}\n"
-                    f"Cost: ${result['price']}\n"
-                    f"Remaining Money: ${result['remaining_money']}\n\n"
+                    f"Cost: ${fmt_money(result['price'])}\n"
+                    f"Remaining Money: ${fmt_money(result['remaining_money'])}\n\n"
                     f"Capacity: {result['capacity']} passengers"
                 )
             elif isinstance(item, Railcar):
@@ -5812,12 +6550,12 @@ class MainWindow(QMainWindow):
                     f"Railcar purchased!\n"
                     f"Name: {result['item_name']}\n"
                     f"Capacity: {result['capacity']}\n"
-                    f"Cost: ${result['price']}\n"
-                    f"Remaining Money: ${result['remaining_money']}\n\n"
+                    f"Cost: ${fmt_money(result['price'])}\n"
+                    f"Remaining Money: ${fmt_money(result['remaining_money'])}\n\n"
                     f"You can assemble this railcar with a locomotive to create a trainset."
                 )
             else:
-                item_info = f"Item purchased!\nCost: ${result['price']}\nRemaining Money: ${result['remaining_money']}"
+                item_info = f"Item purchased!\nCost: ${fmt_money(result['price'])}\nRemaining Money: ${fmt_money(result['remaining_money'])}"
             
             QMessageBox.information(self, "Item Purchased", item_info)
         except Exception as e:
@@ -5839,7 +6577,7 @@ class MainWindow(QMainWindow):
             price = self.operations.get_effective_marketplace_price_for_player(
                 current_player, sale_item.get_price(current_year=current_year),
             )
-            purchased = self.operations.buy_line_by_purchase(sale_item, current_player)
+            purchased = self.operations.submit_move(current_player, 'buy_line', sale_item=sale_item)
             if not purchased:
                 QMessageBox.warning(self, "Purchase Failed", "Insufficient funds or line unavailable.")
                 return
@@ -5849,12 +6587,12 @@ class MainWindow(QMainWindow):
             self._schedule_ai_map_refresh()
             QApplication.processEvents()
             self.check_and_eliminate_player(current_player)
-            self.add_message(f"Purchased line '{purchased.name}' for ${price}.")
+            self.add_message(f"Purchased line '{purchased.name}' for ${fmt_money(price)}.")
             QMessageBox.information(
                 self,
                 "Line Purchased",
-                f"Line '{purchased.name}' purchased for ${price}.\n"
-                f"Remaining Money: ${self.operations.get_player_money(current_player)}",
+                f"Line '{purchased.name}' purchased for ${fmt_money(price)}.\n"
+                f"Remaining Money: ${fmt_money(self.operations.get_player_money(current_player))}",
             )
         except Exception as e:
             QMessageBox.warning(self, "Error", str(e))
@@ -5971,7 +6709,7 @@ class MainWindow(QMainWindow):
                 selected_railcars = []
             
             try:
-                result = self.operations.assemble_trainset_complete(current_player, selected_loco, selected_railcars)
+                result = self.operations.submit_move(current_player, 'assemble_trainset', locomotive=selected_loco, railcars=selected_railcars)
                 QMessageBox.information(dlg, "Trainset Assembled", 
                     f"Trainset assembled!\nLocomotive: {result['locomotive_name']}\nRailcars: {result['railcars_count']}\nCapacity: {result['capacity']}")
                 dlg.close()
@@ -5980,6 +6718,62 @@ class MainWindow(QMainWindow):
         
         assemble_btn.clicked.connect(do_assemble)
         cancel_btn.clicked.connect(dlg.close)
+        dlg.exec()
+
+    def on_assign_road_water_vehicle_clicked(self):
+        """Put one of the company's spare buses on a bus line, or a ferry or boat on a ferry line."""
+        from line import Bus as BusLine, Ferry as FerryLine
+        from vehicle import Bus as BusVehicle
+        current_player = self.operations.get_current_player(self.current_player_index)
+        if not current_player:
+            QMessageBox.warning(self, "No Active Players", "No active players remaining.")
+            return
+        spare = self.operations.get_unassigned_road_and_water_vehicles(current_player)
+        if not spare:
+            QMessageBox.information(self, "Assign Bus / Ferry", "No spare buses or ferries. Buy them in the Marketplace.")
+            return
+        lines = self.operations.get_map().get_lines_by_name() or {}
+        own = [n for n in (self.operations.get_player_line_names(current_player) or []) if n in lines]
+        dlg = QDialog(self)
+        dlg.setWindowTitle("Assign Bus / Ferry to Line")
+        layout = QVBoxLayout(dlg)
+        layout.addWidget(QLabel("Select vehicle:"))
+        vehicle_combo = QComboBox()
+        vehicle_combo.addItems([f"{getattr(v, 'name', type(v).__name__)} ({getattr(v, 'capacity', 0)} seats)" for v in spare])
+        layout.addWidget(vehicle_combo)
+        layout.addWidget(QLabel("Select line:"))
+        line_combo = QComboBox()
+        layout.addWidget(line_combo)
+
+        def fitting_lines():
+            v = spare[vehicle_combo.currentIndex()]
+            kind = BusLine if isinstance(v, BusVehicle) else FerryLine
+            names = [n for n in own if isinstance(lines[n], kind)]
+            line_combo.clear()
+            line_combo.addItems(names)
+        vehicle_combo.currentIndexChanged.connect(lambda _i: fitting_lines())
+        fitting_lines()
+        buttons = QHBoxLayout()
+        ok, cancel = QPushButton("Assign"), QPushButton("Cancel")
+        buttons.addWidget(ok)
+        buttons.addWidget(cancel)
+        layout.addLayout(buttons)
+
+        def do_assign():
+            name = line_combo.currentText()
+            if not name:
+                QMessageBox.warning(dlg, "Assign Bus / Ferry", "You have no line of that kind.")
+                return
+            try:
+                self.operations.submit_move(current_player, 'assign_vehicle', vehicle=spare[vehicle_combo.currentIndex()], line_name=name)
+            except Exception as e:
+                QMessageBox.warning(dlg, "Assignment Failed", str(e))
+                return
+            dlg.close()
+            self.add_message(f"Vehicle assigned to {name}.")
+            self.DisplayRollingStockInfo(current_player)
+        ok.clicked.connect(do_assign)
+        cancel.clicked.connect(dlg.close)
         dlg.exec()
 
     def on_assign_trainset_clicked(self):
@@ -6048,20 +6842,22 @@ class MainWindow(QMainWindow):
             engineer_count = self.operations.get_player_engineer_count(current_player)
             assigned_count = self.operations.get_player_assigned_trainsets_count(current_player)
             if assigned_count >= engineer_count:
-                QMessageBox.warning(self, "Insufficient Engineers", 
+                QMessageBox.warning(dlg, "Insufficient Engineers",
                     f"You need at least {assigned_count + 1} engineers to assign this trainset.\n"
                     f"You currently have {engineer_count} engineers.\n"
-                    f"Please rent more engineers from the Workers tab in the Marketplace.")
+                    f"Hire engineers in the Rolling Stock or Workers tab.")
                 return
             
             
             try:
-                self.operations.assign_trainset_to_line(selected_ts, selected_line)
-                self.add_message(f"Trainset assigned to {selected_line}.")
-                QMessageBox.information(self, "Assigned", f"Trainset assigned to {selected_line}")
+                self.operations.submit_move(self._acting_player(), 'assign_trainset', trainset=selected_ts, line_name=selected_line)
             except Exception as e:
-                QMessageBox.warning(self, "Assignment Failed", str(e))
+                QMessageBox.warning(dlg, "Assignment Failed", str(e))
+                return
             dlg.close()
+            self.add_message(f"Trainset assigned to {selected_line}.")
+            self.DisplayRollingStockInfo(current_player)
+            QMessageBox.information(self, "Assigned", f"Trainset assigned to {selected_line}")
 
         ok.clicked.connect(do_assign)
         cancel.clicked.connect(dlg.close)
@@ -6105,7 +6901,22 @@ class MainWindow(QMainWindow):
     def on_station_clicked(self, x: float, y: float, stations: list):
         if not stations:
             return
-        
+        # A merged hub (several stops at one spot, or one stop on several lines) is one station.
+        by_spot = {}
+        for station, line_name, line in stations:
+            spot = (round(float(station.get_x()), 2), round(float(station.get_y()), 2))
+            by_spot.setdefault(spot, []).append((station, line_name, line))
+        if len(by_spot) == 1:
+            entries = next(iter(by_spot.values()))
+            station, line_name, line = entries[0]
+            hub = []
+            for st, _ln, _l in entries:
+                if all(st is not other for other in hub):
+                    hub.append(st)
+            self.show_station_edit_dialog(station, line_name, line, x, y,
+                                          hub_stations=hub if len(hub) > 1 else None)
+            return
+        stations = [entries[0] for entries in by_spot.values()]
         if len(stations) == 1:
             station, line_name, line = stations[0]
             self.show_station_edit_dialog(station, line_name, line, x, y)
@@ -6171,14 +6982,14 @@ class MainWindow(QMainWindow):
                                 self,
                                 "Confirm Add Station",
                                 f"Build station '{station_name}' at the clicked location ({grid_x}, {grid_y}) on line '{selected_line}'?\n\n"
-                                f"Cost: ${cost}. The station will be added to the construction tab.",
+                                f"Cost: ${fmt_money(cost)}. The station will be added to the construction tab.",
                                 QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
                                 QMessageBox.StandardButton.No
                             )
                             if reply != QMessageBox.StandardButton.Yes:
                                 return
                             try:
-                                result = self.operations.create_station_complete(station_name, grid_x, grid_y, current_player, [selected_line])
+                                result = self.operations.submit_move(current_player, 'create_station', station_name=station_name, x=grid_x, y=grid_y, line_names=[selected_line])
                                 self.update_status_bar()
                                 # Clear station creation state
                                 if not hasattr(self, '_station_creation_state'):
@@ -6275,9 +7086,133 @@ class MainWindow(QMainWindow):
         layout.addWidget(self._last_year_performance_label(line=line))
         layout.addWidget(QLabel(f"Profit (this year): ${stats['profit']:,}"))
         layout.addWidget(QLabel(f"Maintenance: ${stats['maintenance']:,}"))
-        if hasattr(line, 'schedule'):
+        if hasattr(line, 'schedule') and not hasattr(line, 'set_schedule_frequency'):
             layout.addWidget(QLabel(f"Schedule: {self.operations.get_line_schedule_display(line)}"))
-        
+        # Schedule (for lines with one): editable by the owner, view-only for everyone else.
+        schedule_box = None
+        if hasattr(line, 'schedule') and hasattr(line, 'set_schedule_frequency'):
+            from game_presets import SCHEDULE_FREQUENCY_STEP, format_schedule_frequency
+            schedule_group = QGroupBox(
+                "Schedule (trains/hour)" if is_owner else "Schedule (trains/hour) — view only"
+            )
+            schedule_layout = QVBoxLayout()
+            schedule_controls = QHBoxLayout()
+            def schedule_spin_max(period: str) -> float:
+                if hasattr(line, 'get_max_frequency_per_hour'):
+                    return max(0.0, float(line.get_max_frequency_per_hour(period)))
+                return 60.0
+
+            def _make_schedule_spin(period: str, default: float) -> QDoubleSpinBox:
+                spin = QDoubleSpinBox()
+                spin.setMinimum(0.0)
+                spin.setMaximum(schedule_spin_max(period))
+                spin.setSingleStep(SCHEDULE_FREQUENCY_STEP)
+                spin.setDecimals(2)
+                stored = float(getattr(line, 'schedule', {}).get(period, default) or 0)
+                spin.setValue(min(stored, spin.maximum()))
+                spin.setToolTip(
+                    "Trains per hour in this period. Below 1/hr shows as an interval "
+                    "(e.g. 0.5 = one train every 2 hours)."
+                )
+                if not is_owner:
+                    from PyQt6.QtWidgets import QAbstractSpinBox
+                    spin.setReadOnly(True)
+                    spin.setButtonSymbols(QAbstractSpinBox.ButtonSymbols.NoButtons)
+                    spin.setToolTip("Another company's timetable (trains per hour); only its owner can change it.")
+                return spin
+
+            peak_label = QLabel("Peak:")
+            peak_spin = _make_schedule_spin('peak', 4.0)
+            schedule_controls.addWidget(peak_label)
+            schedule_controls.addWidget(peak_spin)
+            off_peak_label = QLabel("Off Peak:")
+            off_peak_spin = _make_schedule_spin('off_peak', 2.0)
+            schedule_controls.addWidget(off_peak_label)
+            schedule_controls.addWidget(off_peak_spin)
+            night_label = QLabel("Night:")
+            night_spin = _make_schedule_spin('night', 1.0)
+            schedule_controls.addWidget(night_label)
+            schedule_controls.addWidget(night_spin)
+            max_freq_label = QLabel(
+                f"Max: {format_schedule_frequency(line.get_max_frequency_per_hour('peak'))}"
+                if hasattr(line, 'get_max_frequency_per_hour') else ""
+            )
+            schedule_controls.addWidget(max_freq_label)
+            schedule_layout.addLayout(schedule_controls)
+
+            schedule_summary_label = QLabel("")
+            schedule_layout.addWidget(schedule_summary_label)
+
+            def refresh_schedule_summary():
+                schedule_summary_label.setText(
+                    "Peak: "
+                    f"{format_schedule_frequency(peak_spin.value())} · "
+                    "Off peak: "
+                    f"{format_schedule_frequency(off_peak_spin.value())} · "
+                    "Night: "
+                    f"{format_schedule_frequency(night_spin.value())}"
+                )
+
+            current_year = self.operations.get_year()
+            schedule_cost_label = QLabel("")
+            schedule_cost_label.setToolTip(
+                "Train operating cost (fuel per train-hour) at this timetable, line capacity, and previous-year ridership."
+            )
+            schedule_layout.addWidget(schedule_cost_label)
+
+            def refresh_schedule_cost_label():
+                year = self.operations.get_year()
+                schedule = {
+                    'peak': peak_spin.value(),
+                    'off_peak': off_peak_spin.value(),
+                    'night': night_spin.value(),
+                }
+                annual = self.operations.get_line_operating_cost(line, schedule=schedule, year=year)
+                train_hours = self.operations.get_line_train_hours(line, schedule=schedule)
+                per_hour = self.operations.get_schedule_operating_cost_per_train_hour(year, line)
+                capacity = self.operations.get_line_annual_capacity(line, schedule=schedule)
+                prev_riders = self.operations.get_line_previous_year_ridership(line)
+                total_riders = self.operations.get_line_ridership_for_year(line, year)
+                schedule_cost_label.setText(
+                    f"Operating cost (fuel, crew, upkeep): ${annual:,} a year ({train_hours:,.0f} train-hours at ${per_hour:,.2f}, {year})\n"
+                    f"Capacity: {capacity:,} passengers/year\n"
+                    f"Previous year riders: {self.operations.displayed_riders(prev_riders):,}\n"
+                    f"Total riders/year: {self.operations.displayed_riders(total_riders):,}"
+                )
+
+            refresh_schedule_cost_label()
+            refresh_schedule_summary()
+
+            def update_schedule():
+                self.operations.submit_move(self._acting_player(), 'set_schedule', line=line, schedule={
+                    'peak': peak_spin.value(),
+                    'off_peak': off_peak_spin.value(),
+                    'night': night_spin.value(),
+                })
+                for spin, period in (
+                    (peak_spin, 'peak'), (off_peak_spin, 'off_peak'), (night_spin, 'night')
+                ):
+                    spin.setMaximum(schedule_spin_max(period))
+                    actual = float(line.schedule.get(period, 0) or 0)
+                    if abs(spin.value() - actual) > 1e-9:
+                        spin.blockSignals(True)
+                        spin.setValue(actual)
+                        spin.blockSignals(False)
+                if hasattr(line, 'get_max_frequency_per_hour'):
+                    max_freq_label.setText(
+                        f"Max: {format_schedule_frequency(line.get_max_frequency_per_hour('peak'))}"
+                    )
+                refresh_schedule_cost_label()
+                refresh_schedule_summary()
+            if is_owner:
+                peak_spin.valueChanged.connect(update_schedule)
+                off_peak_spin.valueChanged.connect(update_schedule)
+                night_spin.valueChanged.connect(update_schedule)
+            schedule_group.setLayout(schedule_layout)
+            schedule_box = schedule_group
+            if not is_owner:
+                layout.addWidget(schedule_group)
+
         if is_owner:
             fare_row = QHBoxLayout()
             self._add_line_fare_controls(line, fare_row)
@@ -6288,120 +7223,9 @@ class MainWindow(QMainWindow):
             name_edit = QLineEdit(stats['name'])
             name_layout.addWidget(name_edit)
             layout.addLayout(name_layout)
+            if schedule_box is not None:
+                layout.addWidget(schedule_box)
             
-            # Schedule controls (for lines with schedule)
-            if hasattr(line, 'schedule') and hasattr(line, 'set_schedule_frequency'):
-                from game_presets import SCHEDULE_FREQUENCY_STEP, format_schedule_frequency
-                schedule_group = QGroupBox("Schedule (trains/hour)")
-                schedule_layout = QVBoxLayout()
-                schedule_controls = QHBoxLayout()
-                def schedule_spin_max(period: str) -> float:
-                    if hasattr(line, 'get_max_frequency_per_hour'):
-                        return max(0.0, float(line.get_max_frequency_per_hour(period)))
-                    return 60.0
-
-                def _make_schedule_spin(period: str, default: float) -> QDoubleSpinBox:
-                    spin = QDoubleSpinBox()
-                    spin.setMinimum(0.0)
-                    spin.setMaximum(schedule_spin_max(period))
-                    spin.setSingleStep(SCHEDULE_FREQUENCY_STEP)
-                    spin.setDecimals(2)
-                    stored = float(getattr(line, 'schedule', {}).get(period, default) or 0)
-                    spin.setValue(min(stored, spin.maximum()))
-                    spin.setToolTip(
-                        "Trains per hour in this period. Below 1/hr shows as an interval "
-                        "(e.g. 0.5 = one train every 2 hours)."
-                    )
-                    return spin
-
-                peak_label = QLabel("Peak:")
-                peak_spin = _make_schedule_spin('peak', 4.0)
-                schedule_controls.addWidget(peak_label)
-                schedule_controls.addWidget(peak_spin)
-                off_peak_label = QLabel("Off Peak:")
-                off_peak_spin = _make_schedule_spin('off_peak', 2.0)
-                schedule_controls.addWidget(off_peak_label)
-                schedule_controls.addWidget(off_peak_spin)
-                night_label = QLabel("Night:")
-                night_spin = _make_schedule_spin('night', 1.0)
-                schedule_controls.addWidget(night_label)
-                schedule_controls.addWidget(night_spin)
-                max_freq_label = QLabel(
-                    f"Max: {format_schedule_frequency(line.get_max_frequency_per_hour('peak'))}"
-                    if hasattr(line, 'get_max_frequency_per_hour') else ""
-                )
-                schedule_controls.addWidget(max_freq_label)
-                schedule_layout.addLayout(schedule_controls)
-
-                schedule_summary_label = QLabel("")
-                schedule_layout.addWidget(schedule_summary_label)
-
-                def refresh_schedule_summary():
-                    schedule_summary_label.setText(
-                        "Peak: "
-                        f"{format_schedule_frequency(peak_spin.value())} · "
-                        "Off peak: "
-                        f"{format_schedule_frequency(off_peak_spin.value())} · "
-                        "Night: "
-                        f"{format_schedule_frequency(night_spin.value())}"
-                    )
-
-                current_year = self.operations.get_year()
-                schedule_cost_label = QLabel("")
-                schedule_cost_label.setToolTip(
-                    "Annual schedule cost per trainset, line capacity, and previous-year ridership."
-                )
-                schedule_layout.addWidget(schedule_cost_label)
-
-                def refresh_schedule_cost_label():
-                    year = self.operations.get_year()
-                    schedule = {
-                        'peak': peak_spin.value(),
-                        'off_peak': off_peak_spin.value(),
-                        'night': night_spin.value(),
-                    }
-                    annual = self.operations.get_schedule_operating_cost_per_train_year(
-                        year, schedule=schedule,
-                    )
-                    capacity = self.operations.get_line_annual_capacity(line, schedule=schedule)
-                    prev_riders = self.operations.get_line_previous_year_ridership(line)
-                    total_riders = self.operations.get_line_ridership_for_year(line, year)
-                    schedule_cost_label.setText(
-                        f"Operating cost: ${annual:.2f} per train-year ({year})\n"
-                        f"Capacity: {capacity:,} passengers/year\n"
-                        f"Previous year riders: {self.operations.displayed_riders(prev_riders):,}\n"
-                        f"Total riders/year: {self.operations.displayed_riders(total_riders):,}"
-                    )
-
-                refresh_schedule_cost_label()
-                refresh_schedule_summary()
-
-                def update_schedule():
-                    self.operations.set_line_schedule(line, {
-                        'peak': peak_spin.value(),
-                        'off_peak': off_peak_spin.value(),
-                        'night': night_spin.value(),
-                    })
-                    for spin, period in (
-                        (peak_spin, 'peak'), (off_peak_spin, 'off_peak'), (night_spin, 'night')
-                    ):
-                        spin.setMaximum(schedule_spin_max(period))
-                        actual = float(line.schedule.get(period, 0) or 0)
-                        if abs(spin.value() - actual) > 1e-9:
-                            spin.blockSignals(True)
-                            spin.setValue(actual)
-                            spin.blockSignals(False)
-                    if hasattr(line, 'get_max_frequency_per_hour'):
-                        max_freq_label.setText(
-                            f"Max: {format_schedule_frequency(line.get_max_frequency_per_hour('peak'))}"
-                        )
-                    refresh_schedule_cost_label()
-                    refresh_schedule_summary()
-                peak_spin.valueChanged.connect(update_schedule)
-                off_peak_spin.valueChanged.connect(update_schedule)
-                night_spin.valueChanged.connect(update_schedule)
-                schedule_group.setLayout(schedule_layout)
-                layout.addWidget(schedule_group)
             
             # Extensions are drawn on the map (the old typed-coordinates box is gone).
             extend_btn = QPushButton("Extend on Map…")
@@ -6428,7 +7252,7 @@ class MainWindow(QMainWindow):
                     QMessageBox.warning(dlg, "Error", "Line name cannot be empty.")
                     return
                 try:
-                    self.operations.rename_line(line, new_name)
+                    self.operations.submit_move(self._acting_player(), 'rename_line', line=line, new_name=new_name)
                     QMessageBox.information(dlg, "Line Updated", "Line name has been updated.")
                     dlg.close()
                     self._refresh_after_human_line_build()
@@ -6446,12 +7270,22 @@ class MainWindow(QMainWindow):
         dlg.setLayout(layout)
         dlg.exec()
     
-    def show_station_edit_dialog(self, station, line_name, line, x: int, y: int):
+    def show_station_edit_dialog(self, station, line_name, line, x: int, y: int, hub_stations: list = None):
+        """Edit a station; ``hub_stations``: every stop of a merged hub at this spot, edited as one
+        station (one name, the lines of all of them)."""
         current_player = self.operations.get_current_player(self.current_player_index)
-        line_names = (
-            station.get_line_names() if hasattr(station, 'get_line_names')
-            else getattr(station, 'line_names', [])
-        )
+        hub = list(hub_stations or [station])
+
+        def _lines_of(st):
+            return list(st.get_line_names() if hasattr(st, 'get_line_names') else getattr(st, 'line_names', []) or [])
+
+        line_names = []
+        line_station = {}  # line -> the stop of the hub that serves it
+        for st in hub:
+            for ln in _lines_of(st):
+                if ln not in line_station:
+                    line_station[ln] = st
+                    line_names.append(ln)
         can_edit = True
         if current_player and line_names:
             for ln in line_names:
@@ -6466,7 +7300,10 @@ class MainWindow(QMainWindow):
         layout = QVBoxLayout()
         
         layout.addWidget(QLabel(f"Station: {station.name} at ({x}, {y})"))
-        layout.addWidget(QLabel(f"Current line: {line_name}"))
+        if len(line_names) > 1:
+            layout.addWidget(QLabel(f"Merged hub — {len(line_names)} lines: {', '.join(line_names)}"))
+        else:
+            layout.addWidget(QLabel(f"Current line: {line_name}"))
         layout.addWidget(self._last_year_performance_label(station=station))
         
         if not can_edit:
@@ -6493,7 +7330,7 @@ class MainWindow(QMainWindow):
         player_line_names = self.operations.get_player_line_names(current_player) if current_player else []
         
         line_checkboxes = {}
-        for line_name in station.get_line_names():
+        for line_name in line_names:
             checkbox = QCheckBox(line_name)
             checkbox.setChecked(True)
             line_list_layout.addWidget(checkbox)
@@ -6504,6 +7341,11 @@ class MainWindow(QMainWindow):
                 if current_player and line_name in player_line_names:
                     checkbox = QCheckBox(line_name)
                     checkbox.setChecked(False)
+                    # Only a line that passes close to the station can stop there.
+                    if not self.operations.station_can_serve_line(station, line_name):
+                        checkbox.setEnabled(False)
+                        checkbox.setText(f"{line_name} (too far away)")
+                        checkbox.setToolTip("This line does not pass close enough to the station to stop there.")
                     line_list_layout.addWidget(checkbox)
                     line_checkboxes[line_name] = checkbox
         
@@ -6531,7 +7373,7 @@ class MainWindow(QMainWindow):
             lines_to_add = []
             lines_to_remove = []
             
-            original_line_names = set(station.get_line_names())
+            original_line_names = set(line_names)
             selected_line_names = set()
             
             for line_name, checkbox in line_checkboxes.items():
@@ -6545,11 +7387,18 @@ class MainWindow(QMainWindow):
                     lines_to_remove.append(line_name)
             
             try:
-                if new_name != station.name:
-                    self.operations.rename_station(station, new_name)
-                
-                if lines_to_add or lines_to_remove:
-                    self.operations.modify_station_lines(station, lines_to_add, lines_to_remove)
+                # A hub is one station: one name for all of its stops; a line comes off the stop
+                # that serves it, and new lines join the stop that was clicked.
+                for st in hub:
+                    if new_name != st.name:
+                        self.operations.submit_move(self._acting_player(), 'rename_station', station=st, new_name=new_name)
+                removals = {}
+                for ln in lines_to_remove:
+                    removals.setdefault(id(line_station[ln]), (line_station[ln], []))[1].append(ln)
+                for st, lns in removals.values():
+                    self.operations.submit_move(self._acting_player(), 'modify_station_lines', station=st, add=[], remove=lns)
+                if lines_to_add:
+                    self.operations.submit_move(self._acting_player(), 'modify_station_lines', station=station, add=lines_to_add, remove=[])
                 
                 self.add_message("Station updated.")
                 QMessageBox.information(dlg, "Station Updated", "Station has been updated successfully.")
@@ -6599,12 +7448,12 @@ class MainWindow(QMainWindow):
             new_line = line_combo.currentData()
             try:
                 if new_line:
-                    self.operations.assign_trainset_to_line(trainset, new_line)
+                    self.operations.submit_move(player, 'assign_trainset', trainset=trainset, line_name=new_line)
                     self.add_message(f"Trainset assigned to line '{new_line}'.")
                     QMessageBox.information(dlg, "Line Assignment Changed", f"Trainset assigned to line '{new_line}'.")
                 else:
                     if self.operations.get_trainset_line_assignment(trainset):
-                        self.operations.unassign_trainset_complete(trainset)
+                        self.operations.submit_move(player, 'unassign_trainset', trainset=trainset)
                     QMessageBox.information(dlg, "Line Assignment Changed", "Trainset unassigned from line.")
                 dlg.close()
                 self.DisplayRollingStockInfo(player)
@@ -6656,7 +7505,7 @@ class MainWindow(QMainWindow):
             selected_ts = ts_combo.currentData()
             try:
                 
-                result = self.operations.unassign_trainset_complete(selected_ts)
+                result = self.operations.submit_move(current_player, 'unassign_trainset', trainset=selected_ts)
                 self.add_message(f"Trainset unassigned from {result['line_name']}.")
                 QMessageBox.information(self, "Unassigned", f"Trainset unassigned from {result['line_name']}")
                 dlg.close()
@@ -6707,18 +7556,21 @@ class MainWindow(QMainWindow):
             eng_count = self.operations.get_player_engineer_count(current_player)
             asgn_count = self.operations.get_player_assigned_trainsets_count(current_player)
             if asgn_count >= eng_count:
-                QMessageBox.warning(self, "Insufficient Engineers",
+                QMessageBox.warning(dlg, "Insufficient Engineers",
                     f"You need at least {asgn_count + 1} engineers to assign this trainset.\n"
-                    f"You currently have {eng_count} engineers.")
+                    f"You currently have {eng_count} engineers.\n"
+                    f"Hire engineers in the Rolling Stock or Workers tab.")
                 return
             try:
-                self.operations.assign_trainset_to_line(trainset, selected_line)
-                self.add_message(f"Trainset assigned to {selected_line}.")
-                QMessageBox.information(self, "Assigned", f"Trainset assigned to {selected_line}")
-                dlg.close()
-                self.DisplayRollingStockInfo(player)
+                self.operations.submit_move(current_player, 'assign_trainset', trainset=trainset, line_name=selected_line)
             except Exception as e:
-                QMessageBox.warning(self, "Assignment Failed", str(e))
+                QMessageBox.warning(dlg, "Assignment Failed", str(e))
+                return
+            # Close the dialog before the confirmation, so no modal box sits under another.
+            dlg.close()
+            self.add_message(f"Trainset assigned to {selected_line}.")
+            self.DisplayRollingStockInfo(player)
+            QMessageBox.information(self, "Assigned", f"Trainset assigned to {selected_line}")
 
         ok.clicked.connect(do_assign)
         cancel.clicked.connect(dlg.close)
@@ -6774,9 +7626,7 @@ class MainWindow(QMainWindow):
                 if not new_loco:
                     return
                 try:
-                    result = self.operations.replace_trainset_locomotive_for_player(
-                        current_player, trainset, new_loco,
-                    )
+                    result = self.operations.submit_move(current_player, 'replace_locomotive', trainset=trainset, new_locomotive=new_loco)
                     self.add_message(
                         f"Locomotive replaced: {result['old_locomotive_name']} → {result['new_locomotive_name']}"
                     )
@@ -6811,7 +7661,7 @@ class MainWindow(QMainWindow):
                 if not car:
                     return
                 try:
-                    result = self.operations.add_railcar_to_trainset_for_player(current_player, trainset, car)
+                    result = self.operations.submit_move(current_player, 'add_railcar', trainset=trainset, railcar=car)
                     QMessageBox.information(
                         dlg, "Railcar Added",
                         f"Capacity: {result['capacity']} ({result['cars_count']}/{max_cars} cars)",
@@ -6840,9 +7690,7 @@ class MainWindow(QMainWindow):
                 if not car:
                     return
                 try:
-                    result = self.operations.remove_railcar_from_trainset_for_player(
-                        current_player, trainset, railcar=car,
-                    )
+                    result = self.operations.submit_move(current_player, 'remove_railcar', trainset=trainset, railcar=car)
                     QMessageBox.information(
                         dlg, "Railcar Removed",
                         f"Removed {result['railcar_name']}.\nCapacity: {result['capacity']}",
@@ -6856,7 +7704,12 @@ class MainWindow(QMainWindow):
 
         layout.addWidget(QLabel(""))
         disassemble_btn = QPushButton("Disassemble Entire Trainset")
-        layout.addWidget(disassemble_btn)
+        # A self-contained unit is its own trainset: there is nothing to take apart (a multiple
+        # unit's size was fixed when it was bought).
+        if info.get('self_contained'):
+            layout.addWidget(QLabel("Multiple unit: its size was set when it was bought and cannot change."))
+        elif loco is not None and getattr(loco, 'can_have_railcars', True):
+            layout.addWidget(disassemble_btn)
 
         btn_layout = QHBoxLayout()
         close_btn = QPushButton("Close")
@@ -6875,14 +7728,10 @@ class MainWindow(QMainWindow):
                 )
                 if reply != QMessageBox.StandardButton.Yes:
                     return
-                self.operations.unassign_trainset_from_line(trainset, None)
+                self.operations.submit_move(current_player, 'unassign_trainset', trainset=trainset)
             locomotive = self.operations.get_trainset_locomotive(trainset)
             railcars = list(self.operations.get_trainset_cars(trainset))
-            self.operations.remove_player_trainset(current_player, trainset)
-            if locomotive:
-                self.operations.acquire_locomotive_for_player(current_player, locomotive)
-            for railcar in railcars:
-                self.operations.acquire_railcar_for_player(current_player, railcar)
+            self.operations.submit_move(current_player, 'disassemble_trainset', trainset=trainset)
             self.add_message("Trainset disassembled.")
             QMessageBox.information(
                 dlg, "Trainset Disassembled",
@@ -6902,7 +7751,7 @@ class MainWindow(QMainWindow):
         if not current_player or self.operations.get_player_id(current_player) != self.operations.get_player_id(player):
             return
         try:
-            result = self.operations.unassign_trainset_complete(trainset)
+            result = self.operations.submit_move(player, 'unassign_trainset', trainset=trainset)
             self.add_message(f"Trainset unassigned from {result['line_name']}.")
             QMessageBox.information(self, "Unassigned", f"Trainset unassigned from {result['line_name']}")
             self.DisplayRollingStockInfo(player)
@@ -6937,7 +7786,7 @@ class MainWindow(QMainWindow):
             current_year = self.operations.get_year()
             original_price = trainset.get_price(current_year)
             sale_price = original_price // 2
-            desc = f"Trainset {i+1}: {loco_name} ({num_cars} cars, cap={capacity}) - Sell for ${sale_price} (half of ${original_price})"
+            desc = f"Trainset {i+1}: {loco_name} ({num_cars} cars, cap={capacity}) - Sell for ${fmt_money(sale_price)} (half of ${fmt_money(original_price)})"
             trainset_combo.addItem(desc, trainset)
             trainset_info.append({'trainset': trainset, 'sale_price': sale_price, 'original_price': original_price})
         layout.addWidget(trainset_combo)
@@ -6946,7 +7795,7 @@ class MainWindow(QMainWindow):
         def update_price_display(index):
             if 0 <= index < len(trainset_info):
                 info = trainset_info[index]
-                price_label.setText(f"Sale Price: ${info['sale_price']} (half of ${info['original_price']})")
+                price_label.setText(f"Sale Price: ${fmt_money(info['sale_price'])} (half of ${fmt_money(info['original_price'])})")
         
         price_label = QLabel()
         if trainset_info:
@@ -6972,11 +7821,11 @@ class MainWindow(QMainWindow):
             
             try:
                 
-                result = self.operations.sell_trainset_for_half_price(selected_trainset, current_player)
-                self.add_message(f"Trainset sold for ${result['sale_price']}.")
+                result = self.operations.submit_move(current_player, 'sell_trainset', trainset=selected_trainset)
+                self.add_message(f"Trainset sold for ${fmt_money(result['sale_price'])}.")
                 QMessageBox.information(dlg, "Trainset Sold", 
-                    f"Trainset sold for ${result['sale_price']} (half of ${result['original_price']}).\n"
-                    f"New balance: ${result['new_money']}")
+                    f"Trainset sold for ${fmt_money(result['sale_price'])} (half of ${fmt_money(result['original_price'])}).\n"
+                    f"New balance: ${fmt_money(result['new_money'])}")
                 dlg.close()
                 
                 self.DisplayMarketplaceInfo()
@@ -6999,18 +7848,18 @@ class MainWindow(QMainWindow):
             reply = QMessageBox.question(
                 self,
                 "Confirm Sale",
-                f"Sell this trainset for ${sale_price} (half of ${original_price})?",
+                f"Sell this trainset for ${fmt_money(sale_price)} (half of ${fmt_money(original_price)})?",
                 QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No
             )
             
             if reply == QMessageBox.StandardButton.Yes:
-                result = self.operations.sell_trainset_for_half_price(trainset, player)
-                self.add_message(f"Trainset sold for ${result['sale_price']}.")
+                result = self.operations.submit_move(player, 'sell_trainset', trainset=trainset)
+                self.add_message(f"Trainset sold for ${fmt_money(result['sale_price'])}.")
                 QMessageBox.information(
                     self,
                     "Trainset Sold",
-                    f"Trainset sold for ${result['sale_price']} (half of ${result['original_price']}).\n"
-                    f"New balance: ${result['new_money']}"
+                    f"Trainset sold for ${fmt_money(result['sale_price'])} (half of ${fmt_money(result['original_price'])}).\n"
+                    f"New balance: ${fmt_money(result['new_money'])}"
                 )
                 self.DisplayMarketplaceInfo()
                 self.DisplayRollingStockInfo(player)
@@ -7028,17 +7877,17 @@ class MainWindow(QMainWindow):
             reply = QMessageBox.question(
                 self,
                 "Confirm Sale",
-                f"Sell this locomotive for ${sale_price} (half of ${original_price})?",
+                f"Sell this locomotive for ${fmt_money(sale_price)} (half of ${fmt_money(original_price)})?",
                 QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No
             )
             
             if reply == QMessageBox.StandardButton.Yes:
-                result = self.operations.sell_locomotive_for_half_price(locomotive, player)
+                result = self.operations.submit_move(player, 'sell_locomotive', locomotive=locomotive)
                 QMessageBox.information(
                     self,
                     "Locomotive Sold",
-                    f"Locomotive sold for ${result['sale_price']} (half of ${result['original_price']}).\n"
-                    f"New balance: ${result['new_money']}"
+                    f"Locomotive sold for ${fmt_money(result['sale_price'])} (half of ${fmt_money(result['original_price'])}).\n"
+                    f"New balance: ${fmt_money(result['new_money'])}"
                 )
                 self.DisplayMarketplaceInfo()
                 self.DisplayRollingStockInfo(player)
@@ -7090,7 +7939,7 @@ class MainWindow(QMainWindow):
                     return
                 selected_cars = [railcars[railcar_list.row(item)] for item in selected_items]
             try:
-                result = self.operations.assemble_trainset_complete(player, locomotive, selected_cars)
+                result = self.operations.submit_move(player, 'assemble_trainset', locomotive=locomotive, railcars=selected_cars)
                 self.add_message("Trainset created successfully.")
                 QMessageBox.information(dlg, "Trainset Created", "Trainset created successfully!")
                 dlg.close()
@@ -7146,7 +7995,7 @@ class MainWindow(QMainWindow):
             if not ts:
                 return
             try:
-                self.operations.add_railcar_to_trainset_for_player(player, ts, railcar)
+                self.operations.submit_move(player, 'add_railcar', trainset=ts, railcar=railcar)
                 QMessageBox.information(dlg, "Assigned", "Railcar added to trainset.")
                 dlg.close()
                 self.DisplayRailcarsInfo(player)
@@ -7168,17 +8017,17 @@ class MainWindow(QMainWindow):
             reply = QMessageBox.question(
                 self,
                 "Confirm Sale",
-                f"Sell this railcar for ${sale_price} (half of ${original_price})?",
+                f"Sell this railcar for ${fmt_money(sale_price)} (half of ${fmt_money(original_price)})?",
                 QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No
             )
             
             if reply == QMessageBox.StandardButton.Yes:
-                result = self.operations.sell_railcar_for_half_price(railcar, player)
+                result = self.operations.submit_move(player, 'sell_railcar', railcar=railcar)
                 QMessageBox.information(
                     self,
                     "Railcar Sold",
-                    f"Railcar sold for ${result['sale_price']} (half of ${result['original_price']}).\n"
-                    f"New balance: ${result['new_money']}"
+                    f"Railcar sold for ${fmt_money(result['sale_price'])} (half of ${fmt_money(result['original_price'])}).\n"
+                    f"New balance: ${fmt_money(result['new_money'])}"
                 )
                 self.DisplayMarketplaceInfo()
                 self.DisplayRailcarsInfo(player)
@@ -7261,9 +8110,7 @@ class MainWindow(QMainWindow):
             
             
             try:
-                result = self.operations.add_railcar_to_trainset_for_player(
-                    current_player, selected_trainset, selected_railcar,
-                )
+                result = self.operations.submit_move(current_player, 'add_railcar', trainset=selected_trainset, railcar=selected_railcar)
                 QMessageBox.information(dlg, "Railcar Added",
                     f"Railcar added to trainset!\nNew capacity: {result['capacity']}\n"
                     f"Railcars: {result['cars_count']}/{max_cars}")
@@ -7302,13 +8149,13 @@ class MainWindow(QMainWindow):
         
         for item_info in eligible_items['trainsets']:
             item_combo.addItem(
-                f"Trainset: {item_info['name']} ({item_info['years_old']} years old) - ${item_info['price']}", 
+                f"Trainset: {item_info['name']} ({item_info['years_old']} years old) - ${fmt_money(item_info['price'])}", 
                 (item_info['type'], item_info['item'])
             )
         
         for item_info in eligible_items['locomotives']:
             item_combo.addItem(
-                f"Locomotive: {item_info['name']} ({item_info['years_old']} years old) - ${item_info['price']}", 
+                f"Locomotive: {item_info['name']} ({item_info['years_old']} years old) - ${fmt_money(item_info['price'])}", 
                 (item_info['type'], item_info['item'])
             )
         
@@ -7333,10 +8180,10 @@ class MainWindow(QMainWindow):
             
             try:
                 
-                result = self.operations.sell_to_historical_society_complete(item, item_type, current_player, current_year)
+                result = self.operations.submit_move(current_player, 'sell_to_historical_society', item=item, item_type=item_type)
                 item_name = "Trainset" if item_type == 'trainset' else "Locomotive"
                 QMessageBox.information(dlg, "Sold to Historical Society", 
-                    f"{item_name} sold for ${result['price']}!\nThe Historical Society appreciates preserving this piece of history.")
+                    f"{item_name} sold for ${fmt_money(result['price'])}!\nThe Historical Society appreciates preserving this piece of history.")
                 dlg.close()
                 
                 self.DisplayMarketplaceInfo()
@@ -7383,7 +8230,6 @@ class MainWindow(QMainWindow):
                 marketplace_horses_trolleys_layout = player_tabs_dict.get('marketplace_horses_trolleys_layout')
                 marketplace_railcars_layout = player_tabs_dict.get('marketplace_railcars_layout')
                 marketplace_resources_layout = player_tabs_dict.get('marketplace_resources_layout')
-                marketplace_workers_layout = player_tabs_dict.get('marketplace_workers_layout')
             
                 if (
                     marketplace_lines_layout is None
@@ -7393,7 +8239,6 @@ class MainWindow(QMainWindow):
                     or marketplace_horses_trolleys_layout is None
                     or marketplace_railcars_layout is None
                     or marketplace_resources_layout is None
-                    or marketplace_workers_layout is None
                 ):
                     continue
             
@@ -7401,7 +8246,7 @@ class MainWindow(QMainWindow):
                 for layout in [marketplace_lines_layout, marketplace_trainsets_layout,
                           marketplace_locomotives_layout, marketplace_ferries_layout,
                           marketplace_horses_trolleys_layout, marketplace_railcars_layout,
-                          marketplace_resources_layout, marketplace_workers_layout]:
+                          marketplace_resources_layout]:
                     while layout.count():
                         child = layout.takeAt(0)
                         if child.widget():
@@ -7418,7 +8263,7 @@ class MainWindow(QMainWindow):
                         price = sale_items[0].get_price(current_year)  # This already includes sale discount
                         sale_item = sale_items[0]
                         sale_text = marketplace_sale_html_suffix(sale_item, current_year)
-                        line_info = QLabel(f"• {line_name}: ${price} (Qty: {total_qty}) | Seller: {seller}{sale_text}")
+                        line_info = QLabel(f"• {line_name}: ${fmt_money(price)} (Qty: {total_qty}) | Seller: {seller}{sale_text}")
                         line_info.setTextFormat(Qt.TextFormat.RichText)
                         item_layout = QHBoxLayout()
                         item_layout.addWidget(line_info)
@@ -7457,21 +8302,22 @@ class MainWindow(QMainWindow):
                             trainset_item = sale_item.get_item()
                             quality_info = ""
                             from vehicle import Locomotive as LocomotiveClass
+                            from qt_auxilliary import marketplace_fuel_text
                             if isinstance(trainset_item, LocomotiveClass):
                                 speed = getattr(trainset_item, 'speed', 'N/A')
-                                quality_info = f" | Speed: {speed} mph"
+                                quality_info = f" | Speed: {speed} mph{marketplace_fuel_text(trainset_item)}"
                                 item_info = QLabel(
                                     f"• Self-contained trainset ({loco_name}, cap={capacity}{quality_info}): "
-                                    f"${price} (Qty: {total_qty}) | Seller: {seller}{sale_text}"
+                                    f"${fmt_money(price)} (Qty: {total_qty}) | Seller: {seller}{sale_text}"
                                 )
                             else:
                                 if hasattr(trainset_item, 'locomotive') and trainset_item.locomotive:
                                     loco = trainset_item.locomotive
                                     speed = getattr(loco, 'speed', 'N/A')
-                                    quality_info = f" | Speed: {speed} mph"
+                                    quality_info = f" | Speed: {speed} mph{marketplace_fuel_text(loco)}"
                                 item_info = QLabel(
                                     f"• Trainset ({loco_name}, {num_cars} cars, cap={capacity}{quality_info}): "
-                                    f"${price} (Qty: {total_qty}) | Seller: {seller}{sale_text}"
+                                    f"${fmt_money(price)} (Qty: {total_qty}) | Seller: {seller}{sale_text}"
                                 )
                             item_info.setTextFormat(Qt.TextFormat.RichText)
                             item_layout.addWidget(item_info)
@@ -7497,7 +8343,14 @@ class MainWindow(QMainWindow):
                         price = sale_item.get_price(current_year)  # This already includes sale discount
                         sale_text = marketplace_sale_html_suffix(sale_item, current_year)
                         item_layout = QHBoxLayout()
-                        item_info = QLabel(f"• Locomotive ({item_name}): ${price} (Qty: {total_qty}) | Seller: {seller}{sale_text}")
+                        from qt_auxilliary import multiple_unit_listing_text
+                        unit_text = multiple_unit_listing_text(self.operations, sale_item, current_year, player)
+                        from qt_auxilliary import marketplace_fuel_text
+                        fuel_text = marketplace_fuel_text(sale_item.get_item())
+                        if unit_text:
+                            item_info = QLabel(f"• {unit_text}{fuel_text} (Qty: {total_qty}) | Seller: {seller}{sale_text}")
+                        else:
+                            item_info = QLabel(f"• Locomotive ({item_name}): ${fmt_money(price)}{fuel_text} (Qty: {total_qty}) | Seller: {seller}{sale_text}")
                         item_info.setTextFormat(Qt.TextFormat.RichText)
                         item_layout.addWidget(item_info)
                         if total_qty > 0 and not for_other_player:
@@ -7522,7 +8375,8 @@ class MainWindow(QMainWindow):
                         price = sale_item.get_price(current_year)  # This already includes sale discount
                         sale_text = marketplace_sale_html_suffix(sale_item, current_year)
                         item_layout = QHBoxLayout()
-                        item_info = QLabel(f"• Ferry ({item_name}): ${price} (Qty: {total_qty}) | Seller: {seller}{sale_text}")
+                        from qt_auxilliary import marketplace_fuel_text
+                        item_info = QLabel(f"• Ferry ({item_name}): ${fmt_money(price)}{marketplace_fuel_text(sale_item.get_item())} (Qty: {total_qty}) | Seller: {seller}{sale_text}")
                         item_info.setTextFormat(Qt.TextFormat.RichText)
                         item_layout.addWidget(item_info)
                         if total_qty > 0 and not for_other_player:
@@ -7547,7 +8401,8 @@ class MainWindow(QMainWindow):
                         price = sale_item.get_price(current_year)  # This already includes sale discount
                         sale_text = marketplace_sale_html_suffix(sale_item, current_year)
                         item_layout = QHBoxLayout()
-                        item_info = QLabel(f"• {item_name}: ${price} (Qty: {total_qty}) | Seller: {seller}{sale_text}")
+                        from qt_auxilliary import marketplace_fuel_text
+                        item_info = QLabel(f"• {item_name}: ${fmt_money(price)}{marketplace_fuel_text(sale_item.get_item())} (Qty: {total_qty}) | Seller: {seller}{sale_text}")
                         item_info.setTextFormat(Qt.TextFormat.RichText)
                         item_layout.addWidget(item_info)
                         if total_qty > 0 and not for_other_player:
@@ -7572,7 +8427,7 @@ class MainWindow(QMainWindow):
                             price = sale_item.get_price(current_year)
                             sale_text = marketplace_sale_html_suffix(sale_item, current_year)
                             item_layout = QHBoxLayout()
-                            item_info = QLabel(f"• Railcar ({item_name}, cap={capacity}): ${price} (Qty: {total_qty}) | Seller: {seller}{sale_text}")
+                            item_info = QLabel(f"• Railcar ({item_name}, cap={capacity}): ${fmt_money(price)} (Qty: {total_qty}) | Seller: {seller}{sale_text}")
                             item_info.setTextFormat(Qt.TextFormat.RichText)
                             item_layout.addWidget(item_info)
                             if total_qty > 0 and not for_other_player:
@@ -7587,231 +8442,24 @@ class MainWindow(QMainWindow):
                     no_railcar_label = QLabel("No railcars available")
                     marketplace_railcars_layout.addWidget(no_railcar_label)
             
-                resources_label = QLabel("Current Resource Costs (per trainset per year):")
+                resources_label = QLabel("Current Resource Costs (per train-hour each vehicle runs on its line's timetable):")
                 marketplace_resources_layout.addWidget(resources_label)
             
                 resource_costs = self.operations.get_resource_costs(current_year)
                 for resource_name, cost in sorted(resource_costs.items()):
-                    cost_text = f"${cost}" if cost > 0 else "Free"
+                    cost_text = f"${cost:,.2f}" if cost > 0 else "Free"
                     resource_info = QLabel(f"• {resource_name}: {cost_text}")
                     marketplace_resources_layout.addWidget(resource_info)
+                from game_presets import train_hour_flat_rates
+                marketplace_resources_layout.addWidget(QLabel("\nPlus, for every vehicle whatever it burns (per train-hour):"))
+                for item_name, cost in train_hour_flat_rates(current_year).items():
+                    marketplace_resources_layout.addWidget(QLabel(f"• {item_name}: ${cost:,.2f}"))
             
                 info_label = QLabel("\nNote: Resource costs change historically and are updated each year.")
                 info_label.setWordWrap(True)
                 marketplace_resources_layout.addWidget(info_label)
                 marketplace_resources_layout.addStretch()
             
-                from worker import ENGINEER, LAWYER, CONSTRUCTION_WORKER, MAINTENANCE_WORKER
-                workers_label = QLabel("Available Workers:")
-                marketplace_workers_layout.addWidget(workers_label)
-            
-                available_supply = self.operations.marketplace_get_worker_supply(ENGINEER.name)
-                engineer_actual_cost = self.operations.calculate_worker_rental_cost(ENGINEER, 1, current_year)
-                engineer_info_label = QLabel(f"Engineer: Required to operate trainsets\nYearly cost per engineer: ${engineer_actual_cost}\nAvailable supply: {available_supply}")
-                marketplace_workers_layout.addWidget(engineer_info_label)
-            
-                if player:
-                    engineer_count = self.operations.get_player_engineer_count(player)
-                    assigned_count = self.operations.get_player_assigned_trainsets_count(player)
-                    available_engineers = engineer_count - assigned_count
-                    current_info = QLabel(
-                        f"Your Engineers: {engineer_count} (Assigned: {assigned_count}, Available: {available_engineers})"
-                    )
-                    if available_engineers < 0:
-                        current_info.setStyleSheet("color: red; font-weight: bold;")
-                else:
-                    current_info = QLabel("Your Engineers: N/A")
-
-                marketplace_workers_layout.addWidget(current_info)
-
-                if player and not for_other_player:
-                    rent_layout = QHBoxLayout()
-                    rent_layout.addWidget(QLabel("Rent Engineers:"))
-                    engineer_spin = QSpinBox()
-                    engineer_spin.setMinimum(1)
-                    max_engineers = min(100, available_supply) if available_supply > 0 else 1
-                    engineer_spin.setMaximum(max_engineers)
-                    engineer_spin.setValue(1)
-                    rent_layout.addWidget(engineer_spin)
-
-                    def update_cost():
-                        qty = engineer_spin.value()
-                        current_supply = self.operations.marketplace_get_worker_supply(ENGINEER.name)
-                        new_max = min(100, current_supply) if current_supply > 0 else 1
-                        if engineer_spin.maximum() != new_max:
-                            engineer_spin.setMaximum(new_max)
-                            if qty > new_max:
-                                engineer_spin.setValue(new_max)
-                                qty = new_max
-                        actual_total_cost = self.operations.calculate_worker_rental_cost(ENGINEER, qty, current_year)
-                        total_cost_label.setText(f"Total yearly cost: ${actual_total_cost}")
-                    
-                    initial_total_cost = self.operations.calculate_worker_rental_cost(ENGINEER, 1, current_year)
-                    total_cost_label = QLabel(f"Total yearly cost: ${initial_total_cost}")
-                    rent_layout.addWidget(total_cost_label)
-                    
-                    update_cost()
-
-                    engineer_spin.valueChanged.connect(update_cost)
-
-                    rent_btn = QPushButton("Rent")
-                    rent_btn.clicked.connect(lambda checked=False, worker=ENGINEER, qty_spin=engineer_spin, year=current_year: self.on_rent_workers_clicked(worker, qty_spin.value(), year))
-                    rent_layout.addWidget(rent_btn)
-
-                    rent_widget = QWidget()
-                    rent_widget.setLayout(rent_layout)
-                    marketplace_workers_layout.addWidget(rent_widget)
-
-                available_lawyer_supply = self.operations.marketplace_get_worker_supply(LAWYER.name)
-                lawyer_actual_cost = self.operations.calculate_worker_rental_cost(LAWYER, 1, current_year)
-                lawyer_info_label = QLabel(
-                    f"Lawyer: Helps win lawsuits\nYearly cost per lawyer: ${lawyer_actual_cost}\nAvailable supply: {available_lawyer_supply}"
-                )
-                marketplace_workers_layout.addWidget(lawyer_info_label)
-
-                if player:
-                    lawyer_count = self.operations.get_player_lawyer_count(player)
-                    lawyer_current_info = QLabel(f"Your lawyers: {lawyer_count}")
-                    marketplace_workers_layout.addWidget(lawyer_current_info)
-
-                    if not for_other_player:
-                        lawyer_rent_layout = QHBoxLayout()
-                        lawyer_rent_layout.addWidget(QLabel("Rent Lawyers:"))
-                        lawyer_spin = QSpinBox()
-                        lawyer_spin.setMinimum(1)
-                        max_lawyers = min(100, available_lawyer_supply) if available_lawyer_supply > 0 else 1
-                        lawyer_spin.setMaximum(max_lawyers)
-                        lawyer_spin.setValue(1)
-                        lawyer_rent_layout.addWidget(lawyer_spin)
-
-                        def update_lawyer_cost():
-                            qty = lawyer_spin.value()
-                            current_supply = self.operations.marketplace_get_worker_supply(LAWYER.name)
-                            new_max = min(100, current_supply) if current_supply > 0 else 1
-                            if lawyer_spin.maximum() != new_max:
-                                lawyer_spin.setMaximum(new_max)
-                                if qty > new_max:
-                                    lawyer_spin.setValue(new_max)
-                                    qty = new_max
-                            total_cost = self.operations.calculate_worker_rental_cost(LAWYER, qty, current_year)
-                            lawyer_total_cost_label.setText(f"Total yearly cost: ${total_cost}")
-                        
-                        initial_lawyer_cost = self.operations.calculate_worker_rental_cost(LAWYER, 1, current_year)
-                        lawyer_total_cost_label = QLabel(f"Total yearly cost: ${initial_lawyer_cost}")
-                        lawyer_rent_layout.addWidget(lawyer_total_cost_label)
-                        update_lawyer_cost()
-                        lawyer_spin.valueChanged.connect(update_lawyer_cost)
-
-                        lawyer_rent_btn = QPushButton("Rent")
-                        lawyer_rent_btn.clicked.connect(lambda checked=False, worker=LAWYER, qty_spin=lawyer_spin, year=current_year: self.on_rent_workers_clicked(worker, lawyer_spin.value(), year))
-                        lawyer_rent_layout.addWidget(lawyer_rent_btn)
-
-                        lawyer_rent_widget = QWidget()
-                        lawyer_rent_widget.setLayout(lawyer_rent_layout)
-                        marketplace_workers_layout.addWidget(lawyer_rent_widget)
-
-                available_construction_supply = self.operations.marketplace_get_worker_supply(CONSTRUCTION_WORKER.name)
-                construction_actual_cost = self.operations.calculate_worker_rental_cost(CONSTRUCTION_WORKER, 1, current_year)
-                construction_info_label = QLabel(
-                    f"Construction Worker: Required to build lines and stations\nYearly cost per construction worker: ${construction_actual_cost}\nAvailable supply: {available_construction_supply}"
-                )
-                marketplace_workers_layout.addWidget(construction_info_label)
-
-                if player:
-                    construction_count = self.operations.get_player_construction_worker_count(player)
-                    construction_current_info = QLabel(f"Your construction workers: {construction_count}")
-                    marketplace_workers_layout.addWidget(construction_current_info)
-
-                    if not for_other_player:
-                        construction_rent_layout = QHBoxLayout()
-                        construction_rent_layout.addWidget(QLabel("Rent Construction Workers:"))
-                        construction_spin = QSpinBox()
-                        construction_spin.setMinimum(1)
-                        max_construction = min(100, available_construction_supply) if available_construction_supply > 0 else 1
-                        construction_spin.setMaximum(max_construction)
-                        construction_spin.setValue(1)
-                        construction_rent_layout.addWidget(construction_spin)
-
-                        def update_construction_cost():
-                            qty = construction_spin.value()
-                            current_supply = self.operations.marketplace_get_worker_supply(CONSTRUCTION_WORKER.name)
-                            new_max = min(100, current_supply) if current_supply > 0 else 1
-                            if construction_spin.maximum() != new_max:
-                                construction_spin.setMaximum(new_max)
-                                if qty > new_max:
-                                    construction_spin.setValue(new_max)
-                                    qty = new_max
-                            total_cost = self.operations.calculate_worker_rental_cost(CONSTRUCTION_WORKER, qty, current_year)
-                            construction_total_cost_label.setText(f"Total yearly cost: ${total_cost}")
-                        
-                        initial_construction_cost = self.operations.calculate_worker_rental_cost(CONSTRUCTION_WORKER, 1, current_year)
-                        construction_total_cost_label = QLabel(f"Total yearly cost: ${initial_construction_cost}")
-                        construction_rent_layout.addWidget(construction_total_cost_label)
-                        update_construction_cost()
-                        construction_spin.valueChanged.connect(update_construction_cost)
-
-                        construction_rent_btn = QPushButton("Rent")
-                        construction_rent_btn.clicked.connect(
-                            lambda checked=False, worker=CONSTRUCTION_WORKER, qty_spin=construction_spin, year=current_year: self.on_rent_workers_clicked(worker, qty_spin.value(), year)
-                        )
-                        construction_rent_layout.addWidget(construction_rent_btn)
-
-                        construction_rent_widget = QWidget()
-                        construction_rent_widget.setLayout(construction_rent_layout)
-                        marketplace_workers_layout.addWidget(construction_rent_widget)
-
-                available_maintenance_supply = self.operations.marketplace_get_worker_supply(MAINTENANCE_WORKER.name)
-                maintenance_actual_cost = self.operations.calculate_worker_rental_cost(MAINTENANCE_WORKER, 1, current_year)
-                maintenance_info_label = QLabel(
-                    f"Maintenance Worker: Improves line and station quality\nYearly cost per maintenance worker: ${maintenance_actual_cost}\nAvailable supply: {available_maintenance_supply}"
-                )
-                marketplace_workers_layout.addWidget(maintenance_info_label)
-
-                if player:
-                    maintenance_rental = self.operations.get_player_worker_rental(player, MAINTENANCE_WORKER.name)
-                    maintenance_count = maintenance_rental.quantity if maintenance_rental else 0
-                    maintenance_current_info = QLabel(f"Your maintenance workers: {maintenance_count}")
-                    marketplace_workers_layout.addWidget(maintenance_current_info)
-
-                    if not for_other_player:
-                        maintenance_rent_layout = QHBoxLayout()
-                        maintenance_rent_layout.addWidget(QLabel("Rent Maintenance Workers:"))
-                        maintenance_spin = QSpinBox()
-                        maintenance_spin.setMinimum(1)
-                        max_maintenance = min(100, available_maintenance_supply) if available_maintenance_supply > 0 else 1
-                        maintenance_spin.setMaximum(max_maintenance)
-                        maintenance_spin.setValue(1)
-                        maintenance_rent_layout.addWidget(maintenance_spin)
-
-                        def update_maintenance_cost():
-                            qty = maintenance_spin.value()
-                            current_supply = self.operations.marketplace_get_worker_supply(MAINTENANCE_WORKER.name)
-                            new_max = min(100, current_supply) if current_supply > 0 else 1
-                            if maintenance_spin.maximum() != new_max:
-                                maintenance_spin.setMaximum(new_max)
-                                if qty > new_max:
-                                    maintenance_spin.setValue(new_max)
-                                    qty = new_max
-                            total_cost = self.operations.calculate_worker_rental_cost(MAINTENANCE_WORKER, qty, current_year)
-                            maintenance_total_cost_label.setText(f"Total yearly cost: ${total_cost}")
-                        
-                        initial_maintenance_cost = self.operations.calculate_worker_rental_cost(MAINTENANCE_WORKER, 1, current_year)
-                        maintenance_total_cost_label = QLabel(f"Total yearly cost: ${initial_maintenance_cost}")
-                        maintenance_rent_layout.addWidget(maintenance_total_cost_label)
-                        update_maintenance_cost()
-                        maintenance_spin.valueChanged.connect(update_maintenance_cost)
-
-                        maintenance_rent_btn = QPushButton("Rent")
-                        maintenance_rent_btn.clicked.connect(
-                            lambda checked=False, worker=MAINTENANCE_WORKER, qty_spin=maintenance_spin, year=current_year: self.on_rent_workers_clicked(worker, qty_spin.value(), year)
-                        )
-                        maintenance_rent_layout.addWidget(maintenance_rent_btn)
-
-                        maintenance_rent_widget = QWidget()
-                        maintenance_rent_widget.setLayout(maintenance_rent_layout)
-                        marketplace_workers_layout.addWidget(maintenance_rent_widget)
-
-                marketplace_workers_layout.addStretch()
         except Exception as e:
             import traceback
             logger.error("Error in DisplayMarketplaceInfo: %s", e)
@@ -7847,7 +8495,7 @@ class MainWindow(QMainWindow):
         spin.valueChanged.connect(update_cost)
         hire_btn = QPushButton(f"Hire {worker_type.name}s")
         hire_btn.setEnabled(supply > 0)
-        hire_btn.setToolTip(f"Rent {worker_type.name}s from the marketplace (same as the Marketplace → Workers tab).")
+        hire_btn.setToolTip(f"Rent {worker_type.name}s from the marketplace's pool of workers.")
         hire_btn.clicked.connect(
             lambda _=False: self.on_rent_workers_clicked(worker_type, spin.value(), year, player=player)
         )
@@ -7874,20 +8522,18 @@ class MainWindow(QMainWindow):
         
         if self.operations.get_player_money(current_player) < total_cost:
             QMessageBox.warning(self, "Insufficient Funds", 
-                              f"Not enough money. Need ${total_cost} for {quantity} {worker_type.name}(s).")
+                              f"Not enough money. Need ${fmt_money(total_cost)} for {quantity} {worker_type.name}(s).")
             return
         
         try:
-            self.operations.rent_workers_for_player(current_player, worker_type, quantity, current_year)
+            self.operations.submit_move(current_player, 'rent_workers', worker_type=worker_type, quantity=quantity)
         except ValueError as e:
             QMessageBox.warning(self, "Cannot Hire Workers", str(e))
             return
-        self.operations.marketplace_deduct_worker_supply(worker_type.name, quantity)
-        self.operations.deduct_player_money(current_player, total_cost, reason='Worker rental')
         # Auto-assign construction workers if they were rented
         from worker import CONSTRUCTION_WORKER, ENGINEER, LAWYER, MAINTENANCE_WORKER
         if worker_type.name == CONSTRUCTION_WORKER.name:
-            self.operations.auto_assign_unassigned_workers(current_player)
+            self.operations.submit_move(current_player, 'auto_assign_workers')
         # Update every tab that shows these workers at once, before the modal dialog
         self.DisplayMarketplaceInfo()
         self.DisplayWorkersControls(current_player)
@@ -7900,10 +8546,10 @@ class MainWindow(QMainWindow):
         if refresh_users:
             refresh_users()
         self.update_status_bar()
-        self.add_message(f"Rented {quantity} {worker_type.name}(s) for ${total_cost}.")
+        self.add_message(f"Rented {quantity} {worker_type.name}(s) for ${fmt_money(total_cost)}.")
 
         QMessageBox.information(self, "Workers Rented", 
-                               f"Successfully rented {quantity} {worker_type.name}(s) for ${total_cost} per year.")
+                               f"Successfully rented {quantity} {worker_type.name}(s) for ${fmt_money(total_cost)} per year.")
     
     def on_fire_workers_clicked(self, player, worker_type):
         rental = self.operations.get_player_worker_rental(player, worker_type.name)
@@ -7985,7 +8631,7 @@ class MainWindow(QMainWindow):
                         )
                         if reply != QMessageBox.StandardButton.Yes:
                             return
-                    result = self.operations.fire_workers(player, worker_type.name, quantity_to_fire)
+                    result = self.operations.submit_move(player, 'fire_workers', worker_type_name=worker_type.name, quantity=quantity_to_fire)
                     if not result['success']:
                         QMessageBox.warning(dlg, "Cannot Fire", result['message'])
                         return
@@ -8026,7 +8672,7 @@ class MainWindow(QMainWindow):
                 
                 def do_fire():
                     quantity_to_fire = fire_spin.value()
-                    result = self.operations.fire_workers(player, worker_type.name, quantity_to_fire)
+                    result = self.operations.submit_move(player, 'fire_workers', worker_type_name=worker_type.name, quantity=quantity_to_fire)
                     if not result['success']:
                         QMessageBox.warning(dlg, "Cannot Fire", result['message'])
                         return
@@ -8068,7 +8714,7 @@ class MainWindow(QMainWindow):
             
             def do_fire():
                 quantity_to_fire = fire_spin.value()
-                result = self.operations.fire_workers(player, worker_type.name, quantity_to_fire)
+                result = self.operations.submit_move(player, 'fire_workers', worker_type_name=worker_type.name, quantity=quantity_to_fire)
                 if not result['success']:
                     QMessageBox.warning(dlg, "Cannot Fire", result['message'])
                     return
@@ -8193,9 +8839,10 @@ class MainWindow(QMainWindow):
             elif line_name and not overlay['under_construction']:
                 line_obj = self.operations.get_map_lines().get(line_name)
                 if line_obj is not None:
-                    overlay.update(self.operations.get_line_last_year_display_stats(line_obj))
+                    popup = dict(self.operations.get_line_last_year_display_stats(line_obj))
                     if hasattr(line_obj, 'schedule'):
-                        overlay['schedule_display'] = self.operations.get_line_schedule_display(line_obj)
+                        popup['schedule_display'] = self.operations.get_line_schedule_display(line_obj)
+                    overlay.update(self._frozen_line_popup(line_name, popup))
             lines_data.append(overlay)
             if (
                 line_name
@@ -8207,6 +8854,40 @@ class MainWindow(QMainWindow):
                 attach_endpoints_applied.add(line_name)
         return lines_data
 
+    def _refresh_after_ai_turns(self) -> None:
+        """Map pop-ups and the Finance forecast, once every AI has finished its turn."""
+        if not self.operations:
+            return
+        if self._ai_turns_running():
+            QTimer.singleShot(300, self._refresh_after_ai_turns)
+            return
+        self._refresh_map_overlays()
+        self.DisplayFinanceTab()
+
+    def _ai_turns_running(self) -> bool:
+        """True while AI companies are taking their turns in this window (in-year or at year end)."""
+        try:
+            thread = getattr(self, '_ai_in_year_thread', None)
+            in_year = thread is not None and thread.isRunning()
+            return in_year or bool(getattr(self, '_advance_year_in_progress', False))
+        except RuntimeError:  # (a window whose Qt setup never ran, e.g. in tests)
+            return False
+
+    def _frozen_line_popup(self, line_name: str, popup: dict) -> dict:
+        """Line pop-up figures, held as they were while AI turns run (they update once every AI
+        has finished): redrawing a line mid-turn changed or closed an open pop-up. A finished
+        year's figures (a new last_year) replace the held ones at once."""
+        if not self._ai_turns_running():
+            self._line_popup_snapshot = None
+            return popup
+        snapshot = getattr(self, '_line_popup_snapshot', None)
+        if snapshot is None:
+            snapshot = self._line_popup_snapshot = {}
+        held = snapshot.get(line_name)
+        if held is None or held.get('last_year') != popup.get('last_year'):
+            snapshot[line_name] = popup
+        return snapshot[line_name]
+
     def _build_map_stations_overlay_data(self, game_map) -> list:
         """Build station overlay data for lightweight map refresh."""
         if not self.operations:
@@ -8216,7 +8897,26 @@ class MainWindow(QMainWindow):
             current_player = self.operations.get_current_player(self.current_player_index)
         except Exception:
             pass
-        return self.operations.get_stations_for_map_display(game_map, current_player=current_player)
+        return self._with_station_owners(
+            self.operations.get_stations_for_map_display(game_map, current_player=current_player))
+
+    def _with_station_owners(self, stations: list) -> list:
+        """Add each station's owner (the owner of its first line, -1 for none or a company that is
+        out) so the map colours it like that company's lines."""
+        lines = {}
+        try:
+            for entry in self.operations.get_lines_for_map_display():
+                player = entry.get('player')
+                if player is not None and not entry.get('abandoned') and not self.operations.is_player_eliminated(player):
+                    lines[entry.get('name')] = self.operations.get_player_id(player)
+        except Exception:
+            pass
+        for station in stations or []:
+            owners = [lines[n] for n in station.get('line_names') or [] if n in lines]
+            station['owner_id'] = owners[0] if owners else -1
+            # Every company whose lines use it: the map key hides the station once all are hidden.
+            station['owner_ids'] = sorted(set(owners))
+        return stations
 
     def _invalidate_all_map_web_views(self) -> None:
         """Tell Leaflet to recalculate map size after the window or map pane resizes."""
@@ -8240,7 +8940,11 @@ class MainWindow(QMainWindow):
             return
         stations_data = self._build_map_stations_overlay_data(game_map)
         stations_json = json.dumps(stations_data)
-        js = f"if (window.refreshMapStations) {{ window.refreshMapStations({stations_json}); }}"
+        special_json = json.dumps(self._map_special_locations_data(game_map))
+        js = (
+            f"if (window.refreshMapStations) {{ window.refreshMapStations({stations_json}); }}"
+            f"if (window.refreshMapSpecialLocations) {{ window.refreshMapSpecialLocations({special_json}); }}"
+        )
         for player_id, player_tabs_dict in self.player_tabs_dict.items():
             web_view = player_tabs_dict.get(f'map_web_view_{player_id}')
             if not web_view:
@@ -8283,7 +8987,9 @@ class MainWindow(QMainWindow):
         if hasattr(self, 'view_show_lines_action') and not self.view_show_lines_action.isChecked():
             lines_data = []
         lines_json = json.dumps(lines_data)
-        js = f"if (window.refreshMapLines) {{ window.refreshMapLines({lines_json}); }}"
+        names_json = json.dumps(self._map_player_names())
+        js = (f"if (window.setMapPlayerNames) {{ window.mapPlayerNames = {names_json}; }}"
+              f"if (window.refreshMapLines) {{ window.refreshMapLines({lines_json}); }}")
         for player_id, player_tabs_dict in self.player_tabs_dict.items():
             web_view = player_tabs_dict.get(f'map_web_view_{player_id}')
             if not web_view:
@@ -8320,7 +9026,7 @@ class MainWindow(QMainWindow):
         if answer != QMessageBox.StandardButton.Yes:
             return
         try:
-            result = ops.expand_station_to_line(player, station, line_name)
+            result = ops.submit_move(player, 'expand_station', station=station, line_name=line_name)
         except ValueError as e:
             result = {'success': False, 'message': str(e)}
         if not result.get('success'):
@@ -8500,6 +9206,15 @@ class MainWindow(QMainWindow):
                     page.runJavaScript(_MAP_ENSURE_VISIBLE_JS)
             QTimer.singleShot(delay_ms, _run)
 
+    # A map page that has not finished loading after this long is treated as stuck (reloaded).
+    MAP_LOAD_STUCK_SEC = 20.0
+
+    def _map_load_in_flight(self, player_tabs_dict) -> bool:
+        """True while this player's map page is loading (and has not been loading for too long)."""
+        import time as _time
+        started = player_tabs_dict.get('map_load_started_at') if isinstance(player_tabs_dict, dict) else None
+        return started is not None and _time.monotonic() - started < self.MAP_LOAD_STUCK_SEC
+
     def _ensure_map_web_view_ready(self, player_id=None, force_invalidate: bool = True) -> None:
         """Ensure the OSM map web view exists, is visible, and Leaflet has valid dimensions."""
         if not getattr(self, 'operations', None) or not getattr(self, 'player_tabs_dict', None):
@@ -8525,8 +9240,9 @@ class MainWindow(QMainWindow):
 
         pending = player_tabs_dict.get('map_load_pending', False)
         loaded = player_tabs_dict.get('map_html_loaded', False)
+        in_flight = web_view is not None and parent_ok and page_ok and self._map_load_in_flight(player_tabs_dict)
         needs_initial_load = (
-            web_view is None or not loaded or not parent_ok or not page_ok
+            web_view is None or not (loaded or in_flight) or not parent_ok or not page_ok
         )
         if needs_initial_load or pending:
             if hasattr(self, 'DisplayMapInfo'):
@@ -8648,7 +9364,7 @@ class MainWindow(QMainWindow):
                     if (
                         existing_web_view
                         and not force_reload
-                        and player_tabs_dict.get('map_html_loaded')
+                        and (player_tabs_dict.get('map_html_loaded') or self._map_load_in_flight(player_tabs_dict))
                     ):
                         _install_map_web_view_resize_filter(existing_web_view, map_container)
                         if map_container is not None:
@@ -8743,6 +9459,7 @@ class MainWindow(QMainWindow):
                             # this loop has moved on to other players.
                             def setup_after_load(success, web_view=web_view, player_id=player_id,
                                                  player_tabs_dict=player_tabs_dict):
+                                player_tabs_dict['map_load_started_at'] = None
                                 if success:
                                     try:
                                         player_tabs_dict['map_html_loaded'] = True
@@ -8756,6 +9473,10 @@ class MainWindow(QMainWindow):
                                     player_tabs_dict['map_load_pending'] = True
                             
                             try:
+                                import time as _time
+                                # Until it finishes, later refreshes reuse this load instead of
+                                # starting the 1-2 MB page over (that aborted the first load).
+                                player_tabs_dict['map_load_started_at'] = _time.monotonic()
                                 _load_map_from_file(web_view, html_content, player_id, setup_after_load)
                             except Exception as e:
                                 logger.error("Error loading map: %s", e)
@@ -9023,7 +9744,7 @@ class MainWindow(QMainWindow):
                         line_type_layout = QVBoxLayout()
                         line_type_layout.addWidget(QLabel("What type of line do you want to create?"))
                         line_type_combo = QComboBox()
-                        line_type_combo.addItems(['Train Line', 'Ferry Line', 'Bus Line'])
+                        line_type_combo.addItems(['Train Line', 'Commuter Rail Line', 'Ferry Line', 'Bus Line'])
                         line_type_layout.addWidget(line_type_combo)
                         line_type_btn_layout = QHBoxLayout()
                         line_type_ok_btn = QPushButton("OK")
@@ -9042,6 +9763,8 @@ class MainWindow(QMainWindow):
                         selected_type = line_type_combo.currentText()
                         is_ferry_line = (selected_type == 'Ferry Line')
                         is_bus_line = (selected_type == 'Bus Line')
+                        # (commuter rail may run straight between towns instead of along streets)
+                        commuter_rail = (selected_type == 'Commuter Rail Line')
 
                         def handle_line_creation_result(res=None, err_occurred=False, err_msg=""):
                             if err_occurred:
@@ -9082,7 +9805,7 @@ class MainWindow(QMainWindow):
                                 if nimby.get('agency_won'):
                                     self.add_message(
                                         f"NIMBYs sued {current_player.get_name()} over the new line "
-                                        f"({nimby.get('excuse', 'complaint')}) — penalty ${nimby.get('penalty', 0)}."
+                                        f"({nimby.get('excuse', 'complaint')}) — penalty ${fmt_money(nimby.get('penalty', 0))}."
                                     )
                                 else:
                                     self.add_message(
@@ -9128,6 +9851,7 @@ class MainWindow(QMainWindow):
                                 res = self._human_create_line_with_elevation_prompt(
                                     line_name, grid_points, current_player,
                                     is_ferry_line=is_ferry_line, is_bus_line=is_bus_line,
+                                    commuter_rail=commuter_rail,
                                 )
                                 if res is None:
                                     _reenable_finish()
@@ -9562,7 +10286,7 @@ class MainWindow(QMainWindow):
                     self,
                     "Confirm Sell Line",
                     f"Scrap entire line '{selected_line}'?\n\n"
-                    f"Estimated refund: ${refund}\n"
+                    f"Estimated refund: ${fmt_money(refund)}\n"
                     f"Trainsets will be unassigned and single-line stations removed.",
                     QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
                     QMessageBox.StandardButton.No,
@@ -9570,9 +10294,9 @@ class MainWindow(QMainWindow):
                 if reply != QMessageBox.StandardButton.Yes:
                     return
                 try:
-                    result = self.operations.sell_line_complete(current_player, selected_line)
+                    result = self.operations.submit_move(current_player, 'sell_line', line_name=selected_line)
                     closed = result.get('closed_stations') or []
-                    msg = f"Line '{selected_line}' sold for ${result.get('refund', 0)}."
+                    msg = f"Line '{selected_line}' sold for ${fmt_money(result.get('refund', 0))}."
                     if closed:
                         msg += f"\nClosed stations: {', '.join(closed)}"
                     QMessageBox.information(self, "Line Sold", msg)
@@ -9781,7 +10505,7 @@ class MainWindow(QMainWindow):
                     self,
                     "Add Station",
                     f"Build a station on line \"{line_name}\" at the clicked location?\n"
-                    f"Cost: ${cost}.\n\nStation name:",
+                    f"Cost: ${fmt_money(cost)}.\n\nStation name:",
                     text=self._suggest_station_name(grid_x, grid_y, line_name),
                 )
                 if not ok or not station_name.strip():
@@ -9793,10 +10517,10 @@ class MainWindow(QMainWindow):
                 station_name = station_name.strip()
                 try:
                     if line_name in current_player.get_line_names():
-                        result = self.operations.create_station_immediate(station_name, grid_x, grid_y, current_player, [line_name])
+                        result = self.operations.submit_move(current_player, 'create_station', station_name=station_name, x=grid_x, y=grid_y, line_names=[line_name], immediate=True)
                     else:
                         # Line still under construction: queue the station to open with it.
-                        result = self.operations.create_station_complete(station_name, grid_x, grid_y, current_player, [line_name])
+                        result = self.operations.submit_move(current_player, 'create_station', station_name=station_name, x=grid_x, y=grid_y, line_names=[line_name])
                         if isinstance(result, dict) and result.get('success') is False:
                             raise ValueError(result.get('error_message') or 'Station could not be queued.')
                     self.update_status_bar()
@@ -9962,9 +10686,7 @@ class MainWindow(QMainWindow):
                         return
 
                     try:
-                        result = self.operations.sell_line_segment_complete(
-                            current_player, line_name, grid_points[0], grid_points[1],
-                        )
+                        result = self.operations.submit_move(current_player, 'sell_line_segment', line_name=line_name, point_a=grid_points[0], point_b=grid_points[1])
                     except Exception as e:
                         QMessageBox.warning(self, "Error", str(e))
                         current_player_tabs_dict['line_segment_sell_finishing'] = False
@@ -9991,7 +10713,7 @@ class MainWindow(QMainWindow):
                         self,
                         "Segment Sold",
                         f"Removed segment from line '{line_name}'. Remaining line: {lines_msg}.\n"
-                        f"Refund: ${refund}",
+                        f"Refund: ${fmt_money(refund)}",
                     )
                     self._refresh_after_human_line_build()
 
@@ -10168,7 +10890,7 @@ class MainWindow(QMainWindow):
                         station_to_close = station
                         break
                 if station_to_close:
-                    result = self.operations.close_station(current_player, station_to_close)
+                    result = self.operations.submit_move(current_player, 'close_station', station=station_to_close)
                     if not result.get('success'):
                         QMessageBox.warning(self, "Cannot Close Station", result.get('message', "You cannot close this station."))
                         return
@@ -10390,9 +11112,9 @@ Static map (PyQt6-WebEngine not available). Run: poetry install && poetry run py
                 current_player = self.operations.get_current_player(self.current_player_index)
             except Exception:
                 pass
-            stations_data = self.operations.get_stations_for_map_display(
+            stations_data = self._with_station_owners(self.operations.get_stations_for_map_display(
                 game_map, current_player=current_player,
-            )
+            ))
 
         current_year = 1830
         if self.operations is not None:
@@ -10441,72 +11163,416 @@ Static map (PyQt6-WebEngine not available). Run: poetry install && poetry run py
             roads_json=roads_json,
             stations_json=stations_json,
             player_colors_hex_json=json.dumps(PLAYER_COLORS_HEX),
+            special_locations_json=json.dumps(self._map_special_locations_data(game_map)),
+            player_names_json=json.dumps(self._map_player_names()),
         )
         QApplication.processEvents()
         return html
 
+    def _map_player_names(self) -> dict:
+        """{player id: name} of the companies still playing (the map key lists their lines)."""
+        if not self.operations:
+            return {}
+        try:
+            return {str(self.operations.get_player_id(p)): str(self.operations.get_player_name(p))
+                    for p in self.operations.get_players() if not self.operations.is_player_eliminated(p)}
+        except TypeError:  # (operations stand-ins without players)
+            return {}
+
+    def _map_special_locations_data(self, game_map) -> list:
+        """The map's special locations open this year (airports, landmark towers...) for drawing."""
+        try:
+            from special_locations import map_markers
+            year = self.operations.get_year() if self.operations else getattr(game_map, 'start_year', 1830)
+            return map_markers(game_map, int(year))
+        except Exception:
+            return []
+
+    # Rows of the Finance tab's money columns: (label, summary key, sign). Sign +1 is income,
+    # -1 an expense; None is a section heading.
+    _FINANCE_ROWS = (
+        ("Income", None, None),
+        ("Line profit", 'profit', 1),
+        ("Government grant", 'government_grant', 1),
+        ("Expenses", None, None),
+        ("Trainset maintenance", 'trainset_maintenance', -1),
+        ("Resource charge", 'resource_charge', -1),
+        ("Line maintenance", 'line_maintenance', -1),
+        ("Wealth tax", 'wealth_tax', -1),
+        ("Property tax", 'property_tax', -1),
+        ("Income tax", 'income_tax', -1),
+        ("Worker costs", 'worker_costs', -1),
+    )
+
+    def _fill_finance_column(self, layout, summary: dict, loan_payments: int, net_label: str) -> None:
+        """One money column of the Finance tab: an item | amount table with income, expenses,
+        loan payments and the net."""
+        self._clear_layout_widgets(layout)
+        grid = QGridLayout()
+        grid.setColumnStretch(0, 1)
+        grid.setHorizontalSpacing(6)
+        grid.setVerticalSpacing(1)
+        row = 0
+
+        def add(label, amount=None, bold=False, color=None, indent=True):
+            nonlocal row
+            name = QLabel(("  " if indent and amount is not None else "") + label)
+            style = "font-weight: bold;" if bold else ""
+            name.setStyleSheet(style)
+            grid.addWidget(name, row, 0)
+            if amount is not None:
+                value = QLabel(f"-${-amount:,}" if amount < 0 else f"${amount:,}")
+                value.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+                value.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+                value.setStyleSheet(style + (f"color: {color};" if color else ""))
+                grid.addWidget(value, row, 1)
+            row += 1
+
+        for label, key, _sign in self._FINANCE_ROWS:
+            if key is None:
+                add(label, bold=True)
+            else:
+                add(label, int(summary.get(key, 0) or 0))
+        if loan_payments:
+            add("Loan payments", int(loan_payments))
+        net = int(summary.get('net', 0) or 0) - int(loan_payments or 0)
+        line = QFrame()
+        line.setFrameShape(QFrame.Shape.HLine)
+        grid.addWidget(line, row, 0, 1, 2)
+        row += 1
+        add(net_label, net, bold=True, color=("#1a7f37" if net >= 0 else "#c62828"), indent=False)
+        holder = QWidget()
+        holder.setLayout(grid)
+        layout.addWidget(holder)
+
+    def _schedule_fare_forecast(self) -> None:
+        """A fare changed: once the slider has settled (FARE_FORECAST_DELAY_MS), run the ridership
+        forecast again and refresh the Finance tab's figures for this year and next year, whether
+        or not the tab is on screen."""
+        timer = getattr(self, '_fare_forecast_timer', None)
+        if timer is None:
+            timer = QTimer(self)
+            timer.setSingleShot(True)
+            timer.timeout.connect(self._run_fare_forecast)
+            self._fare_forecast_timer = timer
+        timer.start(self.FARE_FORECAST_DELAY_MS)
+
+    FARE_FORECAST_DELAY_MS = 400
+
+    def _run_fare_forecast(self) -> None:
+        self._force_finance_refresh = True
+        try:
+            self.DisplayFinanceTab()
+        finally:
+            self._force_finance_refresh = False
+
+    def _refresh_finance_now(self) -> None:
+        """The Finance tab's Refresh button: work the showing Finance tab's figures out again."""
+        self._force_finance_refresh = True
+        try:
+            self.DisplayFinanceTab()
+        finally:
+            self._force_finance_refresh = False
+
+    def _finance_state_key(self, player) -> tuple:
+        """What the Finance tab's figures depend on, cheaply: the year, the moves made so far and
+        the company's money and lines. When it changes the figures may be out of date."""
+        ops = self.operations
+        log = ops.__dict__.get('move_log') or []
+        try:
+            money = int(ops.get_player_money(player))
+            lines = tuple(player.get_line_names() or [])
+        except Exception:
+            money, lines = 0, ()
+        return (int(ops.get_year()), len(log), id(log[-1]) if log else None, money, lines)
+
+    def _set_finance_status(self, player_tabs_dict, text: str) -> None:
+        label = player_tabs_dict.get('finance_status_label')
+        if label is not None:
+            try:
+                label.setText(text)
+            except RuntimeError:
+                pass
+
+    def _finance_tab_hidden(self, player_tabs_dict) -> bool:
+        """True when the window is on screen but this player's Finance tab is not: its forecast
+        (seconds of ridership work) can wait until the tab is opened."""
+        tab = player_tabs_dict.get('finance_tab')
+        return bool(tab is not None and self.isVisible() and not tab.isVisible())
+
+    def _on_finance_tab_shown(self):
+        """The Finance tab was opened: fill it if its figures for this year were not worked out
+        yet; otherwise keep them and say whether things have changed
+        since (the Refresh button works them out again). Runs once the tab is on screen."""
+        QTimer.singleShot(0, self.DisplayFinanceTab)
+
+    def _refresh_finance_if_showing(self) -> None:
+        """A main tab or company tab was switched: if a Finance tab is now showing, redo it."""
+        def check():
+            for d in (getattr(self, 'player_tabs_dict', None) or {}).values():
+                tab = d.get('finance_tab') if isinstance(d, dict) else None
+                try:
+                    if tab is not None and tab.isVisible():
+                        self.DisplayFinanceTab()
+                        return
+                except RuntimeError:
+                    continue
+        QTimer.singleShot(0, check)
+
+    FINANCE_LOADING_KEYS = ('finance_this_year_layout', 'finance_next_year_layout',
+                            'earnings_layout', 'loans_list_layout')
+
+    def _show_finance_loading(self, player_tabs_dict) -> None:
+        """Put Loading... in every section of one Finance tab."""
+        for key in self.FINANCE_LOADING_KEYS:
+            layout = player_tabs_dict.get(key)
+            if layout is not None:
+                self._clear_layout_widgets(layout)
+                layout.addWidget(QLabel("Loading..."))
+        label = player_tabs_dict.get('loan_terms_label')
+        if label is not None:
+            label.setText("Loading...")
+
     def DisplayFinanceTab(self):
-        """Update Finance tab for all players: current profit/expenses only (AI finances are in AI Watch tab)."""
+        """Update Finance tab for all players: this year, next year predicted, the earnings
+        report, active loans and borrowing, in side-by-side columns (AI finances are in AI Watch tab).
+
+        The forecasts take seconds (they run the ridership calculation), so a Finance tab that is
+        not on screen is only marked out of date, and filled when it is opened. Every section shows
+        Loading... at once and is filled in turn, with the window repainted between sections."""
         if not self.operations or not hasattr(self, 'player_tabs_dict') or not self.player_tabs_dict:
             return
-        year = self.operations.get_year()
-        first_key = next(iter(self.player_tabs_dict.keys()))
-        first_value = self.player_tabs_dict[first_key]
+        first_value = next(iter(self.player_tabs_dict.values()))
         if not isinstance(first_value, dict):
             return
+        # The forecast runs the ridership calculation, which must not run alongside an AI turn
+        # doing the same on its thread: show Loading... until the AIs have finished (the refresh
+        # after their turns fills it).
+        if self._ai_turns_running() and getattr(self, '_finance_tab_filled', False):
+            for d in self.player_tabs_dict.values():
+                if isinstance(d, dict) and d.get('finance_this_year_layout') is not None:
+                    d['finance_stale'] = True
+                    if not self._finance_tab_hidden(d):
+                        self._show_finance_loading(d)
+            return
+        self._finance_tab_filled = True
+        year = self.operations.get_year()
+        players = self.operations.get_players()
+        jobs = []
         for player_id, player_tabs_dict in self.player_tabs_dict.items():
-            finance_text_widget = player_tabs_dict.get('finance_text')
-            if not finance_text_widget:
+            if not isinstance(player_tabs_dict, dict):
                 continue
-            players = self.operations.get_players()
+            this_year_layout = player_tabs_dict.get('finance_this_year_layout')
+            next_year_layout = player_tabs_dict.get('finance_next_year_layout')
+            if this_year_layout is None or next_year_layout is None:
+                continue
+            forced = getattr(self, '_force_finance_refresh', False)
+            if self._finance_tab_hidden(player_tabs_dict) and not forced:
+                player_tabs_dict['finance_stale'] = True
+                continue
             player = next((p for p in players if self.operations.get_player_id(p) == player_id), None)
             if not player:
                 continue
+            # The forecasts take seconds: figures already worked out this year are kept (the
+            # Refresh button, a fare change or a new year work them out again).
+            filled = player_tabs_dict.get('finance_filled_key')
+            if not forced and filled is not None and filled[0] == int(year):
+                player_tabs_dict['finance_stale'] = False
+                if filled != self._finance_state_key(player):
+                    self._set_finance_status(player_tabs_dict, "Out of date: things have changed since. "
+                                                               "Press Refresh to work them out again.")
+                continue
+            player_tabs_dict['finance_stale'] = False
+            self._show_finance_loading(player_tabs_dict)
+            self._set_finance_status(player_tabs_dict, "Working out the forecasts...")
+            jobs.append((player, player_tabs_dict))
+        if not jobs:
+            return
+        self._finance_generation = getattr(self, '_finance_generation', 0) + 1
+        generation = self._finance_generation
+
+        def this_year(player, d):
+            # Forecasts from today's network: riders, the fares riders will accept, population
+            # growth, aging vehicles, wages, taxes and the loan payments still due.
             try:
-                s = self.operations.get_player_financial_summary(player, year)
-            except Exception:
+                s = self.operations.get_player_financial_forecast(player, 1)
+            except Exception as e:
+                logger.debug("Finance forecast failed: %s", e)
                 s = {}
-            lines = ["——— Your finances (this year) ———"]
-            lines.append(f"Income:")
-            lines.append(f"  Line profit:        ${s.get('profit', 0):,}")
-            lines.append(f"  Government grant:  ${s.get('government_grant', 0):,}")
-            lines.append(f"Expenses:")
-            lines.append(f"  Trainset maintenance: ${s.get('trainset_maintenance', 0):,}")
-            lines.append(f"  Resource charge:     ${s.get('resource_charge', 0):,}")
-            lines.append(f"  Line maintenance:    ${s.get('line_maintenance', 0):,}")
-            lines.append(f"  Poll tax:            ${s.get('poll_tax', 0):,}")
-            lines.append(f"  Property tax:        ${s.get('property_tax', 0):,}")
-            lines.append(f"  Income tax:          ${s.get('income_tax', 0):,}")
-            lines.append(f"  Worker costs:        ${s.get('worker_costs', 0):,}")
-            loan_payments = sum(int(l['payment']) for l in self.operations.get_player_loans(player))
-            if loan_payments:
-                lines.append(f"  Loan payments:       ${loan_payments:,}")
-            lines.append(f"Net (this year):      ${s.get('net', 0) - loan_payments:,}")
-            # Next year prediction (no new laws — uses current rules only)
+            self._fill_finance_column(d['finance_this_year_layout'], s, int(s.get('loan_payments', 0) or 0),
+                                      f"Net ({year}, expected)")
+
+        def next_year(player, d):
             try:
-                next_year = year + 1
-                s_next = self.operations.get_player_financial_summary(player, next_year)
-                lines.append("")
-                lines.append("——— Next year (predicted, no new laws) ———")
-                lines.append(f"Income:")
-                lines.append(f"  Line profit:        ${s_next.get('profit', 0):,}")
-                lines.append(f"  Government grant:  ${s_next.get('government_grant', 0):,}")
-                lines.append(f"Expenses:")
-                lines.append(f"  Trainset maintenance: ${s_next.get('trainset_maintenance', 0):,}")
-                lines.append(f"  Resource charge:     ${s_next.get('resource_charge', 0):,}")
-                lines.append(f"  Line maintenance:    ${s_next.get('line_maintenance', 0):,}")
-                lines.append(f"  Poll tax:            ${s_next.get('poll_tax', 0):,}")
-                lines.append(f"  Property tax:        ${s_next.get('property_tax', 0):,}")
-                lines.append(f"  Income tax:          ${s_next.get('income_tax', 0):,}")
-                lines.append(f"  Worker costs:        ${s_next.get('worker_costs', 0):,}")
-                lines.append(f"Net (predicted):      ${s_next.get('net', 0):,}")
+                s_next = self.operations.get_player_financial_forecast(player, 2)
+            except Exception as e:
+                logger.debug("Finance forecast failed: %s", e)
+                s_next = None
+            layout = d['finance_next_year_layout']
+            if s_next is None:
+                self._clear_layout_widgets(layout)
+                layout.addWidget(QLabel("No prediction available."))
+            else:
+                self._fill_finance_column(layout, s_next, int(s_next.get('loan_payments', 0) or 0),
+                                          f"Net ({year + 1}, predicted)")
+
+        def done(player, d):
+            d['finance_filled_key'] = self._finance_state_key(player)
+            self._set_finance_status(d, f"Figures for {year} as of the last refresh.")
+
+        steps = []
+        for player, d in jobs:
+            steps += [(this_year, player, d), (next_year, player, d),
+                      (self._refresh_earnings_report, player, d), (self._refresh_loans_section, player, d),
+                      (done, player, d)]
+
+        def run(index):
+            if generation != getattr(self, '_finance_generation', 0) or not self.operations:
+                return   # a newer refresh took over
+            if index >= len(steps):
+                try:
+                    self._strip_other_player_controls()
+                except Exception:
+                    logger.debug("could not hide other-player controls", exc_info=True)
+                return
+            fn, player, d = steps[index]
+            try:
+                fn(player, d)
+            except RuntimeError:
+                return   # the tab was closed (its widgets are gone)
             except Exception:
-                pass
-            finance_text_widget.setText("\n".join(lines))
-            self._refresh_loans_section(player, player_tabs_dict)
+                logger.exception("Finance tab section failed")
+            QTimer.singleShot(0, lambda: run(index + 1))
+
+        QTimer.singleShot(0, lambda: run(0))
+
+    def _refresh_earnings_report(self, player, player_tabs_dict) -> None:
+        """Finance tab: the earnings report of the year just settled (the company's income and
+        costs, then each line's riders, fares, running costs, upkeep and net, best first)."""
+        layout = player_tabs_dict.get('earnings_layout')
+        if layout is None:
+            return
+        self._clear_layout_widgets(layout)
+        report = self.operations.get_player_earnings_report(player)
+        if not report:
+            layout.addWidget(QLabel("No year has been settled yet."))
+            return
+
+        def money(v):
+            v = int(v or 0)
+            return f"-${-v:,}" if v < 0 else f"${v:,}"
+        t = report.get('totals') or {}
+        title = QLabel(f"<b>{report.get('year')}</b>")
+        layout.addWidget(title)
+        grid = QGridLayout()
+        grid.setColumnStretch(0, 1)
+        grid.setHorizontalSpacing(6)
+        grid.setVerticalSpacing(1)
+        rows = [("Fares", 'fares'), ("Government grant", 'grant'),
+                ("Running (fuel, crew, wear)", 'running'), ("Line upkeep", 'line_upkeep'),
+                ("Vehicle upkeep", 'vehicle_upkeep'), ("Workers", 'workers'),
+                ("Wealth tax", 'wealth_tax'), ("Property tax", 'property_tax'), ("Income tax", 'income_tax')]
+        costs = {'running', 'line_upkeep', 'vehicle_upkeep', 'workers', 'wealth_tax', 'property_tax', 'income_tax'}
+        r = 0
+        for label, key in rows:
+            v = int(t.get(key, 0) or 0)
+            if key in costs:
+                v = -v
+            if v == 0 and key == 'grant':
+                continue
+            grid.addWidget(QLabel(label), r, 0)
+            val = QLabel(money(v))
+            val.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+            grid.addWidget(val, r, 1)
+            r += 1
+        net = int(t.get('net', 0) or 0)
+        name = QLabel("<b>Net</b>")
+        grid.addWidget(name, r, 0)
+        val = QLabel(f"<b>{money(net)}</b>")
+        val.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        val.setStyleSheet(f"color: {'#1a7f37' if net >= 0 else '#c62828'};")
+        grid.addWidget(val, r, 1)
+        holder = QWidget()
+        holder.setLayout(grid)
+        layout.addWidget(holder)
+        lines = report.get('lines') or []
+        if not lines:
+            return
+        layout.addWidget(QLabel("<b>By line</b> (fares - running - upkeep)"))
+        table = QGridLayout()
+        table.setHorizontalSpacing(6)
+        table.setVerticalSpacing(1)
+        for c, head in enumerate(("Line", "Riders", "Fares", "Running", "Upkeep", "Net")):
+            h = QLabel(f"<i>{head}</i>")
+            if c:
+                h.setAlignment(Qt.AlignmentFlag.AlignRight)
+            table.addWidget(h, 0, c)
+        for i, ln in enumerate(lines, start=1):
+            cells = (ln.get('name', ''), f"{self.operations.displayed_riders(int(ln.get('riders', 0) or 0)):,}",
+                     money(ln.get('fares')), money(-int(ln.get('running', 0) or 0)),
+                     money(-int(ln.get('upkeep', 0) or 0)), money(ln.get('net')))
+            for c, text in enumerate(cells):
+                cell = QLabel(text)
+                if c:
+                    cell.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+                if c == 5:
+                    cell.setStyleSheet(f"color: {'#1a7f37' if int(ln.get('net', 0) or 0) >= 0 else '#c62828'};")
+                table.addWidget(cell, i, c)
+        holder = QWidget()
+        holder.setLayout(table)
+        layout.addWidget(holder)
+
+    def _refresh_give_money_section(self, player, player_tabs_dict) -> None:
+        """Finance tab: the Give money column (other companies still playing, up to all your cash)."""
+        combo = player_tabs_dict.get('give_recipient_combo')
+        spin = player_tabs_dict.get('give_amount_spin')
+        btn = player_tabs_dict.get('give_money_btn')
+        if combo is None or spin is None:
+            return
+        chosen = combo.currentData()
+        combo.blockSignals(True)
+        combo.clear()
+        my_id = self.operations.get_player_id(player)
+        for other in self.operations.get_players():
+            pid = self.operations.get_player_id(other)
+            if pid != my_id and not self.operations.is_player_eliminated(other):
+                combo.addItem(self.operations.get_player_name(other), pid)
+        if chosen is not None:
+            index = combo.findData(chosen)
+            if index >= 0:
+                combo.setCurrentIndex(index)
+        combo.blockSignals(False)
+        cash = max(0, int(self.operations.get_player_money(player)))
+        spin.setRange(0, cash)
+        if btn is not None:
+            btn.setEnabled(combo.count() > 0 and cash > 0)
+
+    def _on_give_money_clicked(self, player) -> None:
+        tabs = self.player_tabs_dict.get(self.operations.get_player_id(player)) or {}
+        combo, spin = tabs.get('give_recipient_combo'), tabs.get('give_amount_spin')
+        if combo is None or spin is None or combo.currentData() is None:
+            return
+        recipient = self.operations.get_player_by_id(combo.currentData())
+        amount = int(spin.value())
+        reply = QMessageBox.question(
+            self, "Give Money",
+            f"Give ${amount:,} to {self.operations.get_player_name(recipient)}? This cannot be undone.",
+        )
+        if reply != QMessageBox.StandardButton.Yes:
+            return
+        result = self.operations.submit_move(player, 'give_money', recipient=recipient, amount=amount)
+        if not result.get('success'):
+            QMessageBox.warning(self, "Give Money", result.get('message', ''))
+        else:
+            self.add_message(result['message'])
+            spin.setValue(0)
+        self._refresh_finance_now()   # (loans and gifts change the forecasts)
+        self.update_status_bar()
 
     def _refresh_loans_section(self, player, player_tabs_dict) -> None:
-        """Finance tab loans: list (with Repay buttons), borrowing limit and terms."""
+        """Finance tab: the Active loans column (one card per loan, with Repay) and the
+        Borrow column's limit and terms."""
+        self._refresh_give_money_section(player, player_tabs_dict)
         list_layout = player_tabs_dict.get('loans_list_layout')
         spin = player_tabs_dict.get('loan_amount_spin')
         if list_layout is None or spin is None:
@@ -10514,20 +11580,33 @@ Static map (PyQt6-WebEngine not available). Run: poetry install && poetry run py
         self._clear_layout_widgets(list_layout)
         loans = self.operations.get_player_loans(player)
         if not loans:
-            list_layout.addWidget(QLabel("No loans."))
+            list_layout.addWidget(QLabel("No active loans."))
+        else:
+            owed = sum(int(l['balance']) for l in loans)
+            yearly = sum(int(l['payment']) for l in loans)
+            total = QLabel(f"<b>Total owed: ${owed:,}</b><br>Payments: ${yearly:,} a year")
+            list_layout.addWidget(total)
         for index, loan in enumerate(loans):
-            row = QHBoxLayout()
-            row.addWidget(QLabel(
-                f"${loan['balance']:,} owed of ${loan['principal']:,} at {loan['rate'] * 100:.1f}% "
-                f"(${loan['payment']:,}/year over {loan.get('years', 10)} years, taken {loan['year_taken']})"))
+            term = int(loan.get('years', 10) or 10)
+            left = max(0, term - int(loan.get('payments_made', 0) or 0))
+            card = QFrame()
+            card.setObjectName("loanCard")
+            card.setStyleSheet("QFrame#loanCard { border: 1px solid palette(mid); border-radius: 4px; }")
+            card_layout = QVBoxLayout()
+            card_layout.setContentsMargins(6, 4, 6, 4)
+            card.setLayout(card_layout)
+            info = QLabel(
+                f"<b>${loan['balance']:,}</b> owed of ${loan['principal']:,}<br>"
+                f"{loan['rate'] * 100:.1f}% interest · ${loan['payment']:,}/year<br>"
+                f"Taken {loan['year_taken']} for {term} years<br>"
+                f"{left} payment{'s' if left != 1 else ''} left")
+            info.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+            card_layout.addWidget(info)
             repay_btn = QPushButton("Repay")
             repay_btn.setToolTip("Pay off this loan now from your money.")
             repay_btn.clicked.connect(lambda _c=False, p=player, i=index: self._on_repay_loan_clicked(p, i))
-            row.addWidget(repay_btn)
-            row.addStretch()
-            holder = QWidget()
-            holder.setLayout(row)
-            list_layout.addWidget(holder)
+            card_layout.addWidget(repay_btn, 0, Qt.AlignmentFlag.AlignLeft)
+            list_layout.addWidget(card)
         offer = self.operations.get_loan_offer(player, 0)
         spin.blockSignals(True)
         spin.setRange(0, max(0, int(offer['maximum'])))
@@ -10538,6 +11617,10 @@ Static map (PyQt6-WebEngine not available). Run: poetry install && poetry run py
         btn = player_tabs_dict.get('take_loan_btn')
         if btn is not None:
             btn.setEnabled(offer['maximum'] >= offer['minimum'] and not getattr(player, 'loans_blacklisted', False))
+        group = player_tabs_dict.get('borrow_group')
+        if group is not None:
+            import loans
+            group.setTitle(f"Borrow from the {loans.bank_name(self.operations)}")
         self._update_loan_terms(player)
 
     def _update_loan_terms(self, player) -> None:
@@ -10550,7 +11633,8 @@ Static map (PyQt6-WebEngine not available). Run: poetry install && poetry run py
             label.setText(
                 f"Interest {offer['rate'] * 100:.1f}% a year (estimated chance you repay: "
                 f"{offer['chance'] * 100:.0f}%). ${offer['payment']:,} a year for {offer['years']} years. "
-                f"Stay in debt for too long and the lender will seize your assets.")
+                f"Stay in debt for too long and the {__import__('loans').bank_name(self.operations)} "
+                f"will seize your assets.")
         else:
             label.setText(offer.get('reason', ''))
 
@@ -10571,26 +11655,27 @@ Static map (PyQt6-WebEngine not available). Run: poetry install && poetry run py
             return
         reply = QMessageBox.question(
             self, "Take Loan",
-            f"Borrow ${offer['amount']:,} at {offer['rate'] * 100:.1f}%?\n\n"
+            f"Borrow ${offer['amount']:,} from the {__import__('loans').bank_name(self.operations)} "
+            f"at {offer['rate'] * 100:.1f}%?\n\n"
             f"You will pay ${offer['payment']:,} a year for {offer['years']} years.",
         )
         if reply != QMessageBox.StandardButton.Yes:
             return
-        result = self.operations.take_loan(player, offer['amount'], offer['years'])
+        result = self.operations.submit_move(player, 'take_loan', amount=offer['amount'], years=offer['years'])
         if not result.get('success'):
             QMessageBox.warning(self, "Loan", result.get('message', ''))
         else:
             self.add_message(result['message'])
-        self.DisplayFinanceTab()
+        self._refresh_finance_now()   # (loans and gifts change the forecasts)
         self.update_status_bar()
 
     def _on_repay_loan_clicked(self, player, index: int) -> None:
-        result = self.operations.repay_loan(player, index)
+        result = self.operations.submit_move(player, 'repay_loan', index=index)
         if not result.get('success'):
             QMessageBox.warning(self, "Repay Loan", result.get('message', ''))
         else:
             self.add_message(result['message'])
-        self.DisplayFinanceTab()
+        self._refresh_finance_now()   # (loans and gifts change the forecasts)
         self.update_status_bar()
 
     def DisplayAIWatchFinances(self):
@@ -10619,11 +11704,44 @@ Static map (PyQt6-WebEngine not available). Run: poetry install && poetry run py
             self.ai_watch_finances_up_text.setPlainText("\n".join(up_lines))
 
     def _fare_slider_quarter_bounds(self) -> tuple[int, int]:
-        """Slider range in $0.25 steps: $2.00 minimum, $15.00 maximum."""
-        from inflation_utils import FARE_QUARTER_DOLLARS
-        min_quarters = 8
-        max_quarters = int(round(15.0 / FARE_QUARTER_DOLLARS))
+        """Slider range in 5-cent steps: the fare guideline's minimum ($0.10) to $15.00 times the
+        long-distance multiplier (long lines may charge up to 5x the year's cap)."""
+        from game_presets import LONG_DISTANCE_FARE_MAX_MULTIPLIER
+        from inflation_utils import FARE_QUARTER_DOLLARS, get_nominal_fare_cap
+        min_fare, _ = get_nominal_fare_cap(1830, start_year=1830, end_year=2050)
+        min_quarters = int(round(float(min_fare) / FARE_QUARTER_DOLLARS))
+        max_quarters = int(round(15.0 * LONG_DISTANCE_FARE_MAX_MULTIPLIER / FARE_QUARTER_DOLLARS))
         return min_quarters, max_quarters
+
+    @staticmethod
+    def _slider_number_box(slider, scale: float, decimals: int, prefix: str = "", suffix: str = ""):
+        """A number box kept in step with ``slider`` (whose integer value x ``scale`` is shown):
+        typing a value moves the slider, moving the slider updates the box."""
+        box = QDoubleSpinBox()
+        box.setDecimals(decimals)
+        box.setRange(slider.minimum() * scale, slider.maximum() * scale)
+        box.setSingleStep(scale * max(1, slider.singleStep()))
+        box.setPrefix(prefix)
+        box.setSuffix(suffix)
+        box.setKeyboardTracking(False)  # apply on Enter / leaving the box, not every keystroke
+        box.setValue(slider.value() * scale)
+        box.setMinimumWidth(80)
+
+        def from_slider(value):
+            box.blockSignals(True)
+            box.setValue(value * scale)
+            box.blockSignals(False)
+
+        def from_box(value):
+            target = int(round(value / scale))
+            target = max(slider.minimum(), min(slider.maximum(), target))
+            if target != slider.value():
+                slider.setValue(target)  # the slider's own handler applies the change
+            from_slider(slider.value())  # snap the box to the slider's step
+
+        slider.valueChanged.connect(from_slider)
+        box.valueChanged.connect(from_box)
+        return box
 
     def _add_line_fare_controls(self, line, layout) -> None:
         from inflation_utils import FARE_QUARTER_DOLLARS, format_fare_display
@@ -10639,9 +11757,9 @@ Static map (PyQt6-WebEngine not available). Run: poetry install && poetry run py
         fare_slider.setMaximum(max_fare_quarters)
         fare_slider.setValue(current_quarters)
         fare_slider.setSingleStep(1)
-        fare_slider.setPageStep(4)
+        fare_slider.setPageStep(20)  # $1
         fare_slider.setTickPosition(QSlider.TickPosition.TicksBelow)
-        fare_slider.setTickInterval(4)
+        fare_slider.setTickInterval(20)
         fare_slider.setMinimumWidth(200)
 
         fare_label = QLabel(format_fare_display(current_fare))
@@ -10649,12 +11767,13 @@ Static map (PyQt6-WebEngine not available). Run: poetry install && poetry run py
 
         def update_fare(quarters, line_obj=line, label=fare_label, slider=fare_slider):
             fare = quarters * FARE_QUARTER_DOLLARS
-            self.operations.set_line_fare(line_obj, fare)
+            self.operations.submit_move(self._acting_player(), 'set_fare', line=line_obj, fare=fare)
             label.setText(format_fare_display(fare))
+            self._schedule_fare_forecast()
 
         fare_slider.valueChanged.connect(update_fare)
         layout.addWidget(fare_slider)
-        layout.addWidget(fare_label)
+        layout.addWidget(self._slider_number_box(fare_slider, FARE_QUARTER_DOLLARS, 2, prefix="$"))
     
     def DisplayLinesControls(self, player=None):
         if player is None:
@@ -10743,6 +11862,13 @@ Static map (PyQt6-WebEngine not available). Run: poetry install && poetry run py
                     line_layout = QHBoxLayout()
                     damaged_note = " — Damaged" if self.operations.is_line_damaged(line) else ""
                     line_layout.addWidget(QLabel(f"  {line_name}: stations={num_stations}, profit=${int(profit):,}{damaged_note}"))
+                    view_btn = QPushButton("View Line")
+                    view_btn.setToolTip("Line details and timetable (view only).")
+                    view_btn.clicked.connect(
+                        lambda checked=False, l=line, n=line_name, p=data_player: self.show_line_dialog(l, n, p, 0, 0)
+                    )
+                    line_layout.addWidget(view_btn)
+                    line_layout.addStretch()
                     line_widget = QWidget()
                     line_widget.setLayout(line_layout)
                     scroll_layout.addWidget(line_widget)
@@ -10775,18 +11901,19 @@ Static map (PyQt6-WebEngine not available). Run: poetry install && poetry run py
 
                 def make_maint_handler(name, p, spin):
                     def on_change(value):
-                        result = self.operations.set_line_maintenance_workers(p, name, value)
+                        result = self.operations.submit_move(p, 'set_line_maintenance_workers', line_name=name, count=value)
                         if not result.get('success'):
                             QMessageBox.warning(self, "Maintenance Workers", result.get('message', ''))
                         QTimer.singleShot(0, lambda: self.DisplayLinesControls(player))
                     return on_change
                 maint_spin.valueChanged.connect(make_maint_handler(line_name, data_player, maint_spin))
                 line_layout.addWidget(maint_spin)
-                upgrade_btn = QPushButton("Upgrade")
-                def make_upgrade_handler(l, p):
-                    return lambda: self.on_upgrade_line_for_line(l, p)
-                upgrade_btn.clicked.connect(make_upgrade_handler(line, data_player))
-                line_layout.addWidget(upgrade_btn)
+                if not for_other and self.operations.get_available_line_upgrades(line):
+                    upgrade_btn = QPushButton("Upgrade")
+                    def make_upgrade_handler(l, p):
+                        return lambda: self.on_upgrade_line_for_line(l, p)
+                    upgrade_btn.clicked.connect(make_upgrade_handler(line, data_player))
+                    line_layout.addWidget(upgrade_btn)
                 edit_btn = QPushButton("Edit Line")
                 def make_edit_handler(l, p):
                     return lambda: self.on_edit_line_clicked(l, p)
@@ -10845,6 +11972,9 @@ Static map (PyQt6-WebEngine not available). Run: poetry install && poetry run py
             child = layout.takeAt(0)
             widget = child.widget()
             if widget:
+                # Hidden now: deleteLater only runs once control returns to the event loop, and
+                # until then the old widget would still be drawn under its replacement.
+                widget.hide()
                 widget.deleteLater()
 
     def _populate_railcars_layout(self, railcars_layout, player):
@@ -10871,7 +12001,7 @@ Static map (PyQt6-WebEngine not available). Run: poetry install && poetry run py
                 railcar_widget.setLayout(railcar_layout)
                 railcars_layout.addWidget(railcar_widget)
         else:
-            railcars_layout.addWidget(QLabel("  No railcars"))
+            railcars_layout.addWidget(QLabel("  No spare railcars"))
 
     def _display_rolling_stock_impl(self, player, rolling_stock_trainsets_layout, rolling_stock_locomotives_layout, rolling_stock_railcars_layout, player_id=None):
         """Implementation of DisplayRollingStockInfo - separated for try/except scope."""
@@ -10909,7 +12039,13 @@ Static map (PyQt6-WebEngine not available). Run: poetry install && poetry run py
         trainsets_section = QVBoxLayout()
         trainsets = self.operations.get_player_trainsets(player)
         if trainsets:
-            for i, ts in enumerate(trainsets):
+            # Unassigned trainsets first, then those on a line (each keeps its number).
+            def _on_a_line(item):
+                try:
+                    return bool(self.operations.get_trainset_line_assignment(item[1]))
+                except Exception:
+                    return True
+            for i, ts in sorted(enumerate(trainsets), key=lambda item: (_on_a_line(item), item[0])):
                 try:
                     loco_name = self.operations.get_trainset_locomotive_name(ts)
                     cars = len(self.operations.get_trainset_cars(ts))
@@ -10917,7 +12053,9 @@ Static map (PyQt6-WebEngine not available). Run: poetry install && poetry run py
                     line_assignment = self.operations.get_trainset_line_assignment(ts)
                     assignment_text = f" (Assigned to: {line_assignment})" if line_assignment else " (Unassigned)"
                     trainset_layout = QHBoxLayout()
-                    trainset_label = QLabel(f"  Trainset {i+1}: {loco_name}, {cars} cars, Capacity: {cap}{assignment_text}")
+                    unit = not getattr(getattr(ts, 'locomotive', None), 'can_have_railcars', True)
+                    cars_text = "self-contained unit" if unit else f"{cars} cars"
+                    trainset_label = QLabel(f"  Trainset {i+1}: {loco_name}, {cars_text}, Capacity: {cap}{assignment_text}")
                     trainset_layout.addWidget(trainset_label)
                     if line_assignment:
                         unassign_btn = QPushButton("Unassign")
@@ -10954,6 +12092,18 @@ Static map (PyQt6-WebEngine not available). Run: poetry install && poetry run py
                     trainsets_section.addWidget(QLabel(f"  Trainset {i+1}: [Error loading]"))
         else:
             trainsets_section.addWidget(QLabel("  No trainsets"))
+        # Buses and ferries: the spare ones can be put on a bus or ferry line.
+        try:
+            spare = self.operations.get_unassigned_road_and_water_vehicles(player)
+            fleet = list(getattr(player, 'buses', None) or []) + list(getattr(player, 'ferries', None) or [])
+        except Exception:
+            spare, fleet = [], []
+        if fleet:
+            trainsets_section.addWidget(QLabel(f"Buses and ferries: {len(fleet)} ({len(spare)} spare)"))
+            if spare:
+                road_btn = QPushButton("Assign Bus / Ferry to Line")
+                road_btn.clicked.connect(self.on_assign_road_water_vehicle_clicked)
+                trainsets_section.addWidget(road_btn)
         
         trainsets_w = QWidget()
         trainsets_w.setLayout(trainsets_section)
@@ -10972,7 +12122,7 @@ Static map (PyQt6-WebEngine not available). Run: poetry install && poetry run py
             for i, loco in enumerate(self_contained_locomotives):
                 loco_name = getattr(loco, 'name', f'Unit {i+1}')
                 loco_layout = QHBoxLayout()
-                loco_label = QLabel(f"  {loco_name} (self-contained trainset)")
+                loco_label = QLabel(f"  {loco_name} (self-contained unit, from an older save)")
                 loco_layout.addWidget(loco_label)
                 create_ts_btn = QPushButton("Create Trainset")
                 def make_create_handler(l, p):
@@ -11009,7 +12159,7 @@ Static map (PyQt6-WebEngine not available). Run: poetry install && poetry run py
                 loco_widget.setLayout(loco_layout)
                 locomotives_section.addWidget(loco_widget)
         elif not self_contained_locomotives:
-            locomotives_section.addWidget(QLabel("  No locomotives"))
+            locomotives_section.addWidget(QLabel("  No spare locomotives"))
 
         locomotives_w = QWidget()
         locomotives_w.setLayout(locomotives_section)
@@ -11063,12 +12213,17 @@ Static map (PyQt6-WebEngine not available). Run: poetry install && poetry run py
                 strike_info = f"<span style='color: red; font-weight: bold;'>{strike_info}</span>"
             
             worker_layout = QHBoxLayout()
-            worker_label_text = f"  {worker_type.name} Salary Multiplier ({worker_count} {worker_type.name.lower()}s):{strike_info}"
+            floor = float(getattr(rental, 'demanded_multiplier', 1.0) or 1.0)
+            if not strike_info and rental.is_underpaid():
+                strike_info = (f"<span style='color: #c60; font-weight: bold;'> [Strike warning: they accept no "
+                               f"less than {floor:.2f}x]</span>")
+            worker_label_text = (f"  {worker_type.name} Salary Multiplier ({worker_count} {worker_type.name.lower()}s,"
+                                 f" least accepted {floor:.2f}x):{strike_info}")
             worker_label_widget = QLabel(worker_label_text)
             worker_label_widget.setTextFormat(Qt.TextFormat.RichText)
             worker_layout.addWidget(worker_label_widget)
             
-            current_multiplier = rental.worker_type.get_salary_multiplier()
+            current_multiplier = rental.get_salary_multiplier()
             
             salary_slider = QSlider(Qt.Orientation.Horizontal)
             salary_slider.setMinimum(5)
@@ -11083,7 +12238,7 @@ Static map (PyQt6-WebEngine not available). Run: poetry install && poetry run py
             
             current_year = self.operations.get_year()
             yearly_cost = rental.get_yearly_cost(current_year)
-            cost_label = QLabel(f"Yearly cost: ${yearly_cost}")
+            cost_label = QLabel(f"Yearly cost: ${fmt_money(yearly_cost)}")
             
             salary_key = (self.operations.get_player_id(p), worker_type.name)
             if not hasattr(self, 'salary_sliders'):
@@ -11097,9 +12252,9 @@ Static map (PyQt6-WebEngine not available). Run: poetry install && poetry run py
                 apply_timer.setInterval(250)
 
                 def apply_salary():
-                    self.operations.set_worker_salary_multiplier(worker_type_obj.name, slider.value() / 10.0)
+                    self.operations.submit_move(p, 'set_worker_pay', worker_type_name=worker_type_obj.name, multiplier=slider.value() / 10.0)
                     if rental_obj:
-                        cost_label.setText(f"Yearly cost: ${rental_obj.get_yearly_cost(current_year)}")
+                        cost_label.setText(f"Yearly cost: ${fmt_money(rental_obj.get_yearly_cost(current_year))}")
                 apply_timer.timeout.connect(apply_salary)
 
                 def update_salary(value):
@@ -11110,7 +12265,7 @@ Static map (PyQt6-WebEngine not available). Run: poetry install && poetry run py
             salary_slider.valueChanged.connect(make_salary_updater(salary_slider, salary_label, cost_label, worker_type, rental, current_year))
             
             worker_layout.addWidget(salary_slider)
-            worker_layout.addWidget(salary_label)
+            worker_layout.addWidget(self._slider_number_box(salary_slider, 0.1, 1, suffix="x"))
             worker_layout.addWidget(cost_label)
             
             fire_btn = QPushButton(f"Fire {worker_type.name}s")
@@ -11154,14 +12309,17 @@ Static map (PyQt6-WebEngine not available). Run: poetry install && poetry run py
         worker_widget.setLayout(worker_section)
         scroll_layout.addWidget(worker_widget)
         
-        hire_section = QVBoxLayout()
-        hire_label = QLabel("Hire Workers (from Marketplace):")
-        hire_label.setStyleSheet("font-weight: bold; font-size: 14px;")
-        hire_section.addWidget(hire_label)
-        hire_section.addWidget(QLabel("Go to Marketplace tab to rent workers."))
-        hire_widget = QWidget()
-        hire_widget.setLayout(hire_section)
-        scroll_layout.addWidget(hire_widget)
+        if not self.player_tabs_dict[player_id].get('for_other_player', False):
+            hire_section = QVBoxLayout()
+            hire_label = QLabel("Hire Workers:")
+            hire_label.setStyleSheet("font-weight: bold; font-size: 14px;")
+            hire_section.addWidget(hire_label)
+            from worker import CONSTRUCTION_WORKER, ENGINEER, LAWYER, MAINTENANCE_WORKER
+            for hire_type in (ENGINEER, CONSTRUCTION_WORKER, MAINTENANCE_WORKER, LAWYER):
+                self._add_worker_hire_row(hire_section, data_player, hire_type)
+            hire_widget = QWidget()
+            hire_widget.setLayout(hire_section)
+            scroll_layout.addWidget(hire_widget)
         
     
     def DisplayLawInfo(self, player=None):
@@ -11223,7 +12381,7 @@ Static map (PyQt6-WebEngine not available). Run: poetry install && poetry run py
                         try:
                             current_year = self.operations.get_year()
                             damages = excuse.get_damages(current_year) if hasattr(excuse, 'get_damages') else excuse.base_damages
-                            excuse_label = QLabel(f"    - {excuse.cause}: ${damages} (${excuse.base_damages} base)")
+                            excuse_label = QLabel(f"    - {excuse.cause}: ${fmt_money(damages)} (${fmt_money(excuse.base_damages)} base)")
                             player_section.addWidget(excuse_label)
                         except Exception as e:
                             excuse_label = QLabel(f"    - {excuse.cause if hasattr(excuse, 'cause') else 'Unknown'}: Error displaying damages")
@@ -11258,7 +12416,7 @@ Static map (PyQt6-WebEngine not available). Run: poetry install && poetry run py
                         def make_submit(p, lt, need_tgt, tgt_combo):
                             def submit():
                                 target = tgt_combo.currentData() if need_tgt else None
-                                r = self.operations.submit_law_draft(p, lt, target)
+                                r = self.operations.submit_move(p, 'submit_law', law_type=lt, target_player=target)
                                 QMessageBox.information(self, "Law Submission", r['message'])
                                 self.DisplayLawInfo(p)
                                 self.DisplayGovernmentInfo()
@@ -11328,7 +12486,7 @@ Static map (PyQt6-WebEngine not available). Run: poetry install && poetry run py
                                 return
                         elif not tgt_players:
                             tgt_players = [display_player]
-                    r = self.operations.start_law_draft(display_player, lt, num_lawyers=num, target_players=tgt_players)
+                    r = self.operations.submit_move(display_player, 'start_law_draft', law_type=lt, num_lawyers=num, target_players=tgt_players)
                     QMessageBox.information(self, "Law Draft", r['message'])
                     self.DisplayLawInfo(player)
                 start_btn = QPushButton("Start Draft (1 year)")
@@ -11372,7 +12530,7 @@ Static map (PyQt6-WebEngine not available). Run: poetry install && poetry run py
         excuse_combo.addItem("Make up a cause (10% base chance)", None)
         for excuse in excuses:
             damages = excuse.get_damages(current_year)
-            excuse_combo.addItem(f"{excuse.cause} (${damages})", excuse)
+            excuse_combo.addItem(f"{excuse.cause} (${fmt_money(damages)})", excuse)
         layout.addWidget(excuse_combo)
         
         
@@ -11430,7 +12588,7 @@ Static map (PyQt6-WebEngine not available). Run: poetry install && poetry run py
                 QMessageBox.warning(dlg, "Error", "Please enter a made-up cause or select an excuse.")
                 return
 
-            result = self.operations.try_file_lawsuit(plaintiff, defendant, selected_excuse, made_up_cause)
+            result = self.operations.submit_move(plaintiff, 'file_lawsuit', defendant=defendant, excuse=selected_excuse, made_up_cause=made_up_cause)
             if not result.get('success'):
                 QMessageBox.warning(dlg, "Error", result.get('message', 'Unknown error.'))
                 return
@@ -11441,7 +12599,7 @@ Static map (PyQt6-WebEngine not available). Run: poetry install && poetry run py
                 f"You've been sued by {r['plaintiff_name']}!",
                 f"{r['defendant_name']}, you have been sued by {r['plaintiff_name']}!\n\n"
                 f"Cause: {r['cause']}\n"
-                f"Damages sought: ${r['damages']}\n\n"
+                f"Damages sought: ${fmt_money(r['damages'])}\n\n"
                 f"Your lawyers: {r['defendant_lawyers']}\n"
                 f"{r['plaintiff_name']}'s lawyers: {r['plaintiff_lawyers']}"
             )
@@ -11511,10 +12669,16 @@ Static map (PyQt6-WebEngine not available). Run: poetry install && poetry run py
         amount_layout = QHBoxLayout()
         amount_layout.addWidget(QLabel("Amount ($):"))
         amount_spin = QSpinBox()
-        amount_spin.setRange(1000, 500000)
-        amount_spin.setSingleStep(5000)
-        amount_spin.setValue(25000)
+        amount_spin.setRange(self.operations.get_lobby_minimum_cost(), 100_000_000)
+        amount_spin.setSingleStep(max(100, self.operations.get_lobby_default_amount('influence_seat') // 10))
+        # (Starts at the option's lobby cost, the high chance; changes with the option chosen.)
+        def default_amount_for_option(_ix=None):
+            o = option_combo.currentData()
+            amount_spin.setValue(self.operations.get_lobby_default_amount(o['id'] if o else 'drop_excuse'))
+        default_amount_for_option()
+        option_combo.currentIndexChanged.connect(default_amount_for_option)
         amount_spin.setPrefix("$ ")
+        amount_spin.setGroupSeparatorShown(True)
         amount_layout.addWidget(amount_spin)
         layout.addLayout(amount_layout)
 
@@ -11531,7 +12695,7 @@ Static map (PyQt6-WebEngine not available). Run: poetry install && poetry run py
         layout.addWidget(chance_label)
 
         money = self.operations.get_player_money(player)
-        layout.addWidget(QLabel(f"Your money: ${money}"))
+        layout.addWidget(QLabel(f"Your money: ${fmt_money(money)}"))
 
         btn_layout = QHBoxLayout()
         ok_btn = QPushButton("Lobby")
@@ -11547,7 +12711,7 @@ Static map (PyQt6-WebEngine not available). Run: poetry install && poetry run py
             option_id = o['id'] if o else 'drop_excuse'
             target = target_combo.currentData() if target_combo.isVisible() else None
             tgt_players = [pl for pl, cb in target_checkboxes.values() if cb.isChecked()] if target_checks_widget.isVisible() else None
-            result = self.operations.try_lobby(player, amt, option_id=option_id, target_player=target, target_players=tgt_players)
+            result = self.operations.submit_move(player, 'lobby', amount=amt, option_id=option_id, target_player=target, target_players=tgt_players)
             dlg.close()
             self.update_status_bar()
             title = "Lobbying Succeeded" if result['success'] else "Lobbying Failed"
@@ -11566,23 +12730,34 @@ Static map (PyQt6-WebEngine not available). Run: poetry install && poetry run py
         dlg.setGeometry(200, 200, 400, 200)
         layout = QVBoxLayout()
         layout.addWidget(QLabel("Pay money to influence this seat to be favorable to you."))
+        gov = self.operations.game.get_government() if self.operations else None
+        seats = list(getattr(gov, '_seats', []) or [])
+        from government import UNAFFILIATED_SEAT
+        if 0 <= seat_index < len(seats) and seats[seat_index] == UNAFFILIATED_SEAT:
+            layout.addWidget(QLabel("This seat is unaffiliated until the next election: it is easier (cheaper) "
+                                    "to win than a seat another company holds."))
+        elif 0 <= seat_index < len(seats) and seats[seat_index] is None:
+            from game_presets import ANTI_TRANSIT_PARTY_NAME
+            layout.addWidget(QLabel(f"This seat belongs to the {ANTI_TRANSIT_PARTY_NAME}: it is easier (cheaper) "
+                                    "to win than a seat another company holds."))
         amount_layout = QHBoxLayout()
         amount_layout.addWidget(QLabel("Amount ($):"))
         amount_spin = QSpinBox()
-        amount_spin.setRange(1000, 500000)
-        amount_spin.setSingleStep(5000)
-        amount_spin.setValue(25000)
+        amount_spin.setRange(self.operations.get_lobby_minimum_cost(), 100_000_000)
+        amount_spin.setSingleStep(max(100, self.operations.get_lobby_default_amount('influence_seat') // 10))
+        amount_spin.setValue(self.operations.get_lobby_default_amount('influence_seat', seat_index))
         amount_spin.setPrefix("$ ")
+        amount_spin.setGroupSeparatorShown(True)
         amount_layout.addWidget(amount_spin)
         layout.addLayout(amount_layout)
         chance_label = QLabel()
         def update_chance():
-            chance = self.operations.get_lobby_success_chance(amount_spin.value(), 'influence_seat')
-            chance_label.setText(f"Estimated success chance: {chance * 100:.0f}%")
+            chance = self.operations.get_seat_lobby_success_chance(player, amount_spin.value(), seat_index)
+            chance_label.setText(f"Estimated success chance: {chance * 100:.0f}% (decided at the end of the turn)")
         amount_spin.valueChanged.connect(update_chance)
         update_chance()
         layout.addWidget(chance_label)
-        layout.addWidget(QLabel(f"Your money: ${self.operations.get_player_money(player)}"))
+        layout.addWidget(QLabel(f"Your money: ${fmt_money(self.operations.get_player_money(player))}"))
         btn_layout = QHBoxLayout()
         ok_btn = QPushButton("Lobby")
         cancel_btn = QPushButton("Cancel")
@@ -11592,7 +12767,7 @@ Static map (PyQt6-WebEngine not available). Run: poetry install && poetry run py
         dlg.setLayout(layout)
 
         def do_lobby():
-            result = self.operations.try_lobby(player, amount_spin.value(), option_id='influence_seat', seat_index=seat_index)
+            result = self.operations.submit_move(player, 'lobby', amount=amount_spin.value(), option_id='influence_seat', seat_index=seat_index)
             dlg.close()
             self.update_status_bar()
             QMessageBox.information(self, "Lobbying Succeeded" if result['success'] else "Lobbying Failed", result['message'])
@@ -11612,10 +12787,11 @@ Static map (PyQt6-WebEngine not available). Run: poetry install && poetry run py
         amount_layout = QHBoxLayout()
         amount_layout.addWidget(QLabel("Amount ($):"))
         amount_spin = QSpinBox()
-        amount_spin.setRange(1000, 500000)
-        amount_spin.setSingleStep(5000)
-        amount_spin.setValue(25000)
+        amount_spin.setRange(self.operations.get_lobby_minimum_cost(), 100_000_000)
+        amount_spin.setSingleStep(max(100, self.operations.get_lobby_default_amount('influence_seat') // 10))
+        amount_spin.setValue(self.operations.get_lobby_default_amount('influence_tiebreaker'))
         amount_spin.setPrefix("$ ")
+        amount_spin.setGroupSeparatorShown(True)
         amount_layout.addWidget(amount_spin)
         layout.addLayout(amount_layout)
         chance_label = QLabel()
@@ -11625,7 +12801,7 @@ Static map (PyQt6-WebEngine not available). Run: poetry install && poetry run py
         amount_spin.valueChanged.connect(update_chance)
         update_chance()
         layout.addWidget(chance_label)
-        layout.addWidget(QLabel(f"Your money: ${self.operations.get_player_money(player)}"))
+        layout.addWidget(QLabel(f"Your money: ${fmt_money(self.operations.get_player_money(player))}"))
         btn_layout = QHBoxLayout()
         ok_btn = QPushButton("Lobby")
         cancel_btn = QPushButton("Cancel")
@@ -11635,7 +12811,7 @@ Static map (PyQt6-WebEngine not available). Run: poetry install && poetry run py
         dlg.setLayout(layout)
 
         def do_lobby():
-            result = self.operations.try_lobby(player, amount_spin.value(), option_id='influence_tiebreaker')
+            result = self.operations.submit_move(player, 'lobby', amount=amount_spin.value(), option_id='influence_tiebreaker')
             dlg.close()
             self.update_status_bar()
             QMessageBox.information(self, "Lobbying Succeeded" if result['success'] else "Lobbying Failed", result['message'])
@@ -11761,8 +12937,15 @@ Static map (PyQt6-WebEngine not available). Run: poetry install && poetry run py
                 
                 
                 assigned_workers = self.operations.get_build_assigned_workers(idx)
+                needs_workers = self.operations.build_needs_construction_workers(build)
                 
-                if turns_remaining is None:
+                if not needs_workers:
+                    waiting_for = self.operations.station_build_waiting_for_lines(build)
+                    if waiting_for:
+                        turns_display = f"opens once line {', '.join(waiting_for)} is built"
+                    else:
+                        turns_display = "1 (opens at the end of this year)"
+                elif turns_remaining is None:
                     turns_display = "N/A"
                 else:
                     work_remaining = build.get('work_remaining')
@@ -11772,10 +12955,14 @@ Static map (PyQt6-WebEngine not available). Run: poetry install && poetry run py
                         turns_display = f"{actual_turns} (with {assigned_workers} workers)"
                     else:
                         turns_display = f"{turns_remaining} (no workers assigned)"
-                progress_info = QLabel(f"Player: {player_name} | Turns Remaining: {turns_display} | Workers: {assigned_workers}")
+                if needs_workers:
+                    progress_info = QLabel(f"Player: {player_name} | Turns Remaining: {turns_display} | Workers: {assigned_workers}")
+                else:
+                    progress_info = QLabel(f"Player: {player_name} | Turns Remaining: {turns_display} | "
+                                           f"No construction workers needed")
                 job_layout.addWidget(progress_info)
                 
-                if not for_other_player:
+                if not for_other_player and needs_workers:
                     worker_layout = QHBoxLayout()
                     worker_label = QLabel("Assign Workers:")
                     worker_spin = QSpinBox()
@@ -11908,7 +13095,7 @@ Static map (PyQt6-WebEngine not available). Run: poetry install && poetry run py
                                                          f"Are you sure you want to sell line '{line_name}' to the marketplace?",
                                                          QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No)
                             if reply == QMessageBox.StandardButton.Yes:
-                                result = self.operations.sell_player_line_to_marketplace(current_player, line_name)
+                                result = self.operations.submit_move(current_player, 'list_line_for_sale', line_name=line_name)
                                 if result.get('listed'):
                                     QMessageBox.information(self, "Line Sold", f"Line '{line_name}' has been listed on the marketplace.")
                                 else:
@@ -11927,7 +13114,7 @@ Static map (PyQt6-WebEngine not available). Run: poetry install && poetry run py
     def on_assign_workers(self, build_index: int, num_workers: int):
         
         try:
-            self.operations.assign_workers_to_build(build_index, num_workers)
+            self.operations.submit_move(self._acting_player(), 'assign_workers_to_build', build_index=build_index, num_workers=num_workers)
             # Don't auto-assign unassigned workers here - let user have full control
             # Auto-assignment only happens when workers are rented or at turn start
             self.refresh_construction_tab()
@@ -11938,7 +13125,7 @@ Static map (PyQt6-WebEngine not available). Run: poetry install && poetry run py
         try:
             if target_index is None:
                 target_index = build_index - 1
-            self.operations.reorder_build_queue(build_index, target_index)
+            self.operations.submit_move(self._acting_player(), 'reorder_build', old_index=build_index, new_index=target_index)
             self.refresh_construction_tab()
         except Exception as e:
             QMessageBox.warning(self, "Error", f"Failed to move build: {str(e)}")
@@ -11947,20 +13134,24 @@ Static map (PyQt6-WebEngine not available). Run: poetry install && poetry run py
         try:
             if target_index is None:
                 target_index = build_index + 1
-            self.operations.reorder_build_queue(build_index, target_index)
+            self.operations.submit_move(self._acting_player(), 'reorder_build', old_index=build_index, new_index=target_index)
             self.refresh_construction_tab()
         except Exception as e:
             QMessageBox.warning(self, "Error", f"Failed to move build: {str(e)}")
     
+    def _acting_player(self):
+        """The company the person at this window plays (moves are made for it)."""
+        return self.operations.get_current_player(self.current_player_index)
+
     def on_cancel_build(self, build_index: int):
         reply = QMessageBox.question(self, "Cancel Build", 
                                      "Are you sure you want to cancel this build? You will receive a 50% refund.",
                                      QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No)
         if reply == QMessageBox.StandardButton.Yes:
             try:
-                result = self.operations.cancel_build(build_index)
+                result = self.operations.submit_move(self._acting_player(), 'cancel_build', build_index=build_index)
                 QMessageBox.information(self, "Build Cancelled", 
-                                       f"Build cancelled. Refund: ${result['refund']}")
+                                       f"Build cancelled. Refund: ${fmt_money(result['refund'])}")
                 self.refresh_construction_tab()
             except Exception as e:
                 QMessageBox.warning(self, "Error", f"Failed to cancel build: {str(e)}")
@@ -13005,6 +14196,7 @@ class NetworkedMainWindow(MainWindow):
                 network_session_id=network_session_id,
                 all_players_info=all_players_info,
                 ai_watch_enabled=bool(getattr(self, 'ai_watch_checkbox', None) and self.ai_watch_checkbox.isChecked()),
+                rejoined=bool(data.get('rejoined')),
             )
             new_window._local_server_process = local_server_process
             logger.debug("Networked game window created successfully")
@@ -13162,8 +14354,23 @@ class NetworkedMainWindow(MainWindow):
                     player_names[index] = name.strip() if name.strip() else f"Player{index + 1}"
                 self.network_client.update_setting('player_names', player_names)
     
+    def _push_local_settings_to_server(self):
+        """Send this window's lobby setup to the server (the first client to connect sets it)."""
+        for name, widget in (('map_width', 'map_width_spin'), ('map_height', 'map_height_spin'),
+                             ('player_count', 'player_count_spin'), ('starting_money', 'starting_money_spin'),
+                             ('worker_replenishment_rate', 'replenishment_rate_spin')):
+            if hasattr(self, widget):
+                self._send_setting_update(name, getattr(self, widget).value())
+        if hasattr(self, 'name_edits') and self.name_edits:
+            self._send_player_name_update(0, self.name_edits[0].text() if self.name_edits[0] else '')
+
     def on_settings_updated(self, data: dict):
-        """Handle settings update from server"""
+        """Handle settings update from server. On connecting, while no client has changed the
+        server's settings yet (``_customized`` False), keep this window's setup and send it to
+        the server instead of resetting it to the server's defaults."""
+        if isinstance(data, dict) and data.get('_customized') is False:
+            self._push_local_settings_to_server()
+            return
         self._updating_from_server = True
         try:
             if 'map_width' in data and hasattr(self, 'map_width_spin'):
@@ -13202,6 +14409,12 @@ def _hide_other_player_controls_after(method):
     def wrapper(self, *args, **kwargs):
         result = method(self, *args, **kwargs)
         try:
+            batching = getattr(self, '_strip_controls_batch', 0)
+        except RuntimeError:   # a window whose Qt part was never set up (tests)
+            batching = 0
+        if batching:
+            return result  # (refresh_all_displays hides them once when it is done)
+        try:
             self._strip_other_player_controls()
         except Exception:
             logger.debug("could not hide other-player controls", exc_info=True)
@@ -13212,6 +14425,7 @@ def _hide_other_player_controls_after(method):
 for _name in (
     'DisplayLinesControls', 'DisplayWorkersControls', 'DisplayRollingStockInfo',
     'DisplayGovernmentInfo', 'DisplayLawInfo', 'refresh_construction_tab',
+    'DisplayMarketplaceInfo', 'DisplayFinanceTab',
 ):
     setattr(MainWindow, _name, _hide_other_player_controls_after(getattr(MainWindow, _name)))
 del _name

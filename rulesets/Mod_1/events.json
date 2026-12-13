@@ -8,12 +8,6 @@
       "description": "The automobile becomes widely available, providing competition to rail transport"
     },
     {
-      "type": "covid19",
-      "name": "COVID-19 Pandemic",
-      "year": 2020,
-      "description": "The COVID-19 pandemic causes massive disruption to public transit"
-    },
-    {
       "type": "worker_protection",
       "name": "Worker Protection Act",
       "year": 1925,

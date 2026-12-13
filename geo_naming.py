@@ -1,7 +1,8 @@
 """Geography-based names for lines and stations, the same rules on every map.
 
 Stations are named for the cross-streets they sit on ("Main St & Mill Rd") or, when only
-one street is nearby, for the neighbourhood or town.  Lines are named for the area(s) they
+one street is nearby, for the neighbourhood or town. Commuter rail and ferry stops are named
+for the neighbourhood or town first (place_station_name).  Lines are named for the area(s) they
 serve ("Northside–Riverside Line").
 
 The rules live here; the geography comes from the map's preset (via map_preset_loader):
@@ -224,9 +225,39 @@ def _unique(name: str, existing: set, extras: list[str]) -> str:
     return f"{name} ({k})"
 
 
-def station_name_for_point(game_map, x: float, y: float, current_year: int, existing_names: set = None) -> str:
-    """Cross-street name when two streets meet here; else the neighbourhood (plus street)."""
+PLACE_STATION_SUFFIXES = ("Station", "Junction", "Central", "Terminal")
+
+
+def place_station_name(game_map, x: float, y: float, existing_names: set = None) -> str:
+    """Station name from the neighbourhood or town alone ("Bayonne", then "Bayonne Station",
+    "Bayonne Junction", ...); "" where the map has no place name for the spot. Used for
+    commuter rail and ferry stops, which serve whole towns rather than street corners."""
     existing = existing_names or set()
+    hood = neighborhood_at(game_map, x, y)
+    if not hood:
+        return ""
+    if hood not in existing:
+        return hood
+    for suffix in PLACE_STATION_SUFFIXES:
+        cand = f"{hood} {suffix}"
+        if cand not in existing:
+            return cand
+    return _unique(hood, existing, [])
+
+
+def station_name_for_point(
+    game_map, x: float, y: float, current_year: int, existing_names: set = None,
+    prefer_places: bool = False,
+) -> str:
+    """Cross-street name when two streets meet here; else the neighbourhood (plus street).
+
+    ``prefer_places``: the neighbourhood or town first (place_station_name), streets only where
+    there is no place name."""
+    existing = existing_names or set()
+    if prefer_places:
+        place = place_station_name(game_map, x, y, existing)
+        if place:
+            return place
     try:
         streets = cross_streets_at(game_map, x, y, current_year)
     except Exception:

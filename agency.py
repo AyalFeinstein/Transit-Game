@@ -14,11 +14,15 @@ class Agency:
         activation_year: int,
         description: str = "",
         excuse_causes: Optional[List[str]] = None,
+        targets_leader: bool = False,
     ):
         self.name = name
         self.activation_year = activation_year
         self.description = description
         self.excuse_causes = excuse_causes if excuse_causes is not None else ["*"]
+        # An agency that sues the company that is winning (whatever excuses it has) instead of
+        # suing over lawsuit excuses (see Game.check_leader_lawsuits).
+        self.targets_leader = bool(targets_leader)
         self.lawyers = 0
 
     @classmethod
@@ -31,6 +35,7 @@ class Agency:
             activation_year=int(data.get("activation_year", 1830)),
             description=str(data.get("description", "")),
             excuse_causes=causes or ["*"],
+            targets_leader=bool(data.get("targets_leader", False)),
         )
 
     def is_active(self, current_year: int) -> bool:
@@ -55,7 +60,7 @@ class Agency:
         return self._may_sue_for_cause(excuse.cause)
 
     def get_available_excuses(self, current_year: int) -> list:
-        if not self.is_active(current_year):
+        if not self.is_active(current_year) or getattr(self, 'targets_leader', False):
             return []
         return [e for e in LAWSUIT_EXCUSES if self.can_sue_for(e, current_year)]
 
@@ -67,6 +72,13 @@ _BUILTIN_AGENCIES = [
         1970,
         "Environmental Protection Agency - can sue for environmental damage",
         ["Environmental Damage"],
+    ),
+    Agency(
+        "Neighborhood Association",
+        1835,
+        "Residents who sue the company that is winning, over the noise and crowds of its network",
+        [],
+        targets_leader=True,
     ),
 ]
 
@@ -86,6 +98,9 @@ def get_agencies(ruleset_name: Optional[str] = None) -> List[Agency]:
         agencies = [Agency.from_dict(d) for d in raw if d.get("name")]
         if not agencies:
             agencies = list(_BUILTIN_AGENCIES)
+        elif not any(getattr(a, 'targets_leader', False) for a in agencies):
+            # Rulesets written before it still get the Neighborhood Association.
+            agencies.append(_BUILTIN_AGENCIES[2])
     except Exception:
         agencies = list(_BUILTIN_AGENCIES)
     _agencies_cache[cache_key] = agencies

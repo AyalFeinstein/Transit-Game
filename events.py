@@ -41,51 +41,26 @@ class AreaGrowthBonusEvent(GameEvent):
 
 
 class AutomobileInventionEvent(GameEvent):
-    """The invention of the automobile, which gradually reduces train profits"""
+    """The automobile becomes widely available. It no longer cuts the population: cars are an
+    option every trip can take instead (ridership_matrix, game_presets.CAR_*), cheaper every
+    decade and slower where many people drive."""
     def __init__(self):
         super().__init__(
             name="Invention of the Automobile",
             year=1910,  # Mass production era begins
             description="The automobile becomes widely available, providing competition to rail transport"
         )
-    
+
     def get_effect(self, current_year: int) -> dict:
-        """Calculate population reduction based on years since automobile invention
-        People move to suburbs and use cars instead of trains"""
         if not self.is_active(current_year):
             return {}
-        
-        years_since_invention = current_year - self.year
-        
-        if current_year <= 2020:
-            # From 1910 to 2020: 0% to 60% population reduction (people move to suburbs)
-            # Linear interpolation
-            period_years = 2020 - self.year  # 110 years
-            if period_years == 0:
-                population_reduction = 0.0
-            else:
-                progress = years_since_invention / period_years
-                progress = min(1.0, progress)  # Cap at 2020
-                population_reduction = progress * 0.6  # 0% to 60%
-        else:
-            # From 2020 to 2050: 60% to 70% population reduction (continued suburbanization)
-            period_years = 2050 - 2020
-            years_since_2020 = current_year - 2020
-            if period_years == 0:
-                population_reduction = 0.6
-            else:
-                progress = years_since_2020 / period_years
-                progress = min(1.0, progress)
-                population_reduction = 0.6 + (progress * 0.1)  # 60% to 70%
-        
-        return {
-            'population_reduction': population_reduction,
-            'description': f"Automobile competition reduces population by {population_reduction*100:.1f}%"
-        }
+        return {'description': "Cars compete with transit: cheaper every decade, slower where many drive"}
 
 
 class Covid19Event(GameEvent):
-    """COVID-19 pandemic, which dramatically reduces profits temporarily"""
+    """COVID-19 pandemic, which dramatically reduces profits temporarily. No longer part of the
+    timeline (RareDisasterEvent's Global Pandemic replaces it); kept so older saves and rulesets
+    that list it still load."""
     def __init__(self):
         super().__init__(
             name="COVID-19 Pandemic",
@@ -118,8 +93,8 @@ class WorkerProtectionActEvent(GameEvent):
     def __init__(self):
         super().__init__(
             name="Worker Protection Act",
-            year=1925,
-            description="New labor laws protect workers on strike from being fired"
+            year=__import__('game_presets').WORKER_PROTECTION_ACT_YEAR,
+            description="New labor laws protect workers on strike from being fired and give workers weekends"
         )
     
     def get_effect(self, current_year: int) -> dict:
@@ -181,8 +156,7 @@ class GovernmentAutomobilePreferenceEvent(GameEvent):
         self.end_year = 1975  # Event ends in mid-1970s when environmental concerns rise
     
     def get_effect(self, current_year: int) -> dict:
-        """Calculate effects: reduced ridership and increased construction costs for public transit
-        The effect peaks in the 1950s-1960s and gradually decreases by 1975"""
+        """Higher construction costs for public transit, peaking in 1960 and gone by 1975."""
         if not self.is_active(current_year) or current_year > self.end_year:
             return {}
         
@@ -193,33 +167,18 @@ class GovernmentAutomobilePreferenceEvent(GameEvent):
             return {}
         
         # Effect peaks around 1960 (midpoint) and gradually decreases by 1975
-        # Peak effect: 25% population reduction, 30% construction cost increase
+        # Peak effect: 30% construction cost increase (cars themselves compete as a way to travel:
+        # see ridership_matrix; this event no longer cuts the population)
         peak_year = 1960
-        years_to_peak = peak_year - self.year  # 15 years
-        
         if current_year <= peak_year:
-            # Increasing effect from 1945 to 1960
-            progress = years_since_start / years_to_peak if years_to_peak > 0 else 1.0
-            progress = min(1.0, progress)
-            population_reduction = progress * 0.25  # 0% to 25%
-            construction_cost_multiplier = 1.0 + (progress * 0.30)  # 1.0x to 1.3x
+            progress = min(1.0, years_since_start / max(1, peak_year - self.year))
+            construction_cost_multiplier = 1.0 + progress * 0.30
         else:
-            # Decreasing effect from 1960 to 1975
-            years_from_peak = current_year - peak_year
-            decline_period = self.end_year - peak_year  # 15 years
-            if decline_period == 0:
-                progress = 1.0
-            else:
-                progress = years_from_peak / decline_period
-                progress = min(1.0, progress)
-            # Decline from peak to zero
-            population_reduction = 0.25 * (1.0 - progress)  # 25% to 0%
-            construction_cost_multiplier = 1.30 - (0.30 * progress)  # 1.3x to 1.0x
-        
+            progress = min(1.0, (current_year - peak_year) / max(1, self.end_year - peak_year))
+            construction_cost_multiplier = 1.30 - 0.30 * progress
         return {
-            'population_reduction': population_reduction,
             'construction_cost_multiplier': construction_cost_multiplier,
-            'description': f"Government automobile preference reduces ridership by {population_reduction*100:.1f}% and increases construction costs by {(construction_cost_multiplier-1.0)*100:.1f}%"
+            'description': f"Government automobile preference increases construction costs by {(construction_cost_multiplier-1.0)*100:.1f}%"
         }
 
 
@@ -243,6 +202,51 @@ class PopulationEvent(GameEvent):
         }
 
 
+class EconomicEvent(GameEvent):
+    """A boom, bust, recession or depression (game_presets.ECONOMIC_EVENT_TYPES) of severity 1-5,
+    lasting several years. It changes how many trips people make: riders on every line fall (or
+    rise, in a boom) by up to its severity's share (ECONOMIC_DOWNTURN_TRIP_LOSS or
+    ECONOMIC_BOOM_TRIP_GAIN), building up to its worst year and wearing off after it."""
+    def __init__(self, year: int, kind: str, severity: int):
+        from game_presets import (
+            ECONOMIC_BOOM_TRIP_GAIN, ECONOMIC_DOWNTURN_TRIP_LOSS, ECONOMIC_EVENT_TYPES,
+        )
+        spec = ECONOMIC_EVENT_TYPES.get(kind) or {}
+        severity = max(1, min(5, int(severity)))
+        self.kind = kind
+        self.severity = severity
+        self.boom = bool(spec.get('boom', False))
+        years = spec.get('years') or {}
+        self.duration = max(2, int(years.get(severity, 2) or 2))
+        self.peak_index = int(round(float(spec.get('peak_at', 0.0) or 0.0) * (self.duration - 1)))
+        table = ECONOMIC_BOOM_TRIP_GAIN if self.boom else ECONOMIC_DOWNTURN_TRIP_LOSS
+        self.peak_change = float(table.get(severity, 0.0)) * (1.0 if self.boom else -1.0)
+        self.end_year = int(year) + self.duration - 1
+        change = f"{'up' if self.boom else 'down'} as much as {abs(self.peak_change) * 100:.0f}%"
+        description = (f"{spec.get('description') or kind}. Ridership on every line is {change} "
+                       f"over the next {self.duration} years ({int(year)}-{self.end_year}).")
+        super().__init__(name=f"{kind} (Severity {severity})", year=int(year), description=description)
+
+    def ridership_change(self, current_year: int) -> float:
+        """Share of trips gained (positive) or lost (negative) in ``current_year``."""
+        k = int(current_year) - int(self.year)
+        if k < 0 or k >= self.duration:
+            return 0.0
+        p = self.peak_index
+        strength = (k + 1) / (p + 1) if k <= p else (self.duration - k) / (self.duration - p)
+        return self.peak_change * strength
+
+    def get_effect(self, current_year: int) -> dict:
+        change = self.ridership_change(current_year)
+        if change == 0.0:
+            return {}
+        return {
+            'economic_event': True,
+            'ridership_multiplier': 1.0 + change,
+            'description': f"{self.name}: ridership {change * 100:+.0f}% this year",
+        }
+
+
 class EventSystem:
     """Manages game events"""
     def __init__(self, natural_disaster_frequency: float = 1.0):
@@ -254,7 +258,7 @@ class EventSystem:
     def _register_default_events(self):
         """Register default game events"""
         self.events.append(AutomobileInventionEvent())
-        self.events.append(Covid19Event())
+        # (Epidemics and pandemics are rare disasters at random: check_and_create_rare_disaster.)
         self.events.append(WorkerProtectionActEvent())
         self.events.append(TrustBustingEvent())
         self.events.append(EnvironmentalProtectionActEvent())
@@ -276,7 +280,8 @@ class EventSystem:
             'population_change_percent': 0.0,
             'population_reduction': 0.0,  # Cumulative population reduction (0.0 to 1.0)
             'area_population_changes': {},  # Area-specific population changes
-            'construction_cost_multiplier': 1.0  # Construction cost multiplier
+            'construction_cost_multiplier': 1.0,  # Construction cost multiplier
+            'ridership_multiplier': 1.0,  # Trips people make (economic booms and downturns)
         }
         
         for event in self.get_active_events(current_year):
@@ -298,6 +303,8 @@ class EventSystem:
             if 'construction_cost_multiplier' in effect:
                 # Multiply construction cost multipliers together
                 combined['construction_cost_multiplier'] *= effect['construction_cost_multiplier']
+            if 'ridership_multiplier' in effect:
+                combined['ridership_multiplier'] *= effect['ridership_multiplier']
         
         return combined
     
@@ -311,14 +318,18 @@ class EventSystem:
         
         # Calculate years since last event
         years_since_last = current_year - self.last_population_event_year
-        
-        # Check if enough time has passed (3-7 years)
-        if years_since_last < 3:
+
+        # 3-7 years apart, shorter as random events grow more common
+        # (game_presets.random_event_chance_multiplier).
+        from game_presets import random_event_chance_multiplier
+        m = random_event_chance_multiplier(current_year)
+        min_gap = max(1, int(round(3 / m)))
+        max_gap = max(min_gap + 1, int(round(7 / m)))
+        if years_since_last < min_gap:
             return None
-        
-        # If 7+ years have passed, definitely create event
-        # Otherwise, random chance based on years passed
-        if years_since_last >= 7 or random.random() < (years_since_last - 2) / 5.0:
+
+        # Past the longest gap, definitely create event; otherwise, random chance by years passed
+        if years_since_last >= max_gap or random.random() < (years_since_last - min_gap + 1) / (max_gap - min_gap + 1):
             # Population changes: 70% chance of increase, 30% chance of decrease
             # Increases: 2-8%, Decreases: 2-6% (smaller decreases)
             if random.random() < 0.7:
@@ -343,22 +354,44 @@ class EventSystem:
         Frequency is adjusted by natural_disaster_frequency parameter.
         Base frequency: every 40-60 years on average (1.0 frequency).
         Higher frequency (e.g., 2.0) = disasters happen more often (every 20-30 years).
-        Lower frequency (e.g., 0.5) = disasters happen less often (every 80-120 years)."""
+        Lower frequency (e.g., 0.5) = disasters happen less often (every 80-120 years).
+        After DISASTER_MORE_LIKELY_AFTER_YEAR the frequency is DISASTER_LATE_FREQUENCY_MULTIPLIER
+        times higher."""
         import random
         
         # Adjust base interval by frequency (inverse relationship)
         # frequency 1.0 = 40-60 years (avg one per 50), frequency 2.0 = 20-30 years, frequency 0.5 = 80-120 years
-        base_min_years = int(40 / self.natural_disaster_frequency)
-        base_max_years = int(60 / self.natural_disaster_frequency)
+        from game_presets import DISASTER_LATE_FREQUENCY_MULTIPLIER, DISASTER_MORE_LIKELY_AFTER_YEAR
+        frequency = float(self.natural_disaster_frequency)
+        if int(current_year) > int(DISASTER_MORE_LIKELY_AFTER_YEAR):
+            frequency *= float(DISASTER_LATE_FREQUENCY_MULTIPLIER)   # more often after 1840
+        from game_presets import random_event_chance_multiplier
+        frequency *= random_event_chance_multiplier(current_year)
+        base_min_years = max(1, int(40 / frequency))
+        base_max_years = max(base_min_years + 1, int(60 / frequency))
         
         # Initialize if first time
         if not hasattr(self, 'last_natural_disaster_year'):
             self.last_natural_disaster_year = None
         
-        # Initialize if first time
+        # Initialize if first time: as if the last disaster struck recently, so none comes in the
+        # game's first FIRST_DISASTER_EARLIEST_YEARS (it used to start 40-60 years "overdue", which
+        # made a disaster in the very first year likely). The first one comes later, at random.
+        if getattr(self, 'first_disaster_check_year', None) is None:
+            self.first_disaster_check_year = int(current_year)
         if self.last_natural_disaster_year is None:
-            self.last_natural_disaster_year = 1830 - random.randint(base_min_years, base_max_years)
+            from game_presets import FIRST_DISASTER_EARLIEST_YEARS
+            quiet = max(0, base_min_years - int(FIRST_DISASTER_EARLIEST_YEARS))
+            self.last_natural_disaster_year = (int(current_year) - 1) - random.randint(0, quiet)
         
+        # A rare disaster (epidemic, pandemic, civil disorder) this year takes the year's place;
+        # the physical disasters' clock is left as it was. None in the game's first years either.
+        from game_presets import FIRST_DISASTER_EARLIEST_YEARS
+        if int(current_year) - int(self.first_disaster_check_year) >= int(FIRST_DISASTER_EARLIEST_YEARS):
+            rare = self.check_and_create_rare_disaster(current_year)
+            if rare is not None:
+                return rare
+
         years_since_last = current_year - self.last_natural_disaster_year
         
         if years_since_last < base_min_years:
@@ -376,6 +409,115 @@ class EventSystem:
             return event
         
         return None
+
+
+    def check_and_create_economic_event(self, current_year: int, rng=None) -> 'EconomicEvent':
+        """Roll for a boom, bust, recession or depression starting in ``current_year``."""
+        return check_and_create_economic_event(self, current_year, rng=rng)
+
+    def ridership_multiplier(self, current_year: int) -> float:
+        """How many trips people make in ``current_year`` compared with usual (economic events)."""
+        m = 1.0
+        for event in active_economic_events(self, current_year):
+            m *= 1.0 + event.ridership_change(current_year)
+        return max(0.0, m)
+
+    def check_and_create_rare_disaster(self, current_year: int, rng=None) -> 'RareDisasterEvent':
+        """Roll the rare disasters (game_presets.RARE_DISASTER_TYPES) for ``current_year``: each
+        type whose years include it, and that has not struck within its fewest years between,
+        strikes with its chance (times natural_disaster_frequency). At most one a year."""
+        import random
+        from game_presets import RARE_DISASTER_TYPES
+        rng = rng or random
+        year = int(current_year)
+        last = getattr(self, 'last_rare_disaster_years', None)
+        if last is None:
+            last = self.last_rare_disaster_years = {}
+        from game_presets import random_event_chance_multiplier
+        frequency = max(0.0, float(getattr(self, 'natural_disaster_frequency', 1.0) or 0.0))
+        frequency *= random_event_chance_multiplier(year)
+        for name, spec in RARE_DISASTER_TYPES.items():
+            if not rare_disaster_possible(name, year):
+                continue
+            if name in last and year - int(last[name]) < int(spec.get('min_gap', 0) or 0):
+                continue
+            if rng.random() < float(spec.get('chance', 0) or 0) * frequency:
+                event = RareDisasterEvent(year, name)
+                self.events.append(event)
+                last[name] = year
+                return event
+        return None
+
+
+def _weighted_choice(rng, weights: dict):
+    total = float(sum(max(0.0, float(w)) for w in weights.values()))
+    if total <= 0:
+        return next(iter(weights))
+    pick = rng.random() * total
+    for key, w in weights.items():
+        pick -= max(0.0, float(w))
+        if pick < 0:
+            return key
+    return list(weights)[-1]
+
+
+def active_economic_events(event_system, year: int) -> list:
+    """The economic events (EconomicEvent) changing ridership in ``year``."""
+    return [e for e in getattr(event_system, 'events', []) or []
+            if isinstance(e, EconomicEvent) and e.ridership_change(year) != 0.0]
+
+
+def check_and_create_economic_event(event_system, current_year: int, rng=None):
+    """Roll for a new boom, bust, recession or depression starting in ``current_year`` (None if
+    none starts). One runs at a time, with ECONOMIC_EVENT_MIN_GAP_YEARS between them; the chance
+    is ECONOMIC_EVENT_CHANCE times game_presets.random_event_chance_multiplier."""
+    import random
+    from game_presets import (
+        ECONOMIC_EVENT_CHANCE, ECONOMIC_EVENT_MIN_GAP_YEARS, ECONOMIC_EVENT_TYPES,
+        ECONOMIC_SEVERE_DOWNTURN_MIN_GAP_YEARS, ECONOMIC_SEVERITY_WEIGHTS,
+        random_event_chance_multiplier,
+    )
+    rng = rng or random
+    year = int(current_year)
+    past = [e for e in getattr(event_system, 'events', []) or [] if isinstance(e, EconomicEvent)]
+    if any(e.year <= year <= e.end_year + int(ECONOMIC_EVENT_MIN_GAP_YEARS) for e in past):
+        return None
+    chance = float(ECONOMIC_EVENT_CHANCE) * random_event_chance_multiplier(year)
+    if rng.random() >= chance:
+        return None
+    kind = _weighted_choice(rng, {k: spec.get('weight', 0) for k, spec in ECONOMIC_EVENT_TYPES.items()})
+    weights = dict(ECONOMIC_SEVERITY_WEIGHTS)
+    if not ECONOMIC_EVENT_TYPES[kind].get('boom') and any(
+            not e.boom and e.severity >= 5 and year - e.year < int(ECONOMIC_SEVERE_DOWNTURN_MIN_GAP_YEARS)
+            for e in past):
+        weights.pop(5, None)
+    severity = _weighted_choice(rng, weights)
+    event = EconomicEvent(year, kind, severity)
+    event_system.events.append(event)
+    return event
+
+
+def rare_disaster_possible(name: str, year: int) -> bool:
+    """Whether the rare disaster ``name`` can strike in ``year`` (its years in
+    game_presets.RARE_DISASTER_TYPES)."""
+    from game_presets import RARE_DISASTER_TYPES
+    spec = RARE_DISASTER_TYPES.get(name)
+    if not spec:
+        return False
+    first, end = spec.get('years', (None, None))
+    return (first is None or int(year) >= int(first)) and (end is None or int(year) <= int(end))
+
+
+def _rare_disaster_series(value, start_year: int) -> tuple:
+    """A rare disaster's year-by-year effect: a tuple, or {from year: tuple} (the latest
+    from-year at or before the year it struck)."""
+    if isinstance(value, dict):
+        chosen = ()
+        for from_year in sorted(value):
+            if int(start_year) >= int(from_year):
+                chosen = value[from_year]
+        return tuple(chosen or ())
+    return tuple(value or ())
 
 
 class NaturalDisasterEvent(GameEvent):
@@ -456,3 +598,44 @@ class NaturalDisasterEvent(GameEvent):
         }
         return recovery_years.get(self.disaster_type, 2)
 
+
+
+class RareDisasterEvent(NaturalDisasterEvent):
+    """A rare disaster (game_presets.RARE_DISASTER_TYPES): an epidemic, a pandemic or civil
+    disorder, which strikes at random only in years it could happen. Year by year from the year
+    it strikes it can cut the population and line profits; civil disorder also damages lines
+    and stations (the year it strikes)."""
+    def __init__(self, year: int, disaster_type: str):
+        from game_presets import RARE_DISASTER_TYPES
+        spec = RARE_DISASTER_TYPES.get(disaster_type, {})
+        GameEvent.__init__(self, name=disaster_type, year=int(year),
+                           description=spec.get('description') or f"{disaster_type} strikes the region")
+        self.disaster_type = disaster_type
+        self.damage_applied = False
+        self.population_reduction = _rare_disaster_series(spec.get('population_reduction'), year)
+        self.profit_reduction = _rare_disaster_series(spec.get('profit_reduction'), year)
+        self.infrastructure_damage = float(spec.get('infrastructure_damage', 0) or 0)
+
+    def get_recovery_years(self) -> int:
+        return max(1, len(self.population_reduction), len(self.profit_reduction))
+
+    def get_effect(self, current_year: int) -> dict:
+        if not self.is_active(current_year):
+            return {}
+        k = int(current_year) - int(self.year)
+        if k < 0 or k >= self.get_recovery_years():
+            return {}
+        population = self.population_reduction[k] if k < len(self.population_reduction) else 0.0
+        profit = self.profit_reduction[k] if k < len(self.profit_reduction) else 0.0
+        effect = {
+            'natural_disaster': True,
+            'rare_disaster': True,
+            'disaster_type': self.disaster_type,
+            'infrastructure_damage': self.infrastructure_damage if k == 0 else 0.0,
+            'profit_reduction': float(profit),
+            'repair_cost_multiplier': 1.0,
+            'description': self.description,
+        }
+        if population > 0:
+            effect['population_reduction'] = float(population)
+        return effect

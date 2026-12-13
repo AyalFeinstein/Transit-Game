@@ -24,28 +24,28 @@ Each vehicle has the following key attributes:
 
 Early era locomotives powered by coal or wood.
 
-### Rocket Coal (1829)
+### Stephenson's Rocket (1829)
 - Fuel: Coal
 - Top Speed: 25 mph, Average: 12 mph
 - Max Cars: 3
 - Quality: 1.0
 - Early steam locomotive for small local service
 
-### 2-2-2 Coal (1835)
+### Stephenson 2-2-2 Patentee (1835)
 - Fuel: Coal
 - Top Speed: 45 mph, Average: 25 mph
 - Max Cars: 4
 - Quality: 1.5
 - Improved passenger locomotive
 
-### 2-2-2 Wood (1835)
+### Norris 4-2-0 Lafayette (1835)
 - Fuel: Wood
 - Top Speed: 45 mph, Average: 25 mph
 - Max Cars: 4
 - Quality: 1.5
 - Wood-burning variant
 
-### 0-6-0 Tank Coal (1850)
+### Baldwin 0-6-0 Switcher (1850)
 - Fuel: Coal
 - Top Speed: 35 mph, Average: 20 mph
 - Max Cars: 4
@@ -70,7 +70,7 @@ Early era locomotives powered by coal or wood.
 
 Mid to modern era locomotives powered by oil/diesel.
 
-### GM Boxcab Switcher (1925)
+### ALCO-GE-IR Boxcab (1925)
 - Fuel: Oil
 - Top Speed: 50 mph, Average: 30 mph
 - Max Cars: 3
@@ -91,14 +91,14 @@ Mid to modern era locomotives powered by oil/diesel.
 - Quality: 6.5
 - Popular general-purpose diesel
 
-### EMD F-40PH (1973)
+### EMD F40PH (1973)
 - Fuel: Oil
 - Top Speed: 140 mph, Average: 60 mph
 - Max Cars: 10
 - Quality: 7.5
 - Modern passenger diesel
 
-### Siemens Charger (2017)
+### Siemens Charger SC-44 (2017)
 - Fuel: Oil
 - Top Speed: 180 mph, Average: 70 mph
 - Max Cars: 12
@@ -109,7 +109,7 @@ Mid to modern era locomotives powered by oil/diesel.
 
 Self-contained diesel units that don't require separate locomotives.
 
-### Diesel Railcar (1925)
+### EMC Doodlebug (1925)
 - Fuel: Oil
 - Top Speed: 60 mph, Average: 35 mph
 - Capacity: 60 passengers
@@ -117,7 +117,7 @@ Self-contained diesel units that don't require separate locomotives.
 - Cannot have railcars attached
 - Early self-contained diesel unit
 
-### Diesel Multiple Unit (1950)
+### Budd RDC-1 (1950)
 - Fuel: Oil
 - Top Speed: 70 mph, Average: 40 mph
 - Capacity: 100 passengers
@@ -130,7 +130,7 @@ Self-contained diesel units that don't require separate locomotives.
 
 Require overhead wire infrastructure, powered by electricity.
 
-### GG-1 (1934)
+### PRR GG1 (1934)
 - Fuel: Electricity
 - Top Speed: 100 mph, Average: 65 mph
 - Needs Overhead Wire: Yes
@@ -138,7 +138,7 @@ Require overhead wire infrastructure, powered by electricity.
 - Quality: 7.5
 - Classic electric locomotive
 
-### ACS-64 (2013)
+### Siemens ACS-64 (2013)
 - Fuel: Electricity
 - Top Speed: 125 mph, Average: 75 mph
 - Needs Overhead Wire: Yes
@@ -150,7 +150,7 @@ Require overhead wire infrastructure, powered by electricity.
 
 Self-contained electric units, some can have associated railcars.
 
-### Interurban Car (1900)
+### Niles Interurban Car (1900)
 - Fuel: Electricity
 - Top Speed: 50 mph, Average: 30 mph
 - Capacity: 70 passengers
@@ -159,7 +159,7 @@ Self-contained electric units, some can have associated railcars.
 - Cannot have railcars attached
 - Early interurban electric car
 
-### Modern EMU (1970)
+### GE Silverliner IV (1970)
 - Fuel: Electricity
 - Top Speed: 75 mph, Average: 45 mph
 - Capacity: 150 passengers
@@ -192,7 +192,7 @@ Require third rail infrastructure, self-contained units.
 - Quality: Varies
 - Early underground transit
 
-### Modern Subway Car (1930)
+### ACF R1 Subway Car (1930)
 - Fuel: Electricity
 - Top Speed: 55 mph, Average: 30 mph
 - Capacity: 180 passengers
@@ -201,7 +201,7 @@ Require third rail infrastructure, self-contained units.
 - Quality: Varies
 - Improved subway technology
 
-### Contemporary Subway Car (1980)
+### Kawasaki R62 Subway Car (1980)
 - Fuel: Electricity
 - Top Speed: 65 mph, Average: 35 mph
 - Capacity: 220 passengers
@@ -214,7 +214,7 @@ Require third rail infrastructure, self-contained units.
 
 Require overhead wire, self-contained electric streetcars.
 
-### Birney Safety Streetcar (1890)
+### Brill Birney Safety Car (1890)
 - Fuel: Electricity
 - Top Speed: 25 mph, Average: 15 mph
 - Capacity: 50 passengers
@@ -222,7 +222,7 @@ Require overhead wire, self-contained electric streetcars.
 - Quality: 2.5
 - Early electric streetcar
 
-### PCC Streetcar (1936)
+### St. Louis Car PCC Streetcar (1936)
 - Fuel: Electricity
 - Top Speed: 40 mph, Average: 20 mph
 - Capacity: 80 passengers
@@ -242,17 +242,17 @@ Require overhead wire, self-contained electric streetcars.
 
 Cars that attach to locomotives to increase capacity.
 
-### Wooden Coach Car (1830)
+### Imlay Coach Car (1830)
 - Capacity: 60 passengers
 - Quality: 2.0
 - Early basic passenger car
 
-### Crackerbox Passenger Car (1850)
+### Wason Wooden Coach (1850)
 - Capacity: 80 passengers
 - Quality: 4.0
 - Improved comfort
 
-### BU Passenger Car (1900)
+### Barney & Smith Coach (1900)
 - Capacity: 80 passengers
 - Quality: 6.0
 - Steel construction with better amenities
@@ -262,50 +262,50 @@ Cars that attach to locomotives to increase capacity.
 - Quality: 6.0
 - Standardized passenger car
 
-### Harriman First Class Car (1906)
+### Harriman Parlor Car (1906)
 - Capacity: 45 passengers
 - Quality: 11.0
 - Premium first class service
 
-### Suburban Passenger Car (1920)
+### Pullman Heavyweight Coach (1920)
 - Capacity: 100 passengers
 - Quality: 6.5
 - High-capacity commuter car
 
-### Pullman Gallery Car (1955)
+### Pullman-Standard Gallery Car (1955)
 - Capacity: 150 passengers
 - Quality: 8.0
 - Modern gallery-style commuter car
 
-### Horizon Passenger Car (1988)
+### Bombardier Horizon Coach (1988)
 - Capacity: 75 passengers
 - Quality: 9.5
 - Contemporary passenger car
 
-### Horizon First Class Car (1988)
+### Bombardier Horizon Club Car (1988)
 - Capacity: 50 passengers
 - Quality: 13.0
 - Premium modern first class
 
 ## Horse-Drawn Vehicles
 
-Early era vehicles powered by food (horses).
+Early era vehicles powered by food (horses). The Hackney Carriage and the Abbot-Downing Omnibus run on streets: they are **buses** (listed with the buses and run on bus lines), so bus lines can be served from the start of the game. The John Stephenson Horsecar runs on rails.
 
-### Horse-Drawn Carriage (1800)
+### Hackney Carriage (1800)
 - Fuel: Food
 - Top Speed: 12 mph, Average: 7 mph
 - Capacity: 8 passengers
 - Quality: 0.8
-- Earliest passenger transport
+- Earliest passenger transport (a bus: runs on bus lines)
 
-### Horse-Drawn Omnibus (1827)
+### Abbot-Downing Omnibus (1827)
 - Fuel: Food
 - Top Speed: 8 mph, Average: 5 mph
 - Capacity: 20 passengers
 - Quality: 1.0
-- Early public transit
+- Early public transit (a bus: runs on bus lines)
 
-### Horse-Drawn Streetcar (1832)
+### John Stephenson Horsecar (1832)
 - Fuel: Food
 - Top Speed: 10 mph, Average: 6 mph
 - Capacity: 30 passengers
@@ -316,28 +316,28 @@ Early era vehicles powered by food (horses).
 
 Water-only vehicles that cannot traverse land. Used for ferry lines.
 
-### Early Ferry (1800)
+### Fulton Steam Ferry (1800)
 - Fuel: Wood
 - Top Speed: 8 mph, Average: 5 mph
 - Capacity: 100 passengers
 - Quality: 1.0
 - Basic early ferry
 
-### Steam Ferry (1830)
+### Walking-Beam Sidewheel Ferry (1830)
 - Fuel: Coal
 - Top Speed: 12 mph, Average: 8 mph
 - Capacity: 200 passengers
 - Quality: 1.5
 - Steam-powered ferry
 
-### Modern Ferry (1900)
+### Steel Electric-class Ferry (1900)
 - Fuel: Oil
 - Top Speed: 20 mph, Average: 15 mph
 - Capacity: 400 passengers
 - Quality: 2.5
 - Diesel/electric powered
 
-### High-Speed Ferry (1980)
+### Incat Wave-Piercing Catamaran (1980)
 - Fuel: Oil
 - Top Speed: 35 mph, Average: 25 mph
 - Capacity: 300 passengers
