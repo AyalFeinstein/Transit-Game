@@ -8,11 +8,17 @@ import base64
 from typing import Dict
 from aiohttp import web
 import socketio
+from engineio.payload import Payload as _EngineIOPayload
+# Over HTTP polling many messages travel in one request (a quick turn sends dozens of moves);
+# engine.io refuses requests with more than 16 by default, which would drop those moves.
+_EngineIOPayload.max_decode_packets = max(_EngineIOPayload.max_decode_packets, 2000)
 from operations import Operations
 from game import Game
 
 # Create Socket.IO server
-sio = socketio.AsyncServer(cors_allowed_origins="*", async_mode='aiohttp')
+# (A client busy for a while, e.g. loading the map data when a game starts, keeps its seat:
+# it has a minute to answer the server's pings instead of 20 seconds.)
+sio = socketio.AsyncServer(cors_allowed_origins="*", async_mode='aiohttp', ping_timeout=60)
 app = web.Application()
 sio.attach(app)
 
@@ -77,7 +83,9 @@ def human_seats(game: Game) -> list[int]:
 
 async def start_session(creator_sid: str, player_names: list, operations_kwargs: dict, client_sids: list) -> str:
     """Create a game, seat ``client_sids`` in the human seats and send each its game_created."""
-    ui = build_operations(player_names, operations_kwargs)
+    # Building the map and players takes seconds: off the event loop, so connections stay answered.
+    import asyncio
+    ui = await asyncio.to_thread(build_operations, player_names, operations_kwargs)
     game = ui.get_game()
     seats = human_seats(game)
     players = dict(zip(client_sids, seats))
@@ -335,9 +343,22 @@ async def player_action(sid, data):
         game = session['game']
         ui = session['ui']
         player = game.get_players()[player_id]
+        # A client sends an unanswered action again after a reconnect: each (client, run, number)
+        # is carried out once (the copy is answered with the current state).
+        seq, run = data.get('client_seq'), data.get('client_run')
+        seq_key = (client_ids.get(sid), run) if isinstance(seq, int) and isinstance(run, str) else None
+        done_seqs = session.setdefault('done_client_seqs', {})
+        duplicate = seq_key is not None and seq in done_seqs.get(seq_key, ())
+        if seq_key is not None and not duplicate:
+            # (Each number, not just the highest: a resent older action may arrive after a newer
+            # one. Marked at once: a copy may arrive while this one runs.)
+            done_seqs.setdefault(seq_key, set()).add(seq)
         
         # All players act simultaneously (no turns).
-        if getattr(player, 'is_eliminated', False) and action_type in ('operations_call', 'end_year'):
+        if duplicate:
+            result = {'success': True, 'duplicate': True, 'message': 'Already done.'}
+
+        elif getattr(player, 'is_eliminated', False) and action_type in ('operations_call', 'end_year'):
             # A company that has lost keeps watching the game but can no longer change it.
             result = {'success': False, 'eliminated': True,
                       'message': 'Your company is out of the game: you can watch, but not act.'}
@@ -391,7 +412,8 @@ async def player_action(sid, data):
             result = {'success': False, 'message': f'Unknown action type: {action_type}'}
         # Which client's action this answers (it holds back older broadcasts until then).
         if isinstance(result, dict) and isinstance(data.get('client_seq'), int):
-            result = dict(result, client_seq=data['client_seq'], client_id=client_ids.get(sid))
+            result = dict(result, client_seq=data['client_seq'], client_id=client_ids.get(sid),
+                          client_run=run)
         
         # Everyone gets the new state after every action (even a failed one: the state is still
         # the latest); the acting client is also told about a failure.

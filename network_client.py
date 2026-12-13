@@ -8,6 +8,11 @@ import pickle
 import base64
 from typing import Optional, Dict, Any
 import socketio
+from engineio.payload import Payload as _EngineIOPayload
+# Over HTTP polling many messages travel in one request (a quick turn sends dozens of moves);
+# engine.io refuses requests with more than 16 by default, which would drop those moves.
+_EngineIOPayload.max_decode_packets = max(_EngineIOPayload.max_decode_packets, 2000)
+import threading
 try:
     import socketio.exceptions
 except ImportError:
@@ -96,6 +101,14 @@ class NetworkClient(QObject):
         self.next_action_seq = 0
         self.pending_action_seqs: set = set()
         self.pending_since: float = 0.0
+        # Actions sent and not yet answered, kept to send again after a reconnect (an action sent
+        # just as the connection dropped is otherwise lost). The server carries out each
+        # (client, run, number) once, so one that did arrive is not done twice.
+        import uuid
+        self.client_run = uuid.uuid4().hex
+        self.unanswered_actions: dict = {}   # seq -> (action_type, action_data)
+        self._resend_due = False   # (back in the game: the unanswered actions go before new ones)
+        self._resend_lock = threading.Lock()
         
     def connect_to_server(self):
         """Connect to the game server"""
@@ -190,6 +203,10 @@ class NetworkClient(QObject):
             
             print(f"Game state received: {len(game_state.get('game_data', ''))} chars of game_data")
             self.game_created.emit(data)
+            if self.unanswered_actions:
+                self._resend_due = True
+                # (The server sends game_created while still accepting the connection: wait for it.)
+                self.sio.start_background_task(self._resend_when_connected)
         
         @self.sio.on('game_state')
         def on_game_state(data):
@@ -270,22 +287,68 @@ class NetworkClient(QObject):
         if not self.pending_action_seqs:
             self.pending_since = _time.monotonic()
         self.pending_action_seqs.add(seq)
+        if self._resend_due:
+            self.resend_unanswered_actions()   # (older actions first, after a reconnect)
+        self.unanswered_actions[seq] = (action_type, action_data)
+        self._emit_action(seq, action_type, action_data)
+
+    def _emit_action(self, seq: int, action_type: str, action_data: Dict[str, Any]) -> None:
         self.sio.emit('player_action', {
             'session_id': self.session_id,
             'action_type': action_type,
             'action_data': action_data,
             'client_seq': seq,
+            'client_run': self.client_run,
         })
 
+    def _resend_when_connected(self, timeout_sec: float = 15.0) -> None:
+        import time as _time
+        sio = self.sio
+        deadline = _time.monotonic() + timeout_sec
+        while sio is self.sio and sio is not None and '/' not in getattr(sio, 'namespaces', {'/': 1}):
+            if _time.monotonic() > deadline:
+                return
+            _time.sleep(0.05)
+        if sio is self.sio:
+            self.resend_unanswered_actions()
+
+    def resend_unanswered_actions(self) -> None:
+        """Back in the game after a reconnect: send the actions the server never answered again,
+        in order (it skips any it already carried out)."""
+        with self._resend_lock:
+            if self._resend_due:
+                self._resend_due = False
+                self._send_unanswered_again()
+
+    def _send_unanswered_again(self) -> None:
+        if not self.unanswered_actions or not self.session_id or not self.sio:
+            return
+        import time as _time
+        self.pending_since = _time.monotonic()
+        for seq in sorted(self.unanswered_actions):
+            action_type, action_data = self.unanswered_actions[seq]
+            try:
+                self._emit_action(seq, action_type, action_data)
+            except Exception as e:
+                print(f"Could not send action {seq} again: {e}")
+                self._resend_due = True   # (tried again with the next action or reconnect)
+                return
+
     def note_action_answered(self, action_result: dict) -> None:
-        """The server answered one of this client's actions: it and every earlier one are done."""
+        """The server answered one of this client's actions: no longer waiting for it, nor (for
+        holding back broadcasts) for any earlier one."""
         if not isinstance(action_result, dict):
             return
         if action_result.get('client_id') != self.client_id:
             return
+        if action_result.get('client_run') not in (None, self.client_run):
+            return   # (an answer to this game's earlier run)
         seq = action_result.get('client_seq')
         if isinstance(seq, int):
             self.pending_action_seqs = {s for s in self.pending_action_seqs if s > seq}
+            # (Only this one: the server answers each action, and an older resent one may still
+            # be on its way.)
+            self.unanswered_actions.pop(seq, None)
 
     def has_unanswered_actions(self, timeout_sec: float = 30.0) -> bool:
         """True while an action this client sent has not been answered (for at most
@@ -294,6 +357,8 @@ class NetworkClient(QObject):
         if not self.pending_action_seqs:
             return False
         if _time.monotonic() - self.pending_since > timeout_sec:
+            # The screen takes the server's state from now on; actions still unanswered stay in
+            # unanswered_actions and are sent again when the connection comes back.
             self.pending_action_seqs.clear()
             return False
         return True

@@ -118,7 +118,6 @@ class Game:
         # Law drafting: lawyers draft laws; occupied lawyers cannot fight lawsuits
         self._law_drafts = []  # list of (player_id, law_type, year_started)
         self._law_drafts_ready = []  # list of (player_id, law_type, target_player_id or None)
-        self._law_attempts = {}  # (player_id, law_type) -> last_attempt_year
 
     def get_government(self):
         return getattr(self, 'government', None)

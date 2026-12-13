@@ -8496,7 +8496,6 @@ class Operations:
         """Submit a ready draft to government committee. Targets were selected at draft time; game calculates beneficiaries; seats allegiant to beneficiaries help pass."""
         pid = self.get_player_id(player)
         ready = getattr(self.game, '_law_drafts_ready', [])
-        key = (pid, law_type)
         idx = next((i for i, d in enumerate(ready) if d[0] == pid and d[1] == law_type), None)
         if idx is None:
             return {'success': False, 'message': 'No ready draft of that type. Draft laws in the Law tab.'}
@@ -8504,14 +8503,6 @@ class Operations:
         num_lawyers = item[3] if len(item) > 3 else 1
         draft_targets = item[4] if len(item) > 4 else None
         self.game._law_drafts_ready = ready
-
-        attempts = getattr(self.game, '_law_attempts', {})
-        last_year = attempts.get(key, -999)
-        year = self.get_year()
-        if year - last_year <= 3:
-            return {'success': False, 'message': f'Similar law attempted recently (year {last_year}). Committee rejected it.'}
-        attempts[key] = year
-        self.game._law_attempts = attempts
 
         gov = self.game.get_government()
         if not gov:
