@@ -883,28 +883,24 @@ def build_osm_map_html(
                     keyboard: true
                 }}).setView([{center_lat}, {center_lon}], {zoom_level});
             
-            // A plain basemap (Esri World Light Gray Canvas): streets, street names, water and
-            // parks, without the hospital, shop and real-world station symbols of OSM's standard
-            // tiles, which have nothing to do with the game. Its own tiles stop at zoom 16 and
-            // are enlarged beyond it.
-            var baseTiles = L.tileLayer('https://server.arcgisonline.com/ArcGIS/rest/services/Canvas/World_Light_Gray_Base/MapServer/tile/{{z}}/{{y}}/{{x}}', {{
-                attribution: 'Tiles © Esri — Esri, HERE, Garmin, © OpenStreetMap contributors, and the GIS user community',
+            // OpenStreetMap tiles (standard OSM display)
+            var osmTiles = L.tileLayer('https://tile.openstreetmap.org/{{z}}/{{x}}/{{y}}.png', {{
+                attribution: '© <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors',
                 minZoom: {min_zoom},
                 maxZoom: {max_zoom},
-                maxNativeZoom: 16,
                 tileSize: 256,
                 zoomOffset: 0,
                 keepBuffer: 4  // keep nearby tiles when panning instead of fetching them again
             }}).addTo(mapInstance);
-            // If that server refuses tiles (blocked networks), fall back to OSM's standard tiles
-            // after a few failures so the map is never blank.
-            var baseTileErrors = 0;
-            baseTiles.on('tileerror', function() {{
-                if (++baseTileErrors !== 4) return;
-                mapInstance.removeLayer(baseTiles);
-                L.tileLayer('https://tile.openstreetmap.org/{{z}}/{{x}}/{{y}}.png', {{
-                    attribution: '© <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors',
-                    minZoom: {min_zoom}, maxZoom: {max_zoom}, keepBuffer: 4
+            // OSM's tile servers answer 403 to some clients (usage policy / blocked networks):
+            // after a few failed tiles switch to a fallback basemap so the map is never blank.
+            var osmTileErrors = 0;
+            osmTiles.on('tileerror', function() {{
+                if (++osmTileErrors !== 4) return;
+                mapInstance.removeLayer(osmTiles);
+                L.tileLayer('https://{{s}}.basemaps.cartocdn.com/rastertiles/voyager/{{z}}/{{x}}/{{y}}.png', {{
+                    attribution: '© <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors © <a href="https://carto.com/attributions">CARTO</a>',
+                    subdomains: 'abcd', minZoom: {min_zoom}, maxZoom: {max_zoom}
                 }}).addTo(mapInstance);
             }});
             window.mapInstance = mapInstance;

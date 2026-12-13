@@ -11055,8 +11055,7 @@ class MainWindow(QMainWindow):
             for dx in range(-2, 3):
                 tx, ty = (cx + dx) % (2 ** zoom), cy + dy
                 if 0 <= ty < (2 ** zoom):
-                    url = (f"https://server.arcgisonline.com/ArcGIS/rest/services/Canvas/World_Light_Gray_Base/"
-                           f"MapServer/tile/{zoom}/{ty}/{tx}")   # (no POI symbols)
+                    url = f"https://tile.openstreetmap.org/{zoom}/{tx}/{ty}.png"
                     tiles.append(f'<img src="{url}" width="256" height="256" style="display:block;float:left;">')
         tiles_html = "".join(tiles)
         return f"""<!DOCTYPE html>
