@@ -43,6 +43,7 @@ LATTICE_STEP_M = 450.0          # length of one straight step in the corridor se
 BUILT_UP_DENSITY = 13.0         # km of street per km² from which an area counts as built-up
 BUILT_UP_GAP_M = 150.0          # streets crossed closer together than this: a street grid
 DENSITY_SAMPLE_M = 150.0        # spacing of street-density samples along a section
+CORNER_CUT_MAX_M = 100.0       # off-street sections this short (a corner cut for trains) may lie in town
 TOWN_EDGE_M = 250.0             # a section's first and last metres may run among a town's streets
 SAME_ROAD_M = 60.0              # crossings this close together are one road (divided roads, ramps)
 CROSSING_IGNORE_END_M = 12.0    # a crossing this close to a section's end is its junction, not a crossing
@@ -531,8 +532,13 @@ def find_ai_commuter_route(
         kinds.reverse()
         return nodes, kinds
 
+    def block_around(x, y):
+        for n in near_nodes(x, y):
+            for di in (-1, 0, 1):
+                for dj in (-1, 0, 1):
+                    blocked_nodes.add((n[0] + di, n[1] + dj))
+
     blocked_nodes = set()
-    route = None
     for _attempt in range(MAX_SEARCH_ATTEMPTS):
         if time.monotonic() > give_up_at:
             return []
@@ -560,19 +566,67 @@ def find_ai_commuter_route(
             route[-1] = streets[0]
             route.extend(streets[1:])
             k = run_end
-        if failed_run is None:
-            break
-        # No street route through that stretch: search again around it.
-        for n in nodes[failed_run[0]:failed_run[1] + 1]:
-            if n in ('A', 'B'):
-                continue
-            for di in (-1, 0, 1):
-                for dj in (-1, 0, 1):
-                    blocked_nodes.add((n[0] + di, n[1] + dj))
-        route = None
-    if route is None:
-        return []
-    # Straight runs of open-country steps become single sections.
+        if failed_run is not None:
+            # No street route through that stretch: search again around it.
+            for n in nodes[failed_run[0]:failed_run[1] + 1]:
+                if n not in ('A', 'B'):
+                    block_around(*node_xy(n))
+            continue
+        out = _finished_route(route, game_map, mx, my)
+        if len(out) < 2:
+            return []
+        bad = commuter_route_violations(game_map, out, current_year)
+        if bad and time.monotonic() < give_up_at:
+            # A section that breaks the rules (often where streets were joined on) follows the
+            # streets instead, when they join its ends.
+            repaired = _with_street_sections(out, bad, game_map, current_year)
+            if repaired is not None:
+                repaired = _finished_route(repaired, game_map, mx, my)
+                if len(repaired) >= 2:
+                    out = repaired
+                    bad = commuter_route_violations(game_map, out, current_year)
+        tight = _tight_train_corner(out, game_map)
+        if tight is not None:
+            bad = list(bad) + [(max(0, tight - 1), 'turns too sharply for trains')]
+        if bad:
+            # A section changed where streets were joined on (or merged with its neighbour) breaks
+            # a rule: search again around it.
+            for i, _reason in bad:
+                (x1, y1), (x2, y2) = out[i], out[i + 1]
+                for t in (0.0, 0.5, 1.0):
+                    block_around(x1 + (x2 - x1) * t, y1 + (y2 - y1) * t)
+            continue
+        if _doubles_back(game_map, out):
+            return []
+        return out
+    return []
+
+
+REPAIR_SNAP_GRID = 0.2   # a street repair may start and end this far from the section's ends
+
+
+def _with_street_sections(pts: list, bad: list, game_map, current_year: int):
+    """The route with each rule-breaking section replaced by a street route between its ends
+    (None when no section could be)."""
+    pts = list(pts)
+    changed = False
+    for i in sorted({i for i, _reason in bad}, reverse=True):
+        (ax_, ay_), (bx_, by_) = pts[i], pts[i + 1]
+        try:
+            leg = find_ai_street_route(game_map, ax_, ay_, bx_, by_, current_year,
+                                       max_snap_grid=REPAIR_SNAP_GRID)
+        except Exception:
+            leg = None
+        if not leg or len(leg) < 2:
+            continue
+        pts[i + 1:i + 1] = [(float(x), float(y)) for x, y in leg]
+        changed = True
+    return pts if changed else None
+
+
+def _finished_route(route: list, game_map, mx: float, my: float) -> list:
+    """The searched route as a line: straight runs of steps become single sections, and small
+    loops, spikes and overlaps left where streets join straight sections are cut out."""
     out = []
     for p in route:
         q = (round(float(p[0]), 6), round(float(p[1]), 6))
@@ -586,12 +640,147 @@ def find_ai_commuter_route(
                 out[-1] = q
                 continue
         out.append(q)
-    out = _without_loops_and_spikes(out, mx, my)
-    if len(out) < 2 or commuter_route_violations(game_map, out, current_year):
-        return []
-    if _doubles_back(game_map, out):
-        return []
-    return out
+    # Street jogs of a few metres read as the line overlapping itself: points this close to the
+    # one before are dropped (the line stays on the street within that distance).
+    thinned = out[:1]
+    for q in out[1:-1]:
+        if math.hypot((q[0] - thinned[-1][0]) * mx, (q[1] - thinned[-1][1]) * my) >= MIN_POINT_GAP_M:
+            thinned.append(q)
+    if len(out) > 1:
+        if len(thinned) > 1 and math.hypot((out[-1][0] - thinned[-1][0]) * mx,
+                                           (out[-1][1] - thinned[-1][1]) * my) < MIN_POINT_GAP_M:
+            thinned.pop()
+        thinned.append(out[-1])
+    out = _without_loops_and_spikes(thinned, mx, my)
+    out = _without_self_overlaps(out, game_map, mx, my)
+    return _eased_for_trains(out, game_map)
+
+
+def _tight_train_corner(pts: list, game_map):
+    """Index of the first corner sharper than trains may turn (the build's corner-angle and
+    turn-radius rules, operations._validate_route_geometry), or None."""
+    from game_presets import (MAX_TRAIN_ROUTE_TURN_DEGREES, MIN_TRAIN_TURN_RADIUS_GRID,
+                              ROUTE_TURN_CHECK_MIN_SEGMENT_GRID)
+    from map_preset_utils import route_approx_turn_radius_grid, route_turn_angle_degrees
+    from operations import _route_corner_borders_water_crossing
+    for i in range(1, len(pts) - 1):
+        l1 = math.hypot(pts[i][0] - pts[i - 1][0], pts[i][1] - pts[i - 1][1])
+        l2 = math.hypot(pts[i + 1][0] - pts[i][0], pts[i + 1][1] - pts[i][1])
+        if l1 < ROUTE_TURN_CHECK_MIN_SEGMENT_GRID or l2 < ROUTE_TURN_CHECK_MIN_SEGMENT_GRID:
+            continue
+        angle = route_turn_angle_degrees(pts[i - 1], pts[i], pts[i + 1])
+        if angle <= 8.0:
+            continue
+        if angle <= MAX_TRAIN_ROUTE_TURN_DEGREES and route_approx_turn_radius_grid(
+                pts[i - 1], pts[i], pts[i + 1]) >= MIN_TRAIN_TURN_RADIUS_GRID:
+            continue
+        if _route_corner_borders_water_crossing(game_map, pts, i):
+            continue
+        return i
+    return None
+
+
+EASE_SHORT_LEG_GRID = 0.08   # a tight corner with a leg this short loses its corner point
+EASE_CHAMFER_GRID = 0.06     # otherwise the corner is cut this far back along each leg
+
+
+def _eased_for_trains(pts: list, game_map) -> list:
+    """Ease corners where streets turn more sharply than trains may: drop the corner point
+    when a leg is short (the line cuts the corner), else cut the corner back along both legs."""
+    pts = [tuple(p) for p in pts]
+    for _ in range(4 * len(pts) + 10):
+        i = _tight_train_corner(pts, game_map)
+        if i is None:
+            break
+        (x0, y0), (x1, y1), (x2, y2) = pts[i - 1], pts[i], pts[i + 1]
+        l1, l2 = math.hypot(x1 - x0, y1 - y0), math.hypot(x2 - x1, y2 - y1)
+        if min(l1, l2) <= EASE_SHORT_LEG_GRID:
+            del pts[i]
+            continue
+        f1, f2 = min(0.45, EASE_CHAMFER_GRID / l1), min(0.45, EASE_CHAMFER_GRID / l2)
+        pts[i:i + 1] = [(x1 + (x0 - x1) * f1, y1 + (y0 - y1) * f1),
+                        (x1 + (x2 - x1) * f2, y1 + (y2 - y1) * f2)]
+    return pts
+
+
+MIN_POINT_GAP_M = 25.0
+
+
+def _reverse_corridor_pair(pts: list, tolerance: float):
+    """(i, j) for the first two sections i < j that run opposite ways along the same corridor,
+    by the test map_preset_utils.polyline_has_reverse_corridor applies, or None."""
+    from map_preset_utils import _point_to_segment_distance
+    tol = max(float(tolerance), 1e-6)
+    corridor_tol = max(tol * 4.0, 0.06)
+    segs = []
+    for i in range(len(pts) - 1):
+        (ax_, ay_), (bx_, by_) = pts[i], pts[i + 1]
+        length = math.hypot(bx_ - ax_, by_ - ay_)
+        if length >= tol * 0.25:
+            segs.append((i, ((bx_ - ax_) / length, (by_ - ay_) / length), (ax_, ay_), (bx_, by_)))
+    for k, (i, di, a_i, b_i) in enumerate(segs):
+        mid_i = ((a_i[0] + b_i[0]) * 0.5, (a_i[1] + b_i[1]) * 0.5)
+        for j, dj, a_j, b_j in segs[k + 1:]:
+            if di[0] * dj[0] + di[1] * dj[1] > -0.65:
+                continue
+            mid_j = ((a_j[0] + b_j[0]) * 0.5, (a_j[1] + b_j[1]) * 0.5)
+            if math.hypot(mid_j[0] - mid_i[0], mid_j[1] - mid_i[1]) > corridor_tol:
+                continue
+            if min(_point_to_segment_distance(a_i[0], a_i[1], a_j[0], a_j[1], b_j[0], b_j[1]),
+                   _point_to_segment_distance(b_i[0], b_i[1], a_j[0], a_j[1], b_j[0], b_j[1])) <= corridor_tol:
+                return i, j
+    return None
+
+
+OVERLAP_CUT_M = 120.0   # an overlap is cut out when its two sides come this close (or closer)
+
+
+def _without_self_overlaps(pts: list, game_map, mx: float, my: float) -> list:
+    """Where the route comes back within OVERLAP_CUT_M of a section it already ran (a street
+    followed out and back where it joins a straight section), skip what lies between."""
+    from map_preset_utils import ai_grid_polyline_overlap_tolerance, polyline_has_self_overlap
+    tol = ai_grid_polyline_overlap_tolerance(game_map)
+    pts = list(pts)
+
+    def seg_dist_m(px, py, ax_, ay_, bx_, by_):
+        vx, vy = (bx_ - ax_) * mx, (by_ - ay_) * my
+        wx, wy = (px - ax_) * mx, (py - ay_) * my
+        ll = vx * vx + vy * vy
+        t = 0.0 if ll <= 0 else max(0.0, min(1.0, (wx * vx + wy * vy) / ll))
+        return math.hypot(wx - t * vx, wy - t * vy)
+
+    for _ in range(40):
+        if len(pts) < 3 or not polyline_has_self_overlap(pts, tolerance=tol):
+            break
+        # Metres along the route to each point: an out-and-back runs far to return close by.
+        along = [0.0]
+        for (x1, y1), (x2, y2) in zip(pts, pts[1:]):
+            along.append(along[-1] + math.hypot((x2 - x1) * mx, (y2 - y1) * my))
+        cut = None
+        pair = _reverse_corridor_pair(pts, tol)
+        if pair is not None:
+            i, j = pair   # (segments i and j run opposite ways side by side: keep i's start, j's end)
+            if not (i == 0 and j + 1 == len(pts) - 1):
+                pts = pts[:i + 1] + pts[j + 1:]
+                pts = _without_loops_and_spikes(pts, mx, my)
+                continue
+        for j in range(2, len(pts)):
+            for i in range(0, j - 1):
+                (ax_, ay_), (bx_, by_) = pts[i], pts[i + 1]
+                gap = seg_dist_m(pts[j][0], pts[j][1], ax_, ay_, bx_, by_)
+                if gap <= OVERLAP_CUT_M and along[j] - along[i + 1] >= 3.0 * max(gap, OVERLAP_CUT_M / 2.0):
+                    cut = (i, j)
+                    break
+            if cut:
+                break
+        if cut is None:
+            break
+        i, j = cut
+        if i == 0 and j == len(pts) - 1:
+            break   # (the whole route: nothing sensible to cut)
+        pts = pts[:i + 1] + pts[j:]
+        pts = _without_loops_and_spikes(pts, mx, my)
+    return pts
 
 
 LOOP_CLOSE_M = 30.0        # the route coming back this close to an earlier point closes a loop
@@ -666,7 +855,8 @@ def commuter_route_violations(game_map, route_points: list, current_year: int) -
         if roads.segs and roads.on_street(x1, y1, x2, y2):
             water_run = 0.0
             continue
-        if _built_up(roads, roads.crossings_m(x1, y1, x2, y2), x1, y1, x2, y2):
+        short = math.hypot((x2 - x1) * roads.mx, (y2 - y1) * roads.my) < CORNER_CUT_MAX_M
+        if not short and _built_up(roads, roads.crossings_m(x1, y1, x2, y2), x1, y1, x2, y2):
             out.append((i, "cuts straight through a built-up street grid"))
             continue
         if terrain.crosses_high_ground(x1, y1, x2, y2):

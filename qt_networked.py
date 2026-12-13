@@ -2566,7 +2566,10 @@ class MainWindow(QMainWindow):
         )
         if self.operations and getattr(self.operations, 'is_game_over', None) and self.operations.is_game_over():
             enabled = False  # someone has won
-        spectating = self._is_spectating()
+        watcher_ends = self._is_spectating() and self._watchers_end_the_year()
+        if watcher_ends and getattr(self, '_watcher_end_year_year', None) == self.operations.get_year():
+            enabled = False  # (asked already: waiting for the server's year end)
+        spectating = self._is_spectating() and not watcher_ends
         if spectating:
             enabled = False  # out of the game: the remaining companies end the year
         if self.status_end_year_btn:
@@ -2834,6 +2837,18 @@ class MainWindow(QMainWindow):
             humans = [p for p in players if not getattr(p, 'is_ai', False)]
             # (An all-AI game has nobody who lost: whoever watches it may still adjust it.)
             return bool(humans) and all(ops.is_player_eliminated(p) for p in humans)
+        except Exception:
+            return False
+
+    def _watchers_end_the_year(self) -> bool:
+        """True in a network game where no human company is left playing (only AI companies):
+        then whoever watches ends each year (the server allows it), or the game would stop."""
+        ops = getattr(self, 'operations', None)
+        if ops is None or not getattr(self, 'is_network_mode', False):
+            return False
+        try:
+            return not any(not getattr(p, 'is_ai', False) and not ops.is_player_eliminated(p)
+                           for p in ops.get_players())
         except Exception:
             return False
 
@@ -5383,6 +5398,13 @@ class MainWindow(QMainWindow):
             ready = self._humans_to_mark_ready_on_end_year()
             if any(self.operations.human_ready_for_year_end(p) for p in ready):
                 return  # already waiting for the other players
+            if not ready:
+                # Watching a game no human plays any more: this window ends the year.
+                if not (self._is_spectating() and self._watchers_end_the_year()):
+                    return
+                if getattr(self, '_watcher_end_year_year', None) == self.operations.get_year():
+                    return
+                self._watcher_end_year_year = self.operations.get_year()
             # Grey out End Year until the server starts the next year (or turns the request down).
             for p in ready:
                 self.operations.mark_human_ready_for_year_end(p)
@@ -5544,8 +5566,17 @@ class MainWindow(QMainWindow):
                 continue
             age = entry.get('age')
             aged = f" ({age} years old)" if age is not None else ""
+            repair = int(entry.get('repair', 0) or 0)
+            bill = f" Repairs to the old train cost ${repair:,}." if repair > 0 else ""
             self.add_message(f"Maintenance: {entry.get('player')}'s {entry.get('trainset')}{aged} on "
-                             f"{entry.get('line')} is in the workshop and will not run this year.")
+                             f"{entry.get('line')} is in the workshop and will not run this year.{bill}")
+        for entry in result.get('old_train_suits') or []:
+            if entry.get('player_id') in ai_ids:
+                continue
+            self.add_message(f"Lawsuit: the {entry.get('agency')} sued {entry.get('player')} over its "
+                             f"{entry.get('age')}-year-old {entry.get('trainset')} on {entry.get('line')}; "
+                             f"damages ${int(entry.get('damages', 0) or 0):,}. Old trains wear out: "
+                             f"replace them.")
 
         if result.get('natural_disaster_info'):
             disaster_info = result['natural_disaster_info']
