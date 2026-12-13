@@ -91,3 +91,6 @@ nyc_historical_roads_osm_generated.py
 /transitgame.ui
 /verify_land_tiles.py
 /.vscode/
+
+# Simulation reports
+nov_26_simulations.md

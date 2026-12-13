@@ -1,4 +1,5 @@
 """Shared inflation calculation used across the game (taxes, lobby, damages, prices, etc.)."""
+from money_format import fmt_money
 
 DEFAULT_START_YEAR = 1830
 DEFAULT_END_YEAR = 2050
@@ -51,16 +52,22 @@ def inflate_economic_value(
     return max(1, int(round(float(base_amount) * factor)))
 
 
+# The ceiling of acceptable fares at the end of the timeline (it rises evenly from $0.10). Longer
+# lines accept more than this (game_presets.long_distance_fare_multiplier, up to 5x).
+FARE_CAP_AT_END = 3.50
+
+
 def get_nominal_fare_cap(
     year: int,
     *,
     start_year: int = DEFAULT_START_YEAR,
     end_year: int = DEFAULT_END_YEAR,
-    min_real_fare: float = 2.0,
-    max_real_fare: float = 15.0,
+    min_real_fare: float = 0.1,
+    max_real_fare: float = FARE_CAP_AT_END,
     inflation_max_factor: float = 5.5,
 ) -> tuple[float, float]:
-    """Nominal min/max acceptable fare ($2 floor; ceiling rises to $15 by end_year).
+    """Nominal min/max acceptable fare ($0.10 floor; ceiling rises from $0.10 to FARE_CAP_AT_END
+    ($3.50) by end_year; longer lines accept more: game_presets.long_distance_fare_multiplier).
 
     Fares are not inflation-scaled — only player/AI fare changes move the charged amount.
     ``inflation_max_factor`` is accepted for API compatibility and ignored.
@@ -74,21 +81,21 @@ def get_nominal_fare_cap(
     return min_real_fare, max_fare
 
 
-FARE_QUARTER_DOLLARS = 0.25
+FARE_QUARTER_DOLLARS = 0.05  # fares move in 5-cent steps (the name predates the change from 25 cents)
 
 
 def round_fare_to_quarter(dollars: float) -> float:
-    """Round a fare to the nearest $0.25 increment."""
+    """Round a fare to the nearest fare step (FARE_QUARTER_DOLLARS, 5 cents)."""
     q = round(float(dollars) / FARE_QUARTER_DOLLARS)
     return round(q * FARE_QUARTER_DOLLARS, 2)
 
 
 def format_fare_display(dollars: float) -> str:
-    """Format a fare for UI labels ($2, $2.25, etc.)."""
+    """Format a fare for UI labels ($0.10, $1.25, etc.)."""
     fare = round_fare_to_quarter(dollars)
     if abs(fare - round(fare)) < 1e-9:
-        return f"${int(fare)}"
-    return f"${fare:.2f}"
+        return f"${fmt_money(int(fare))}"
+    return f"${fare:,.2f}"
 
 
 def get_timeline_fare_target(

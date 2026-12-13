@@ -87,6 +87,84 @@ TRANSIT_COMPANY_NAMES = [
 # Population figures count workplaces as well as residents. Manhattan's business districts
 # hold far more jobs than homes, so its starting density is raised slightly (applied by
 # map_preset_loader.apply_preset_workplace_density; first matching zone wins).
+# High ground straight commuter-rail segments must go around (see
+# map_preset_loader.get_preset_high_ground_checker): polygons of (lat, lon), approximate.
+HIGH_GROUND_AREAS = [
+    {'name': 'Palisades', 'polygon': [
+        (40.745, -74.025), (40.800, -73.995), (40.860, -73.962), (40.930, -73.935),
+        (41.000, -73.915), (41.060, -73.905), (41.060, -73.930), (41.000, -73.932),
+        (40.930, -73.952), (40.860, -73.977), (40.800, -74.010), (40.745, -74.037)]},
+    {'name': 'Staten Island hills', 'polygon': [
+        (40.640, -74.085), (40.640, -74.070), (40.600, -74.090), (40.570, -74.125),
+        (40.565, -74.145), (40.580, -74.145), (40.605, -74.112)]},
+]
+
+# Land with no houses (airfields, landfills, marshes, port and rail land): cells whose centre
+# lies inside hold only a handful of people. Areas much smaller than a grid cell (about 1 km)
+# are left out: their cell also stands for the streets around them (special_locations.apply_uninhabited_areas).
+# Polygons of (lat, lon), approximate.
+UNINHABITED_AREAS = [
+    {'name': 'Newark Airport', 'kind': 'airport', 'polygon': [
+        (40.708, -74.190), (40.708, -74.158), (40.668, -74.158), (40.668, -74.190)]},
+    {'name': 'Port Newark and Elizabeth', 'kind': 'port', 'polygon': [
+        (40.700, -74.155), (40.700, -74.130), (40.655, -74.135), (40.655, -74.165)]},
+    {'name': 'Kearny Meadows and landfills', 'kind': 'landfill', 'polygon': [
+        (40.775, -74.135), (40.775, -74.090), (40.735, -74.095), (40.735, -74.125)]},
+    {'name': 'Hackensack Meadowlands (west)', 'kind': 'swamp', 'polygon': [
+        (40.830, -74.105), (40.830, -74.080), (40.775, -74.080), (40.775, -74.110)]},
+    {'name': 'Hackensack Meadowlands (north)', 'kind': 'swamp', 'polygon': [
+        (40.835, -74.080), (40.835, -74.050), (40.805, -74.050), (40.805, -74.080)]},
+    {'name': 'Teterboro Airport', 'kind': 'airport', 'polygon': [
+        (40.862, -74.070), (40.862, -74.050), (40.840, -74.050), (40.840, -74.070)]},
+    {'name': 'Liberty State Park and rail yards', 'kind': 'park', 'polygon': [
+        (40.708, -74.064), (40.708, -74.048), (40.692, -74.050), (40.692, -74.066)]},
+    {'name': 'Idlewild / JFK Airport', 'kind': 'airport', 'polygon': [
+        (40.665, -73.830), (40.665, -73.745), (40.620, -73.745), (40.620, -73.830)]},
+    {'name': 'LaGuardia Airport', 'kind': 'airport', 'polygon': [
+        (40.786, -73.890), (40.786, -73.855), (40.765, -73.855), (40.765, -73.890)]},
+    {'name': 'Jamaica Bay marshes', 'kind': 'swamp', 'polygon': [
+        (40.635, -73.880), (40.635, -73.790), (40.590, -73.790), (40.590, -73.880)]},
+    {'name': 'Floyd Bennett Field and Marine Park', 'kind': 'airport', 'polygon': [
+        (40.600, -73.905), (40.600, -73.880), (40.580, -73.880), (40.580, -73.905)]},
+    {'name': 'Fresh Kills landfill', 'kind': 'landfill', 'polygon': [
+        (40.600, -74.215), (40.600, -74.170), (40.560, -74.170), (40.560, -74.215)]},
+]
+
+# Special locations (special_locations.py): places that draw riders on their own schedule,
+# drawn on the map with their symbol. Population by year is interpolated; from 'opens' until
+# 'closes'.
+SPECIAL_LOCATIONS = [
+    {'name': 'Newark Airport', 'kind': 'airport', 'symbol': '\u2708', 'lat': 40.6895, 'lon': -74.1745,
+     'radius_km': 1.6, 'opens': 1928, 'population': {1928: 300, 1950: 6000, 1980: 25000, 2020: 45000}},
+    {'name': 'LaGuardia Airport', 'kind': 'airport', 'symbol': '\u2708', 'lat': 40.7769, 'lon': -73.8740,
+     'radius_km': 1.2, 'opens': 1939, 'population': {1939: 2000, 1960: 15000, 2020: 30000}},
+    # Opened in 1948 as Idlewild (New York International Airport); renamed for President Kennedy
+    # on 24 December 1963.
+    {'name': 'JFK Airport', 'names': {1948: 'Idlewild Airport', 1964: 'JFK Airport'},
+     'kind': 'airport', 'symbol': '\u2708', 'lat': 40.6413, 'lon': -73.7781,
+     'radius_km': 2.5, 'opens': 1948, 'population': {1948: 2000, 1970: 30000, 2020: 60000}},
+    {'name': 'Teterboro Airport', 'kind': 'airport', 'symbol': '\u2708', 'lat': 40.8501, 'lon': -74.0608,
+     'radius_km': 0.8, 'opens': 1919, 'population': {1919: 100, 1950: 1500, 2020: 3000}},
+    {'name': 'World Trade Center', 'kind': 'office', 'symbol': '\u265c', 'lat': 40.7118, 'lon': -74.0131,
+     'radius_km': 0.5, 'opens': 1973, 'closes': 2001, 'population': {1973: 20000, 1985: 50000}},
+    {'name': 'One World Trade Center', 'kind': 'office', 'symbol': '\u265c', 'lat': 40.7127, 'lon': -74.0134,
+     'radius_km': 0.5, 'opens': 2014, 'population': {2014: 15000, 2020: 30000}},
+    {'name': 'Rockefeller Center', 'kind': 'office', 'symbol': '\u265c', 'lat': 40.7587, 'lon': -73.9787,
+     'radius_km': 0.4, 'opens': 1933, 'population': {1933: 10000, 1960: 30000, 2020: 35000}},
+    {'name': 'Port Newark-Elizabeth', 'kind': 'port', 'symbol': '\u2693', 'lat': 40.6840, 'lon': -74.1480,
+     'radius_km': 1.5, 'opens': 1915, 'population': {1915: 500, 1962: 5000, 2020: 12000}},
+    {'name': 'Brooklyn Navy Yard', 'kind': 'port', 'symbol': '\u2693', 'lat': 40.7003, 'lon': -73.9703,
+     'radius_km': 0.6, 'opens': 1830, 'population': {1830: 500, 1944: 20000, 1966: 3000, 2020: 6000}},
+    {'name': 'Ellis Island', 'kind': 'landmark', 'symbol': '\u2605', 'lat': 40.6995, 'lon': -74.0396,
+     'radius_km': 0.3, 'opens': 1892, 'closes': 1954, 'population': {1892: 3000, 1910: 8000, 1953: 1000}},
+    {'name': 'Yankee Stadium', 'kind': 'stadium', 'symbol': '\u26be', 'lat': 40.8296, 'lon': -73.9262,
+     'radius_km': 0.4, 'opens': 1923, 'population': {1923: 3000, 2020: 5000}},
+    {'name': 'Meadowlands Sports Complex', 'kind': 'stadium', 'symbol': '\u26be', 'lat': 40.8135, 'lon': -74.0745,
+     'radius_km': 0.8, 'opens': 1976, 'population': {1976: 3000, 2020: 6000}},
+    {'name': 'Coney Island', 'kind': 'amusement', 'symbol': '\u2638', 'lat': 40.5755, 'lon': -73.9707,
+     'radius_km': 0.6, 'opens': 1884, 'population': {1884: 2000, 1920: 8000, 1960: 5000, 2020: 4000}},
+]
+
 WORKPLACE_DENSITY_ZONES = [
     # Financial District / Battery
     {'name': 'Financial District', 'min_lat': 40.700, 'max_lat': 40.715,
@@ -415,10 +493,61 @@ NYC_HISTORICAL_ROADS = {
 }
 
 NYC_HISTORICAL_BRIDGES = {
-    # Major NYC bridges and their construction years
+    # Major NYC bridges and their construction years (see LAND_CROSSINGS for the ones riders use)
     # Brooklyn Bridge: 1883
     # Manhattan Bridge: 1909
     # Williamsburg Bridge: 1903
     # Queensboro Bridge: 1909
-    # etc.
 }
+
+# Bridges and tunnels people can walk or drive across between landmasses, with the year each
+# opened: (name, year, (lat, lon) on one shore, (lat, lon) on the other). Until a crossing opens,
+# trips between the shores it joins need a ferry or a railway (land_regions). Rail-only crossings
+# (Hell Gate, the Hudson tubes) are not listed: riders can only cross on such a line.
+LAND_CROSSINGS = (
+    # Harlem River and Spuyten Duyvil: Manhattan to the mainland
+    ("King's Bridge", 1693, (40.8745, -73.9110), (40.8790, -73.9060)),
+    ("Harlem Bridge", 1797, (40.8060, -73.9335), (40.8105, -73.9280)),
+    ("Macombs Dam Bridge", 1815, (40.8270, -73.9360), (40.8300, -73.9300)),
+    # New Jersey rivers
+    ("Hackensack River Bridge", 1795, (40.7380, -74.0780), (40.7450, -74.1050)),
+    ("Passaic River Bridge", 1795, (40.7485, -74.1680), (40.7500, -74.1560)),
+    ("Raritan River Bridge", 1795, (40.4930, -74.4420), (40.4990, -74.4330)),
+    # East River
+    ("Brooklyn Bridge", 1883, (40.7120, -74.0035), (40.7010, -73.9905)),
+    ("Williamsburg Bridge", 1903, (40.7165, -73.9810), (40.7110, -73.9560)),
+    ("Manhattan Bridge", 1909, (40.7145, -73.9940), (40.6990, -73.9870)),
+    ("Queensboro Bridge", 1909, (40.7610, -73.9650), (40.7505, -73.9400)),
+    ("Triborough Bridge (Manhattan)", 1936, (40.7990, -73.9340), (40.7955, -73.9240)),
+    ("Triborough Bridge (Queens)", 1936, (40.7900, -73.9230), (40.7760, -73.9220)),
+    ("Triborough Bridge (Bronx)", 1936, (40.8000, -73.9180), (40.8090, -73.9160)),
+    ("Bronx-Whitestone Bridge", 1939, (40.8090, -73.8340), (40.7880, -73.8200)),
+    ("Queens-Midtown Tunnel", 1940, (40.7460, -73.9740), (40.7430, -73.9480)),
+    ("Brooklyn-Battery Tunnel", 1950, (40.7030, -74.0150), (40.6760, -74.0110)),
+    ("Throgs Neck Bridge", 1961, (40.8190, -73.7980), (40.7880, -73.7900)),
+    # Hudson River
+    ("Bear Mountain Bridge", 1924, (41.3185, -73.9890), (41.3225, -73.9780)),
+    ("Holland Tunnel", 1927, (40.7260, -74.0100), (40.7280, -74.0400)),
+    ("Mid-Hudson Bridge", 1930, (41.7020, -73.9560), (41.7060, -73.9380)),
+    ("George Washington Bridge", 1931, (40.8510, -73.9510), (40.8540, -73.9720)),
+    ("Lincoln Tunnel", 1937, (40.7580, -73.9980), (40.7660, -74.0260)),
+    ("Tappan Zee Bridge", 1955, (41.0720, -73.9260), (41.0710, -73.8760)),
+    ("Newburgh-Beacon Bridge", 1963, (41.5180, -74.0020), (41.5190, -73.9790)),
+    # Staten Island
+    ("Goethals Bridge", 1928, (40.6320, -74.1780), (40.6390, -74.2070)),
+    ("Outerbridge Crossing", 1928, (40.5270, -74.2380), (40.5250, -74.2650)),
+    ("Bayonne Bridge", 1931, (40.6370, -74.1430), (40.6520, -74.1350)),
+    ("Verrazzano-Narrows Bridge", 1964, (40.6010, -74.0600), (40.6160, -74.0290)),
+    # Jamaica Bay
+    ("Cross Bay Bridge", 1925, (40.6600, -73.8300), (40.5880, -73.8180)),
+    ("Marine Parkway Bridge", 1937, (40.5800, -73.8850), (40.5640, -73.8800)),
+)
+
+
+def land_crossings_at_year(year: int, latlon_to_grid) -> list:
+    """LAND_CROSSINGS open in ``year`` as grid polylines (``latlon_to_grid(lat, lon)`` -> (x, y))."""
+    out = []
+    for _name, opened, a, b in LAND_CROSSINGS:
+        if int(opened) <= int(year):
+            out.append([tuple(latlon_to_grid(*a)), tuple(latlon_to_grid(*b))])
+    return out

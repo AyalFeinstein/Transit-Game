@@ -238,20 +238,44 @@ NY_METRO_ZOOM = {
 # Population settings — OSM NYC land cells + Long Island (OSM relation 3955977)
 NY_METRO_POPULATION = {
     'base_year': 1830,
-    'total_population_1830': 1027866,
+    'total_population_1830': 639_400,
     'min_population_per_location': 0,
     'max_population_per_location_1830': 8000,
     'population_growth_rate': 0.02,
     'population_variation': (-0.01, 0.03),
     'location_growth_variation': (0.9, 1.1),
     'max_population_per_location': 500000,
+    # US Census counts every decade for the land this map populates: New York City, Nassau,
+    # Suffolk, Westchester and Rockland; Hudson, Essex, Union, Bergen and Passaic, and the parts
+    # of Morris, Middlesex, Somerset and Monmouth inside the map; Connecticut's Fairfield, New
+    # Haven and Middlesex, and the parts of New London, Hartford, Litchfield, Tolland and
+    # Windham inside it (present-day county boundaries; partial counties from their towns'
+    # counts). Orange, Putnam, Dutchess and Ulster are left out: the map has (almost) no people
+    # there. 2030-2050: NYMTC's 2055 forecast. The starting grid is scaled to the 1830 figure.
     'population_targets_by_year': {
-        1830: 1027866,
-        1850: 900000,
-        1900: 5000000,
-        1950: 11500000,
-        2000: 13000000,
-        2050: 14500000,
+        1830: 639_400,
+        1840: 842_100,
+        1850: 1_272_000,
+        1860: 1_986_000,
+        1870: 2_548_000,
+        1880: 3_237_000,
+        1890: 4_239_000,
+        1900: 5_754_000,
+        1910: 7_936_000,
+        1920: 9_618_000,
+        1930: 12_170_000,
+        1940: 13_049_000,
+        1950: 14_521_000,
+        1960: 16_690_000,
+        1970: 18_361_000,
+        1980: 17_400_000,
+        1990: 17_749_000,
+        2000: 19_014_000,
+        2010: 19_553_000,
+        2020: 20_721_000,
+        2030: 20_920_000,  # projected (NYMTC 2055 forecast)
+        2040: 21_969_000,  # projected (NYMTC 2055 forecast)
+        2050: 22_607_000,  # projected (NYMTC 2055 forecast)
     },
 }
 
@@ -261,6 +285,53 @@ AI_LINE_SPECIALTIES = (
     'commuter_rail', 'city_rail', 'light_rail', 'local_bus', 'express_bus', 'all_bus', 'ferry',
 )
 from nyc_city_data import WORKPLACE_DENSITY_ZONES  # Manhattan jobs count toward density here too
+from nyc_city_data import HIGH_GROUND_AREAS as _CITY_HIGH_GROUND_AREAS
+from nyc_city_data import SPECIAL_LOCATIONS as _CITY_SPECIAL_LOCATIONS
+from nyc_city_data import UNINHABITED_AREAS as _CITY_UNINHABITED_AREAS
+
+# Land with no houses: the city's, plus the region's (see special_locations.py).
+UNINHABITED_AREAS = [
+    *_CITY_UNINHABITED_AREAS,
+    {'name': 'Great Swamp', 'kind': 'swamp', 'polygon': [
+        (40.735, -74.530), (40.735, -74.450), (40.690, -74.450), (40.690, -74.530)]},
+    {'name': 'Westchester County Airport', 'kind': 'airport', 'polygon': [
+        (41.075, -73.720), (41.075, -73.700), (41.060, -73.700), (41.060, -73.720)]},
+]
+
+# Special locations: the city's, plus the region's airports.
+SPECIAL_LOCATIONS = [
+    *_CITY_SPECIAL_LOCATIONS,
+    {'name': 'Westchester County Airport', 'kind': 'airport', 'symbol': '\u2708', 'lat': 41.0670, 'lon': -73.7076,
+     'radius_km': 0.8, 'opens': 1942, 'population': {1942: 300, 1980: 3000, 2020: 6000}},
+    {'name': 'MacArthur Airport', 'kind': 'airport', 'symbol': '\u2708', 'lat': 40.7952, 'lon': -73.1002,
+     'radius_km': 1.0, 'opens': 1949, 'population': {1949: 300, 1990: 4000, 2020: 6000}},
+    {'name': 'Tweed New Haven Airport', 'kind': 'airport', 'symbol': '\u2708', 'lat': 41.2638, 'lon': -72.8868,
+     'radius_km': 0.8, 'opens': 1931, 'population': {1931: 200, 1970: 2000, 2020: 2500}},
+]
+
+# High ground straight commuter-rail segments must go around: the city's, plus the region's
+# ridges and mountains. Polygons of (lat, lon), approximate.
+HIGH_GROUND_AREAS = [
+    *_CITY_HIGH_GROUND_AREAS,
+    {'name': 'First Watchung Mountain', 'polygon': [
+        (40.600, -74.480), (40.660, -74.360), (40.720, -74.310), (40.780, -74.255),
+        (40.840, -74.215), (40.900, -74.175), (40.910, -74.195), (40.850, -74.235),
+        (40.790, -74.275), (40.730, -74.330), (40.670, -74.390), (40.610, -74.480)]},
+    {'name': 'Second Watchung Mountain', 'polygon': [
+        (40.630, -74.480), (40.690, -74.400), (40.740, -74.355), (40.800, -74.290),
+        (40.860, -74.250), (40.930, -74.215), (40.940, -74.235), (40.870, -74.270),
+        (40.810, -74.310), (40.750, -74.375), (40.700, -74.420), (40.645, -74.480)]},
+    {'name': 'Ramapo Mountains and Hudson Highlands', 'polygon': [
+        (41.030, -74.300), (41.100, -74.180), (41.200, -74.070), (41.270, -74.000),
+        (41.330, -73.940), (41.420, -73.880), (41.520, -73.830), (41.560, -73.900),
+        (41.480, -73.980), (41.400, -74.030), (41.320, -74.120), (41.220, -74.250),
+        (41.120, -74.330)]},
+    {'name': 'West Rock Ridge', 'polygon': [
+        (41.330, -72.980), (41.420, -72.950), (41.420, -72.930), (41.330, -72.955)]},
+    {'name': 'Metacomet Ridge', 'polygon': [
+        (41.500, -72.820), (41.650, -72.790), (41.800, -72.775), (41.800, -72.755),
+        (41.650, -72.770), (41.500, -72.800)]},
+]
 
 # AI company names for this map: the city's plus regional railroads
 TRANSIT_COMPANY_NAMES = [
@@ -440,6 +511,14 @@ def is_point_on_road_at_year(x: float, y: float, current_year: int, game_map) ->
     return _impl(x, y, current_year, game_map, bounds=get_ny_metro_bounds())
 
 
+def get_land_crossings(game_map, current_year: int) -> list:
+    """Bridges and tunnels riders can walk or drive across in ``current_year`` (grid polylines)."""
+    from map_presets_nyc_road_utils import _latlon_to_grid as _to_grid
+    from nyc_city_data import land_crossings_at_year
+    bounds = get_ny_metro_bounds()
+    return land_crossings_at_year(current_year, lambda lat, lon: _to_grid(lat, lon, game_map, bounds))
+
+
 def is_point_on_bridge_at_year(x: float, y: float, current_year: int, game_map) -> bool:
     """Check if grid point is on a bridge at current_year. Used by map_preset_loader."""
     from map_presets_nyc_road_utils import is_point_on_bridge_at_year as _impl
@@ -566,10 +645,11 @@ def is_metro_water_location(lat: float, lon: float) -> bool:
     return False
 
 
-def get_ferry_segment_points_for_ai(game_map, current_year: int, max_points: int = 12, existing_line_routes=None, rng=None) -> list:
+def get_ferry_segment_points_for_ai(game_map, current_year: int, max_points: int = 12, existing_line_routes=None, rng=None, start_near=None) -> list:
     """Ferry route candidates over this map's harbours, rivers and sounds (for AI ferry companies)."""
     from map_preset_utils import ai_ferry_segment_candidates
-    return ai_ferry_segment_candidates('ny_metro', get_ny_metro_bounds(), game_map, max_points=max_points, rng=rng)
+    return ai_ferry_segment_candidates('ny_metro', get_ny_metro_bounds(), game_map, max_points=max_points, rng=rng,
+                                       start_near=start_near)
 
 
 def is_water_location(lat: float, lon: float, osm_integration=None) -> bool:
@@ -822,6 +902,12 @@ _QUEENS_AREAS = (
     {'min_lat': 40.765, 'max_lat': 40.80, 'min_lon': -73.935, 'max_lon': -73.70},   # Astoria to Bayside
     {'min_lat': 40.68, 'max_lat': 40.735, 'min_lon': -73.90, 'max_lon': -73.70},    # Ridgewood to Queens Village
     {'min_lat': 40.54, 'max_lat': 40.68, 'min_lon': -73.86, 'max_lon': -73.70},     # Jamaica, Rockaways
+)
+# Starting population moved at map load (map_preset_loader.apply_preset_population_moves): half
+# the people of these Newark, Harrison and Kearny cells live in Brooklyn and Queens instead.
+POPULATION_MOVES = (
+    {'from_cells': ((26, 30), (27, 30), (28, 30), (29, 30), (30, 30), (26, 32), (28, 28), (26, 26)),
+     'share': 0.5, 'to_areas': _BROOKLYN_AREAS + _QUEENS_AREAS},
 )
 # (name, first year, last year, areas, extra yearly growth, description)
 AREA_GROWTH_BONUSES = (

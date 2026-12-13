@@ -4,6 +4,134 @@ from map_preset_loader import load_map_preset, is_map_preset, get_map_bounds, ge
 from map_presets import OSM_SETTINGS  # settings shared by every map
 
 
+
+# People settle near stations, but across the neighbourhood a station serves, not in its one
+# cell: the pull falls off with distance as exp(-(d / STATION_AREA_SCALE_MILES)^2), out to
+# STATION_AREA_REACH_SCALES of those scales.
+STATION_AREA_SCALE_MILES = 0.75
+STATION_AREA_REACH_SCALES = 2.5
+# Extra growth a year where the pull is full (at a station), less farther out, until the place
+# has grown 1 + STATION_AREA_MAX_LIFT times (at full pull; less farther out) beyond what it would
+# have without stations: neighbourhoods fill up around a station, they do not grow forever.
+STATION_AREA_GROWTH = 0.05
+STATION_AREA_MAX_LIFT = 2.0
+# Neighbourhoods grow at different rates: the yearly random growth of each cell comes from a
+# field drawn on blocks of this many cells and blended between them (no lone cell races ahead).
+GROWTH_FIELD_BLOCK = 4
+# The random swing: each block's lean (how much faster or slower than the map it grows) drifts
+# from year to year instead of being drawn afresh, so an area that is booming keeps booming for
+# a while. Each year the lean keeps GROWTH_SWING_PERSISTENCE of itself plus a random nudge; its
+# typical size is GROWTH_SWING_SPREAD (within the preset's location_growth_variation limits).
+GROWTH_SWING_PERSISTENCE = 0.9
+GROWTH_SWING_SPREAD = 0.02
+
+
+def station_area_weights(points, population: dict, miles_per_grid_unit: float) -> dict:
+    """{cell: pull} for populated cells near any of ``points`` (grid x, y): the strongest of
+    exp(-(d / scale)^2) over the points, d and scale in grid units (see STATION_AREA_*)."""
+    import math
+    scale = STATION_AREA_SCALE_MILES / max(1e-9, float(miles_per_grid_unit or 1.0))
+    reach = STATION_AREA_REACH_SCALES * scale
+    r = int(math.ceil(reach))
+    weights: dict = {}
+    for px, py in points:
+        cx, cy = int(round(px)), int(round(py))
+        for x in range(cx - r, cx + r + 1):
+            for y in range(cy - r, cy + r + 1):
+                d = math.hypot(x - px, y - py)
+                if d > reach or population.get((x, y), 0) <= 0:
+                    continue
+                w = math.exp(-(d / scale) ** 2)
+                if w > weights.get((x, y), 0.0):
+                    weights[(x, y)] = w
+    return weights
+
+
+def station_lift_step(lifts: dict, cell, pull: float, wanted: float) -> float:
+    """The growth factor a cell near a station gets this time: ``wanted`` (1 + extra growth),
+    held so the cell's total station lift (kept in ``lifts``) stays within
+    1 + STATION_AREA_MAX_LIFT * pull. Records the new lift."""
+    lift = float(lifts.get(cell, 1.0))
+    cap = 1.0 + STATION_AREA_MAX_LIFT * float(pull)
+    step = max(1.0, min(float(wanted), cap / lift))
+    if step > 1.0:
+        lifts[cell] = lift * step
+    return step
+
+
+def smooth_growth_field(rng, low: float, high: float, block: int = GROWTH_FIELD_BLOCK):
+    """A function (x, y) -> random growth factor in [low, high] that varies smoothly across the
+    map: values drawn at the corners of block x block squares and blended bilinearly between."""
+    corners: dict = {}
+
+    def corner(i, j):
+        v = corners.get((i, j))
+        if v is None:
+            v = corners[(i, j)] = rng.uniform(low, high)
+        return v
+
+    def field(x, y):
+        fx, fy = x / block, y / block
+        i, j = int(fx // 1), int(fy // 1)
+        tx, ty = fx - i, fy - j
+        return ((corner(i, j) * (1 - tx) + corner(i + 1, j) * tx) * (1 - ty)
+                + (corner(i, j + 1) * (1 - tx) + corner(i + 1, j + 1) * tx) * ty)
+    return field
+
+
+def drifting_growth_field(swing: dict, rng, low: float, high: float, block: int = GROWTH_FIELD_BLOCK,
+                          persistence: float = GROWTH_SWING_PERSISTENCE,
+                          spread: float = GROWTH_SWING_SPREAD):
+    """This year's growth field (x, y) -> factor, from the blocks' leans in ``swing``
+    {(i, j): lean}. Each lean is moved once: lean * persistence + a random nudge (a new block
+    starts from a random lean), kept so 1 + lean stays within [low, high]. Blended between
+    block corners as in smooth_growth_field."""
+    import math
+    nudge = spread * math.sqrt(max(0.0, 1.0 - persistence * persistence))
+    lo, hi = float(low) - 1.0, float(high) - 1.0
+    moved: dict = {}
+
+    def corner(i, j):
+        v = moved.get((i, j))
+        if v is None:
+            old = swing.get((i, j))
+            v = rng.gauss(0.0, spread) if old is None else old * persistence + rng.gauss(0.0, nudge)
+            v = moved[(i, j)] = swing[(i, j)] = min(hi, max(lo, v))
+        return 1.0 + v
+
+    def field(x, y):
+        fx, fy = x / block, y / block
+        i, j = int(fx // 1), int(fy // 1)
+        tx, ty = fx - i, fy - j
+        return ((corner(i, j) * (1 - tx) + corner(i + 1, j) * tx) * (1 - ty)
+                + (corner(i, j + 1) * (1 - tx) + corner(i + 1, j + 1) * tx) * ty)
+    return field
+
+
+def population_target_for_year(targets: dict, year: int) -> float:
+    """The map's total population in ``year`` from its milestone targets {year: population}.
+
+    Between two milestones the population changes by the same proportion every year (steady
+    percentage growth), not by the same number of people: a straight line would grow fast right
+    after a milestone and slowly before the next.
+    """
+    years = sorted(targets.keys())
+    if year <= years[0]:
+        return float(targets[years[0]])
+    if year >= years[-1]:
+        return float(targets[years[-1]])
+    y_lo = years[0]
+    for y_hi in years[1:]:
+        if year <= y_hi:
+            lo, hi = float(targets[y_lo]), float(targets[y_hi])
+            t = (year - y_lo) / (y_hi - y_lo)
+            if lo <= 0 or hi <= 0:
+                return lo * (1 - t) + hi * t
+            return lo * (hi / lo) ** t
+        y_lo = y_hi
+    return float(targets[years[-1]])
+
+
 class Map:
     def __init__(self,
                  grid: dict = dict(),
@@ -220,9 +348,25 @@ class Map:
             except Exception as e:
                 import warnings
                 warnings.warn(f"Workplace density adjustment failed for {self.map_preset_name}: {e}")
+            from map_preset_loader import apply_preset_population_moves
+            try:
+                apply_preset_population_moves(self.map_preset_name, self.population, self.width, self.height)
+            except Exception as e:
+                import warnings
+                warnings.warn(f"Population moves failed for {self.map_preset_name}: {e}")
+
+        self._scale_population_to_start_target()
 
         # Points removed in edit mode - never show or use these (persists for session)
         self._deleted_population_points = set()
+        # The map's uninhabited land and special locations (airports, landmark towers...).
+        if self.map_preset_name:
+            try:
+                from special_locations import apply_map_population_features
+                apply_map_population_features(self, int(getattr(self, 'start_year', 1830) or 1830))
+            except Exception as e:
+                import warnings
+                warnings.warn(f"Special locations failed for {self.map_preset_name}: {e}")
 
         # Cache for OSM rights of way
         self._osm_rights_of_way = None
@@ -320,6 +464,64 @@ class Map:
         rate = max(0.0, min(1.0, float(rate)))
         return int(pop * rate)
     
+    def _scale_population_to_start_target(self) -> None:
+        """Scale the starting population so the map begins at its first milestone (the census
+        figure for its base year): the year ends then grow it from there with no jump."""
+        try:
+            settings = self.population_settings()
+            targets = settings.get('population_targets_by_year')
+            if not targets:
+                return
+            target = population_target_for_year(targets, int(settings.get('base_year', min(targets))))
+            total = sum(v for v in self.population.values() if v > 0)
+            if total <= 0 or target <= 0:
+                return
+            factor = target / total
+            for cell, value in self.population.items():
+                if value > 0:
+                    self.population[cell] = max(1, int(round(value * factor)))
+        except Exception as e:
+            import warnings
+            warnings.warn(f"Scaling the starting population failed for {self.map_preset_name}: {e}")
+
+    def population_settings(self) -> dict:
+        """The map preset's population settings (growth targets...), else the defaults."""
+        pop_settings = get_default_population_settings()
+        if self.map_preset_name:
+            preset = load_map_preset(self.map_preset_name)
+            if preset:
+                for attr in dir(preset):
+                    if attr.endswith('_population_settings') and callable(getattr(preset, attr, None)):
+                        try:
+                            return getattr(preset, attr)()
+                        except Exception:
+                            pass
+        return pop_settings
+
+    def population_growth_factor(self, from_year: int, to_year: int) -> float:
+        """How much the map's total population grows from one year to another (its milestone
+        targets when it has them, else steady growth at its growth rate)."""
+        if int(to_year) == int(from_year):
+            return 1.0
+        settings = self.population_settings()
+        targets = settings.get('population_targets_by_year')
+        decline = self.post_end_population_factor(int(to_year)) / self.post_end_population_factor(int(from_year))
+        if targets:
+            a = population_target_for_year(targets, int(from_year))
+            b = population_target_for_year(targets, int(to_year))
+            return b / a * decline if a > 0 else 1.0
+        rate = float(settings.get('population_growth_rate', 0.02) or 0.0)
+        return (1.0 + rate) ** (int(to_year) - int(from_year)) * decline
+
+    def post_end_population_factor(self, year: int) -> float:
+        """After the timeline's end year (a game with no end plays on) the population falls by
+        POST_END_POPULATION_DECLINE_PER_YEAR every year: this is the share left in ``year``."""
+        end = int(getattr(self, 'end_year', 2050) or 2050)
+        if int(year) <= end:
+            return 1.0
+        from game_presets import POST_END_POPULATION_DECLINE_PER_YEAR
+        return (1.0 - float(POST_END_POPULATION_DECLINE_PER_YEAR)) ** (int(year) - end)
+
     def update_population_over_time(self, current_year: int, event_population_change: float = 0.0,
                                     area_population_changes: dict = None):
         """Update population levels based on the current year.
@@ -342,6 +544,11 @@ class Map:
                         except Exception:
                             pass
         
+        # Special locations follow their own schedule: out before growth, back in at the end.
+        from special_locations import add_special_location_population, apply_uninhabited_areas, \
+            remove_special_location_population
+        remove_special_location_population(self)
+
         # Base year for population growth
         base_year = pop_settings['base_year']
         years_passed = current_year - base_year
@@ -360,17 +567,7 @@ class Map:
                 # target_curr = interpolated target for current_year
                 # growth_factor = target_curr / target_prev
                 def target_at_year(y):
-                    if y <= years[0]:
-                        return targets[years[0]]
-                    if y >= years[-1]:
-                        return targets[years[-1]]
-                    y_lo = years[0]
-                    for y_hi in years[1:]:
-                        if y <= y_hi:
-                            t = (y - y_lo) / (y_hi - y_lo)
-                            return targets[y_lo] * (1 - t) + targets[y_hi] * t
-                        y_lo = y_hi
-                    return targets[years[-1]]
+                    return population_target_for_year(targets, y) * self.post_end_population_factor(y)
                 target_prev = target_at_year(current_year - 1)
                 target_curr = target_at_year(current_year)
                 growth_factor = target_curr / target_prev if target_prev > 0 else 1.0
@@ -381,20 +578,18 @@ class Map:
             growth_rate = base_growth_rate + random.uniform(min_var, max_var)
             growth_factor = (1.0 + growth_rate) ** years_passed
         
-        station_locations = {}
+        # Places with a station (each place once, however many lines stop there).
+        station_points = set()
         for station in getattr(self, 'stations', []):
             if hasattr(station, 'get_x') and hasattr(station, 'get_y'):
-                sx, sy = int(round(station.get_x())), int(round(station.get_y()))
-                station_locations[(sx, sy)] = station_locations.get((sx, sy), 0) + 1
-        
+                station_points.add((round(float(station.get_x()), 3), round(float(station.get_y()), 3)))
         for line in self.lines.values():
             if hasattr(line, 'stations'):
                 for station in line.stations:
                     if hasattr(station, 'get_x') and hasattr(station, 'get_y'):
-                        sx, sy = int(round(station.get_x())), int(round(station.get_y()))
-                        station_locations[(sx, sy)] = station_locations.get((sx, sy), 0) + 1
-        
-        total_new_population = 0
+                        station_points.add((round(float(station.get_x()), 3), round(float(station.get_y()), 3)))
+        station_pull = station_area_weights(station_points, self.population, self.miles_per_grid_unit())
+        station_lifts = self._station_lift_record()
         
         import math
         max_pop = pop_settings.get('max_population_per_location', None)
@@ -413,9 +608,6 @@ class Map:
                     area_population_changes = event_effects.get('area_population_changes', {})
             except Exception:
                 pass
-
-        # Convert station_locations to set for faster lookups
-        station_set = set(station_locations.keys())
 
         # Get bounds for coordinate conversion (if preset map)
         bounds = get_map_bounds(self.map_preset_name) if self.map_preset_name else None
@@ -442,7 +634,19 @@ class Map:
         deleted = getattr(self, '_deleted_population_points', set()) or set()
 
         # Iterate over items() for better performance (single dict lookup per iteration)
+        swing = getattr(self, '_growth_swing', None)
+        if swing is None:
+            swing = self._growth_swing = {}
+        growth_field = drifting_growth_field(swing, random, min_var, max_var)
         pop_items = list(self.population.items())
+        # The swing moves people between areas; it does not change the map's growth (the
+        # targets set that), so it is measured against the people-weighted average lean.
+        swing_people = swing_sum = 0.0
+        for (x, y), current_pop in pop_items:
+            if current_pop > 0 and (x, y) not in deleted:
+                swing_people += current_pop
+                swing_sum += current_pop * growth_field(x, y)
+        swing_mean = swing_sum / swing_people if swing_people > 0 and swing_sum > 0 else 1.0
         for (x, y), current_pop in pop_items:
             if (x, y) in deleted:
                 continue  # Never add population back to edit-mode-removed points
@@ -478,32 +682,22 @@ class Map:
             if years_passed <= 0:
                 location_growth = growth_factor * event_multiplier * area_multiplier
             else:
-                location_growth = growth_factor * random.uniform(min_var, max_var) * event_multiplier * area_multiplier
+                location_growth = growth_factor * growth_field(x, y) / swing_mean * event_multiplier * area_multiplier
 
             # Prevent pathological growth from blowing up simulation (and runtime)
             if not math.isfinite(location_growth) or location_growth < 0:
                 location_growth = 1.0
             
-            has_station = (x, y) in station_set
-            if has_station:
-                station_bonus = 1.0 + (station_locations[(x, y)] * 0.05)
-                location_growth *= station_bonus
-                total_new_population += int(current_pop * 0.10)
-            
+            pull = station_pull.get((x, y))
+            if pull:   # (people settle near stations, until the neighbourhood fills up)
+                location_growth *= station_lift_step(station_lifts, (x, y), pull, 1.0 + STATION_AREA_GROWTH * pull)
+
             new_pop = int(current_pop * location_growth)
             new_pop = max(min_pop, new_pop)
             if max_pop_int is not None:
                 new_pop = min(max_pop_int, new_pop)
             
             self.population[(x, y)] = new_pop
-        
-        if total_new_population > 0:
-            station_points = [p for p in station_locations.keys() if p not in deleted and self.population.get(p, 0) > 0]
-            if station_points:
-                n = min(total_new_population, len(station_points) * 50)
-                from collections import Counter
-                for pt, cnt in Counter(random.choices(station_points, k=n)).items():
-                    self.population[pt] = self.population.get(pt, 0) + cnt
         
         # Scale total population to match the map's historical targets (fluid interpolation)
         current_total = sum(self.population.values())
@@ -512,21 +706,8 @@ class Map:
             if pop_settings.get('population_targets_by_year'):
                 targets = pop_settings['population_targets_by_year']
                 years = sorted(targets.keys())
-                if current_year <= years[0]:
-                    target = targets[years[0]]
-                elif current_year >= years[-1]:
-                    target = targets[years[-1]]
-                else:
-                    # Interpolate linearly between surrounding years
-                    y_lo = years[0]
-                    for y_hi in years[1:]:
-                        if current_year <= y_hi:
-                            t = (current_year - y_lo) / (y_hi - y_lo)
-                            target = int(targets[y_lo] * (1 - t) + targets[y_hi] * t)
-                            break
-                        y_lo = y_hi
-                    else:
-                        target = targets[years[-1]]
+                target = int(population_target_for_year(targets, current_year)
+                             * self.post_end_population_factor(current_year))
                 scale_factor = target / current_total
             elif (self.map_preset_name == DEFAULT_PRESET_NAME or not self.map_preset_name):
                 # Scale by map size: reference 100x75; total proportional to area
@@ -535,7 +716,7 @@ class Map:
                 # Base total at ref size grows over time (2% from 1830)
                 years_passed = max(0, current_year - base_year)
                 ref_total = int(pop_settings.get('total_population_1830', 100000) * ((1.02) ** years_passed))
-                target = int(ref_total * map_area / ref_area)
+                target = int(ref_total * map_area / ref_area * self.post_end_population_factor(current_year))
                 scale_factor = target / current_total
             if scale_factor != 1.0 and scale_factor > 0:
                 for (x, y) in self.population:
@@ -546,6 +727,8 @@ class Map:
                         if max_pop_int is not None:
                             new_val = min(max_pop_int, new_val)
                         self.population[(x, y)] = new_val
+        apply_uninhabited_areas(self)
+        add_special_location_population(self, current_year)
     
     def get_lines_by_name(self):
         return self.lines
@@ -576,38 +759,30 @@ class Map:
         self.lines[the_line.name] = the_line
         the_line.miles_per_grid_unit = self.miles_per_grid_unit()
         
-        # When a line is built, increase population near the line
-        # People settle near railroads
-        if hasattr(the_line, 'get_route'):
-            route = the_line.get_route()
-            if route:
-                import random
-                
-                # Increase population at stations and nearby locations
-                for point in route:
-                    if isinstance(point, (list, tuple)) and len(point) >= 2:
-                        x, y = point[0], point[1]
-                        
-                        # Increase population at the line location
-                        if (x, y) in self.population:
-                            current_pop = self.population[(x, y)]
-                            if current_pop > 0:  # Don't increase water locations
-                                # 10-30% increase when line is built
-                                increase_factor = random.uniform(1.10, 1.30)
-                                self.population[(x, y)] = int(current_pop * increase_factor)
-                        
-                        # Also increase population in nearby locations (within 2 grid units)
-                        for dx in range(-2, 3):
-                            for dy in range(-2, 3):
-                                if dx == 0 and dy == 0:
-                                    continue
-                                nx, ny = x + dx, y + dy
-                                if (nx, ny) in self.population:
-                                    current_pop = self.population[(nx, ny)]
-                                    if current_pop > 0:
-                                        # Smaller increase for nearby locations (5-15%)
-                                        nearby_increase = random.uniform(1.05, 1.15)
-                                        self.population[(nx, ny)] = int(current_pop * nearby_increase)
+        # When a line is built, people settle near it: every populated cell near its stations
+        # (its route while it has none yet) grows once, by 10-30% at a station and less farther
+        # out (station_area_weights), not once per route point.
+        import random
+        points = [(float(st.get_x()), float(st.get_y())) for st in (getattr(the_line, 'stations', None) or [])
+                  if hasattr(st, 'get_x') and hasattr(st, 'get_y')]
+        if not points and hasattr(the_line, 'get_route'):
+            points = [(float(p[0]), float(p[1])) for p in (the_line.get_route() or [])
+                      if isinstance(p, (list, tuple)) and len(p) >= 2]
+        if points:
+            deleted = getattr(self, '_deleted_population_points', set()) or set()
+            lifts = self._station_lift_record()
+            for cell, pull in station_area_weights(set(points), self.population, self.miles_per_grid_unit()).items():
+                if cell in deleted:
+                    continue
+                step = station_lift_step(lifts, cell, pull, 1.0 + random.uniform(0.10, 0.30) * pull)
+                self.population[cell] = int(self.population[cell] * step)
+
+    def _station_lift_record(self) -> dict:
+        """{cell: how many times stations have grown it so far} (see station_lift_step)."""
+        lifts = getattr(self, '_station_lifts', None)
+        if lifts is None:
+            lifts = self._station_lifts = {}
+        return lifts
 
     def delete_line(self,
                     the_line: Line):

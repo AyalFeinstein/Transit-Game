@@ -5,6 +5,26 @@ from typing import Optional
 import math
 
 
+def vehicle_fuel_name(vehicle):
+    """The fuel a vehicle (trainset, bus or boat) burns, by name (None: none)."""
+    loco = getattr(vehicle, 'locomotive', None)
+    fuel = getattr(loco if loco is not None else vehicle, 'fuel', None)
+    if fuel is None:
+        return None
+    return fuel if isinstance(fuel, str) else getattr(fuel, 'name', None)
+
+
+def vehicle_fuel_price_per_hour(vehicle, prices: dict) -> float:
+    """What one train-hour of ``vehicle``'s fuel costs at ``prices`` ({fuel: per train-hour})."""
+    return float(prices.get(vehicle_fuel_name(vehicle), 0) or 0)
+
+
+def vehicle_train_hour_price(vehicle, prices: dict, flat_rate: float) -> float:
+    """What one train-hour of ``vehicle`` costs: its fuel at ``prices`` plus ``flat_rate`` (crew
+    and upkeep, game_presets.train_hour_flat_rate)."""
+    return vehicle_fuel_price_per_hour(vehicle, prices) + float(flat_rate or 0)
+
+
 class RightOfWay:
     def __init__(self,
                  name: str,
@@ -236,7 +256,8 @@ class Line(RightOfWay):
             return 0.0
 
         round_trip_hours = (2.0 * one_way_hours) + (TERMINAL_TURNAROUND_MINUTES / 60.0)
-        return num_trains / round_trip_hours
+        from game_presets import round_schedule_frequency
+        return round_schedule_frequency(num_trains / round_trip_hours)
 
     def round_trip_hours(self, trainset_avg_speed=30, current_year=1830, time_period='off_peak'):
         """Hours for one full round trip including turnaround."""
@@ -288,8 +309,9 @@ class Line(RightOfWay):
         """Set schedule frequency for a time period.
         Frequency is capped at the physical limit from the assigned trainsets.
         Clearing profit cache ensures next profit calculation uses the new schedule."""
+        from game_presets import normalize_schedule_frequency
         max_frequency = self.get_max_frequency_per_hour(time_period)
-        self.schedule[time_period] = max(0.0, min(float(frequency), max_frequency))
+        self.schedule[time_period] = normalize_schedule_frequency(frequency, max_frequency)
         if hasattr(self, '_cached_profit'):
             delattr(self, '_cached_profit')
         if hasattr(self, '_cached_profit_year'):
@@ -305,20 +327,54 @@ class Line(RightOfWay):
         )
         return int(sum(by_period.values()))
 
-    def calc_schedule_operating_cost(self, current_year: int = None) -> int:
-        """Small annual cost for running scheduled service (crew, fuel wear)."""
+    def _cost_round_trip_hours(self, time_period: str) -> float:
+        """Round trip (both ways, station dwell, terminal turnaround) as the line's maximum
+        frequency counts it."""
+        from game_presets import TERMINAL_TURNAROUND_MINUTES
+        one_way = self.calc_traversal_time(avg_speed_mph=self._effective_train_speed_mph(),
+                                           include_station_dwell=True)
+        return (2.0 * one_way + TERMINAL_TURNAROUND_MINUTES / 60.0) if one_way and one_way > 0 else 0.0
+
+    def busy_vehicles(self, time_period: str, frequency: float = None) -> float:
+        """Vehicles the timetable keeps running in ``time_period``: trains/hour x round-trip
+        hours (at most the vehicles assigned). ``frequency``: a planned trains/hour instead of
+        the line's own."""
+        n = len(self.vehicles or [])
+        if n <= 0:
+            return 0.0
+        freq = float(self.schedule.get(time_period, 0) or 0) if frequency is None else float(frequency or 0)
+        freq = min(freq, float(self.get_max_frequency_per_hour(time_period) or 0))
+        if freq <= 0:
+            return 0.0
+        return min(float(n), freq * self._cost_round_trip_hours(time_period))
+
+    def vehicle_hours_per_year(self, schedule: dict = None) -> float:
+        """Train-hours a year: each period's busy vehicles x that period's hours of the year.
+        ``schedule``: a planned timetable instead of the line's own."""
+        from game_presets import SCHEDULE_PERIOD_YEAR_FRACTIONS, SCHEDULE_PERIODS, HOURS_PER_YEAR
+        sched = schedule if schedule is not None else (self.schedule or {})
+        return sum(self.busy_vehicles(p, float(sched.get(p, 0) or 0))
+                   * SCHEDULE_PERIOD_YEAR_FRACTIONS[p] * HOURS_PER_YEAR for p in SCHEDULE_PERIODS)
+
+    def vehicle_hours_each(self, schedule: dict = None) -> float:
+        """Train-hours a year of each assigned vehicle (they share the running equally)."""
+        n = len(self.vehicles or [])
+        return self.vehicle_hours_per_year(schedule) / n if n else 0.0
+
+    def calc_schedule_operating_cost(self, current_year: int = None, schedule: dict = None) -> int:
+        """Train operating cost a year: every vehicle's price per train-hour (its fuel,
+        game_presets.RESOURCE_*, plus the flat crew and upkeep rates, TRAIN_HOUR_FLAT_RATES) x
+        its train-hours. Charged at the year end with the resource costs."""
         if not self.vehicles:
             return 0
-        from game_presets import SCHEDULE_OPERATING_COST_PER_TRAIN_HOUR, schedule_weighted_trips_per_hour
-        from inflation_utils import get_inflation_factor
-
-        trips_per_hour = schedule_weighted_trips_per_hour(self.schedule)
-        if trips_per_hour <= 0:
+        from game_presets import resource_prices_per_train_hour, train_hour_flat_rate
+        year = int(current_year) if current_year is not None else 1830
+        prices = resource_prices_per_train_hour(year)
+        flat = train_hour_flat_rate(year)
+        hours = self.vehicle_hours_each(schedule)
+        if hours <= 0:
             return 0
-        cy = int(current_year) if current_year is not None else 1830
-        infl = get_inflation_factor(cy, max_factor=5.5)
-        train_hours = trips_per_hour * 8760.0 * len(self.vehicles)
-        return max(0, int(round(train_hours * SCHEDULE_OPERATING_COST_PER_TRAIN_HOUR * infl)))
+        return int(round(sum(vehicle_train_hour_price(v, prices, flat) for v in self.vehicles) * hours))
 
     def calc_profit(self, current_year=1830):
         """Calculate profit based on the number of times each trainset passes each station each year.
@@ -373,7 +429,7 @@ class Line(RightOfWay):
         except:
             pass
         
-        # Calculate max acceptable fare: $2 floor, timeline cap up to $15 (not inflation-scaled).
+        # Calculate max acceptable fare: $0.10 floor, timeline cap up to $15 (not inflation-scaled).
         from inflation_utils import get_nominal_fare_cap
         _, max_acceptable_fare = get_nominal_fare_cap(int(current_year))
         
@@ -466,11 +522,10 @@ class Line(RightOfWay):
         return self.profit
     
     def calc_maitnance(self, current_year: int = None):
-        """Calculate maintenance costs: vehicles, track length, and schedule operating cost.
+        """Calculate maintenance costs: vehicles and track length.
         Track cost is per unit of route distance (not per polyline vertex), so OSM street
         polylines are not penalized for having more points than a straight chord.
-        Schedule operating cost scales with trips run per year - running trains costs money (crew, wear).
-        When trains are scheduled properly (match demand), profit exceeds this cost by a large margin."""
+        Running the trains (fuel per train-hour) is charged separately: calc_schedule_operating_cost."""
         import math
         total_maitnance = 0
         for vehicle in self.vehicles:
@@ -484,9 +539,6 @@ class Line(RightOfWay):
             x2, y2 = float(route[i + 1][0]), float(route[i + 1][1])
             total_distance += math.hypot(x2 - x1, y2 - y1)
         total_maitnance += int(round(total_distance * PER_UNIT_DISTANCE_COST))
-
-        if self.vehicles and current_year is not None:
-            total_maitnance += self.calc_schedule_operating_cost(current_year)
 
         self.maitnance = total_maitnance
         return self.maitnance
@@ -663,6 +715,12 @@ class Bus(Line):
         else:
             self.traffic_multiplier = 1.0
     
+    def _cost_round_trip_hours(self, time_period: str) -> float:
+        """Round trip as the bus line's maximum frequency counts it (traffic by period)."""
+        from game_presets import TERMINAL_TURNAROUND_MINUTES
+        trav = self.calc_traversal_time(current_year=1830, time_period=time_period, include_station_dwell=True)
+        return (2.0 * trav + TERMINAL_TURNAROUND_MINUTES / 60.0) if trav and trav > 0 else 0.0
+
     def get_max_frequency_per_hour(self, time_period: str = 'peak') -> float:
         """Maximum physically feasible buses per hour."""
         from game_presets import TERMINAL_TURNAROUND_MINUTES, TRACK_CAPACITY_TRAINS_PER_HOUR_BASE
@@ -682,14 +740,16 @@ class Bus(Line):
             busway_capacity = self.num_busways * TRACK_CAPACITY_TRAINS_PER_HOUR_BASE
         else:
             busway_capacity = 15.0
-        return min(busway_capacity, max_by_buses)
+        from game_presets import round_schedule_frequency
+        return round_schedule_frequency(min(busway_capacity, max_by_buses))
     
     def set_schedule_frequency(self, time_period: str, frequency: float):
         """Set schedule frequency for a time period.
         Frequency is capped at physical feasible limit.
         Clearing profit cache ensures next profit calculation uses the new schedule."""
+        from game_presets import normalize_schedule_frequency
         max_frequency = self.get_max_frequency_per_hour(time_period)
-        self.schedule[time_period] = max(0.0, min(frequency, max_frequency))
+        self.schedule[time_period] = normalize_schedule_frequency(frequency, max_frequency)
         if hasattr(self, '_cached_profit'):
             delattr(self, '_cached_profit')
         if hasattr(self, '_cached_profit_year'):
