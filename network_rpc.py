@@ -23,6 +23,7 @@ import base64
 import builtins
 import contextlib
 import io
+import zlib
 import os
 import pickle
 import random
@@ -416,7 +417,8 @@ def pack_game_state(game, operations=None, year_end_result=None) -> bytes:
         key, obj = pickler.pending.pop()
         pickler.dump((key, obj.__dict__))
     pickler.dump(None)  # end of kept objects
-    return buf.getvalue()
+    # Compressed: it goes to every client after every move (several times smaller).
+    return zlib.compress(buf.getvalue(), 1)
 
 
 def year_end_result_of(game):
@@ -449,6 +451,8 @@ def unpack_game_state(data: bytes):
     Players, lines and stations the client already has are the same objects afterwards, with the
     server's current state.
     """
+    if data[:1] == b'\x78':   # (zlib; a pickle starts with 0x80)
+        data = zlib.decompress(data)
     stream = io.BytesIO(data)
     unpickler = _StateUnpickler(stream)
     loaded = unpickler.load()
