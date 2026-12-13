@@ -1631,6 +1631,10 @@ def _validate_land_line_route_for_build_impl(
                 raise ValueError("This extension would double back on the line.")
         elif _ai_route_has_backtracking(route_points, game_map):
             raise ValueError("This route doubles back on itself.")
+        if commuter_rail and not is_bus_line:
+            # An AI's commuter rail line has passed its own street rules above (straight runs
+            # between towns allowed), as a person's does: not the street-only rule as well.
+            return {'success': True}
     route_for_ai = plan_checks_active()
     street_skip_osm = skip_osm
     if is_bus_line and not route_for_ai:
@@ -3309,21 +3313,83 @@ class Operations:
         year = getattr(trainset, 'maintenance_year', None)
         return year is not None and int(year) == int(self.get_year())
 
-    def train_maintenance_chance(self, trainset, year: int) -> float:
-        """Chance that a train needs the workshop for ``year``: none in its first
-        TRAIN_MAINTENANCE_FREE_YEARS years, then rising with its age (see game_presets)."""
-        from game_presets import (TRAIN_MAINTENANCE_FREE_YEARS, TRAIN_MAINTENANCE_FIRST_CHANCE,
-                                  TRAIN_MAINTENANCE_CHANCE_PER_YEAR, TRAIN_MAINTENANCE_MAX_CHANCE)
+    def train_age(self, trainset, year: int) -> int:
+        """Years since the train was bought (0 in the year it was bought)."""
         bought = getattr(trainset, 'purchase_year', None)
         if bought is None:
             bought = getattr(getattr(trainset, 'locomotive', None), 'purchase_year', None)
         if bought is None:
             bought = self.get_timeline_start_year()
-        age = int(year) - int(bought)   # (0 in the year it was bought: its fifth year is age 4)
+        return int(year) - int(bought)
+
+    def old_train_wear(self, trainset, year: int) -> float:
+        """How worn out an old train is: 0 until OLD_TRAIN_WEAR_START_AGE, 1 at
+        OLD_TRAIN_WEAR_FULL_AGE, then on up to OLD_TRAIN_MAX_WEAR (see game_presets)."""
+        from game_presets import OLD_TRAIN_WEAR_START_AGE, OLD_TRAIN_WEAR_FULL_AGE, OLD_TRAIN_MAX_WEAR
+        age = self.train_age(trainset, year)
+        span = max(1, OLD_TRAIN_WEAR_FULL_AGE - OLD_TRAIN_WEAR_START_AGE)
+        return max(0.0, min(float(OLD_TRAIN_MAX_WEAR), (age - OLD_TRAIN_WEAR_START_AGE) / span))
+
+    def _old_train_cost(self, trainset, line, year: int, fares_share: float, base: int) -> int:
+        """An old train's repair bill or damages for ``year``: wear^2 x fares_share of a year's
+        fares per train on its line (the year just ended), plus wear x base, inflated."""
+        from inflation_utils import get_inflation_factor
+        wear = self.old_train_wear(trainset, year)
+        if wear <= 0:
+            return 0
+        fares_per_train = 0.0
+        if line is not None:
+            record = self._year_end_history().get(int(year) - 1) or {}
+            riders = int((record.get('ridership') or {}).get(getattr(line, 'name', ''), 0) or 0)
+            trains = len(getattr(line, 'vehicles', None) or []) + (0 if trainset in (line.vehicles or []) else 1)
+            fares_per_train = riders * float(self.get_line_fare(line) or 0) / max(1, trains)
+        inflated_base = float(base) * get_inflation_factor(int(year), max_factor=5.5)
+        return max(0, int(wear * wear * float(fares_share) * fares_per_train + wear * inflated_base))
+
+    def train_maintenance_chance(self, trainset, year: int) -> float:
+        """Chance that a train needs the workshop for ``year``: none in its first
+        TRAIN_MAINTENANCE_FREE_YEARS years, then rising with its age (see game_presets), and more
+        for a worn-out old train."""
+        from game_presets import (TRAIN_MAINTENANCE_FREE_YEARS, TRAIN_MAINTENANCE_FIRST_CHANCE,
+                                  TRAIN_MAINTENANCE_CHANCE_PER_YEAR, TRAIN_MAINTENANCE_MAX_CHANCE,
+                                  OLD_TRAIN_EXTRA_WORKSHOP_CHANCE)
+        age = self.train_age(trainset, year)   # (0 in the year it was bought: its fifth year is age 4)
         if age < TRAIN_MAINTENANCE_FREE_YEARS:
             return 0.0
         chance = TRAIN_MAINTENANCE_FIRST_CHANCE + TRAIN_MAINTENANCE_CHANCE_PER_YEAR * (age - TRAIN_MAINTENANCE_FREE_YEARS)
-        return max(0.0, min(TRAIN_MAINTENANCE_MAX_CHANCE, chance))
+        chance = max(0.0, min(TRAIN_MAINTENANCE_MAX_CHANCE, chance))
+        wear = min(1.0, self.old_train_wear(trainset, year))
+        return min(1.0, chance + wear * OLD_TRAIN_EXTRA_WORKSHOP_CHANCE)
+
+    def process_old_train_safety_suits(self, new_year: int) -> list:
+        """Year end: the rail safety agency sues over each worn-out old train a company owns
+        that runs on (or is in the workshop for) one of its lines, with chance its wear (at most
+        1), for damages (_old_train_cost with OLD_TRAIN_SUIT_* ). Returns [{'player_id', 'player',
+        'trainset', 'line', 'age', 'damages', 'agency'}]."""
+        from game_presets import OLD_TRAIN_SUIT_FARES_SHARE, OLD_TRAIN_SUIT_BASE, OLD_TRAIN_SAFETY_AGENCY
+        lines = self.game.get_map().get_lines_by_name() or {}
+        suits = []
+        for player in self.get_players():
+            if self.is_player_eliminated(player):
+                continue
+            for ts in list(getattr(player, 'trainsets', None) or []):
+                line = lines.get(ts.get_line_assignment()) if ts.get_line_assignment() else None
+                if line is None:
+                    continue
+                wear = self.old_train_wear(ts, new_year)
+                if wear <= 0 or random.random() >= min(1.0, wear):
+                    continue
+                damages = self._old_train_cost(ts, line, new_year, OLD_TRAIN_SUIT_FARES_SHARE, OLD_TRAIN_SUIT_BASE)
+                if damages <= 0:
+                    continue
+                self.deduct_player_money(player, damages, f"{OLD_TRAIN_SAFETY_AGENCY} damages (old train)")
+                suits.append({
+                    'player_id': self.get_player_id(player), 'player': player.get_name(),
+                    'trainset': getattr(getattr(ts, 'locomotive', None), 'name', None) or 'Train',
+                    'line': line.name, 'age': self.train_age(ts, new_year), 'damages': damages,
+                    'agency': OLD_TRAIN_SAFETY_AGENCY,
+                })
+        return suits
 
     def process_train_maintenance(self, new_year: int) -> list:
         """Year end, each company's own event: trains back from the workshop return to their
@@ -3362,15 +3428,19 @@ class Operations:
                 chance = self.train_maintenance_chance(ts, new_year)
                 if chance <= 0.0 or random.random() >= chance:
                     continue
+                # A worn-out old train also costs a repair bill (figured while it is still on the line).
+                from game_presets import OLD_TRAIN_REPAIR_FARES_SHARE, OLD_TRAIN_REPAIR_BASE
+                repair = self._old_train_cost(ts, line, new_year, OLD_TRAIN_REPAIR_FARES_SHARE, OLD_TRAIN_REPAIR_BASE)
                 ts.maintenance_year = int(new_year)
                 ts.maintenance_schedule = dict(getattr(line, 'schedule', None) or {})
                 line.vehicles.remove(ts)
                 self.enforce_line_schedule_limits(line)
-                bought = getattr(ts, 'purchase_year', None) or getattr(getattr(ts, 'locomotive', None), 'purchase_year', None)
+                if repair > 0:
+                    self.deduct_player_money(player, repair, "Old train repairs")
                 sent.append({
                     'player_id': self.get_player_id(player), 'player': player.get_name(),
                     'trainset': getattr(getattr(ts, 'locomotive', None), 'name', None) or 'Train',
-                    'line': line.name, 'age': int(new_year) - int(bought) if bought is not None else None,
+                    'line': line.name, 'age': self.train_age(ts, new_year), 'repair': repair,
                 })
         if sent:
             self.invalidate_ridership_cache()
@@ -3534,6 +3604,17 @@ class Operations:
             }
             articles.append(article)
             self._news_log.append(article)
+
+        suits_by_player = {}
+        for suit in payload.get('old_train_suits') or []:
+            suits_by_player.setdefault(suit.get('player', 'Operator'), []).append(suit)
+        for name, suits in suits_by_player.items():
+            total = sum(int(s.get('damages', 0) or 0) for s in suits)
+            oldest = max(int(s.get('age', 0) or 0) for s in suits)
+            agency = suits[0].get('agency', 'The safety agency')
+            _add(f"{agency} Wins Suit Against {name}",
+                 f"{agency} won {len(suits)} case(s) over unsafe old trains (the oldest {oldest} "
+                 f"years old); {name} paid ${total:,} in damages.", category="Legal")
 
         natural = payload.get('natural_disaster_info')
         if natural and natural.get('rare'):
@@ -7435,6 +7516,7 @@ class Operations:
         # earned nothing in it); and a boom, bust, recession or depression starts with the
         # coming year's trips.
         train_maintenance = self.process_train_maintenance(new_year)
+        old_train_suits = self.process_old_train_safety_suits(new_year)
         economic_event = self.event_system_check_and_create_economic_event(disaster_year)
         if economic_event is not None:
             self.invalidate_ridership_cache()
@@ -7523,6 +7605,7 @@ class Operations:
             'natural_disaster': natural_disaster,
             'natural_disaster_info': natural_disaster_info,
             'train_maintenance': train_maintenance,
+            'old_train_suits': old_train_suits,
             'lawsuit_result': lawsuit_result,
             'leader_lawsuit_result': leader_lawsuit_result,
             'newly_triggered_events': newly_triggered_events,

@@ -7,6 +7,7 @@ import pickle
 import base64
 from typing import Dict
 from aiohttp import web
+import itertools
 import socketio
 from engineio.payload import Payload as _EngineIOPayload
 # Over HTTP polling many messages travel in one request (a quick turn sends dozens of moves);
@@ -41,6 +42,11 @@ game_settings = {
 settings_customized = False
 
 
+# Each state message gets the next number: handlers run as separate tasks, so broadcasts can reach a
+# client out of order, and a client ignores a state older than one it already has.
+_state_versions = itertools.count(1)
+
+
 def serialize_game_state(game: Game, ui: Operations = None, year_end_result: dict = None) -> dict:
     """Game state message: the pickled Game (base64), with the server Operations' own state
     (completed builds, news, AI money log, global settings...) when ``ui`` is given and the
@@ -53,6 +59,7 @@ def serialize_game_state(game: Game, ui: Operations = None, year_end_result: dic
         'is_playing': game.is_playing,
         'num_players': len(game.get_players()),
         'active_players': len(game.get_active_players()),
+        'state_version': next(_state_versions),
     }
 
 
@@ -356,9 +363,13 @@ async def player_action(sid, data):
         
         # All players act simultaneously (no turns).
         if duplicate:
+            print(f"{player.get_name()}: {action_type} #{seq} sent again, already done")
             result = {'success': True, 'duplicate': True, 'message': 'Already done.'}
 
-        elif getattr(player, 'is_eliminated', False) and action_type in ('operations_call', 'end_year'):
+        elif getattr(player, 'is_eliminated', False) and (
+                action_type == 'operations_call'
+                or (action_type == 'end_year' and player_id not in _year_enders(session))):
+            # (Only when no living human is left does a watching player move the years on.)
             # A company that has lost keeps watching the game but can no longer change it.
             result = {'success': False, 'eliminated': True,
                       'message': 'Your company is out of the game: you can watch, but not act.'}
@@ -373,11 +384,10 @@ async def player_action(sid, data):
 
         elif action_type == 'end_year':
             # The year ends once every connected, living human is ready (the server runs the AIs).
-            players = game.get_players()
-            active_player_ids = {
-                pid for pid in session['players'].values() if not players[pid].is_eliminated
-            }
+            active_player_ids = _year_enders(session)
             session['end_year_ready'].add(player_id)
+            print(f"{player.get_name()} is ready to end {game.get_year()} "
+                  f"({len(session['end_year_ready'] & active_player_ids)}/{len(active_player_ids)})")
             # Kept on the game too, so every client shows who is ready (and greys out End Year).
             ui.mark_human_ready_for_year_end(player)
             
@@ -431,6 +441,15 @@ async def player_action(sid, data):
         await sio.emit('error', {'message': str(e)}, room=sid)
 
 
+def _year_enders(session) -> set:
+    """Players whose End Year the year end waits for: the connected humans still playing, or,
+    when none is left (the rest are AIs), the connected players watching."""
+    players = session['game'].get_players()
+    seated = set(session['players'].values())
+    living = {pid for pid in seated if not players[pid].is_eliminated}
+    return living or seated
+
+
 async def _end_year_if_everyone_ready(session_id: str):
     """End the year when every connected, living human is ready; returns the year-end result, or
     None when someone is still playing (or nobody is connected)."""
@@ -438,8 +457,7 @@ async def _end_year_if_everyone_ready(session_id: str):
     if session is None or session.get('advancing_year'):
         return None
     game, ui = session['game'], session['ui']
-    players = game.get_players()
-    active = {pid for pid in session['players'].values() if not players[pid].is_eliminated}
+    active = _year_enders(session)
     if not active or not active.issubset(session['end_year_ready']):
         return None
     session['advancing_year'] = True

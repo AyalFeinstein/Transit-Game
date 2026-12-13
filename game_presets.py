@@ -16,6 +16,26 @@ TRAIN_MAINTENANCE_FREE_YEARS = 4
 TRAIN_MAINTENANCE_FIRST_CHANCE = 0.02
 TRAIN_MAINTENANCE_CHANCE_PER_YEAR = 0.01
 TRAIN_MAINTENANCE_MAX_CHANCE = 0.30
+# Old trains (13 December 2026): from OLD_TRAIN_WEAR_START_AGE a train wears out, its wear rising
+# evenly from 0 to 1 at OLD_TRAIN_WEAR_FULL_AGE and on past it (to at most OLD_TRAIN_MAX_WEAR).
+# A worn train
+#  - needs the workshop more often: wear x OLD_TRAIN_EXTRA_WORKSHOP_CHANCE more (the extra at most
+#    that much);
+#  - costs a repair bill on each workshop trip: wear^2 x OLD_TRAIN_REPAIR_FARES_SHARE of a year's
+#    fares per train on its line, plus wear x OLD_TRAIN_REPAIR_BASE (1830 dollars, inflated);
+#  - is sued each year by the rail safety agency with chance wear (at most 1), for wear^2 x
+#    OLD_TRAIN_SUIT_FARES_SHARE of those fares plus wear x OLD_TRAIN_SUIT_BASE (inflated).
+# So a train runs at a profit until about 70 years old and at 100 loses about three times what
+# it takes in fares.
+OLD_TRAIN_WEAR_START_AGE = 40
+OLD_TRAIN_WEAR_FULL_AGE = 100
+OLD_TRAIN_MAX_WEAR = 2.0
+OLD_TRAIN_EXTRA_WORKSHOP_CHANCE = 0.60
+OLD_TRAIN_REPAIR_FARES_SHARE = 1.0
+OLD_TRAIN_REPAIR_BASE = 1000
+OLD_TRAIN_SUIT_FARES_SHARE = 2.0
+OLD_TRAIN_SUIT_BASE = 3000
+OLD_TRAIN_SAFETY_AGENCY = "Rail Safety Board"
 MARKETPLACE_YEARS_VISIBLE = 40
 # Base fee to buy an unowned line; fee increases over time via marketplace inflation
 UNOWNED_LINE_BASE_FEE = 500

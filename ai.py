@@ -3096,6 +3096,17 @@ def _run_ai_turn(ops, player, progress_callback=None, deadline_sec=None, *, _str
         if rescued:
             money = ops.get_player_money(player)
 
+    # Worn-out old trains (repairs, safety suits) are replaced while that still pays.
+    if not _turn_time_exceeded() and game_map is not None:
+        try:
+            retired = _ai_retire_worn_out_trains(ops, player, game_map)
+        except Exception:
+            retired = []
+        for entry in retired:
+            _do_action('retire_old_train', entry)
+        if retired:
+            money = ops.get_player_money(player)
+
     # Low-cash guard: liquidate idle trainsets before bankruptcy threshold is hit.
     if money < _inf(5000) and not _turn_time_exceeded() and hasattr(ops, 'sell_trainset_for_half_price'):
         for ts in list(ops.get_unassigned_trainsets(player) or [])[:2]:
@@ -3649,7 +3660,7 @@ def _run_ai_turn(ops, player, progress_callback=None, deadline_sec=None, *, _str
     })
     _PASSIVE_ONLY_ACTIONS = frozenset({
         'set_fares', 'set_schedule', 'fire_workers', 'sell_trainset', 'sell_locomotive',
-        'sell_railcar', 'adjust_worker_salary', 'file_lawsuit', 'rescue_losing_line',
+        'sell_railcar', 'adjust_worker_salary', 'file_lawsuit', 'rescue_losing_line', 'retire_old_train',
     })
 
     def _try_force_core_network_expansion() -> bool:
@@ -5699,6 +5710,66 @@ def _ai_buy_vehicle_sale(ops, player, sale, budget_share: float = 0.5) -> bool:
             except Exception:
                 return False
     return True
+
+
+AI_RETIRE_TRAIN_WEAR = 0.5        # an AI replaces a train this worn (70 years old: see game_presets)
+AI_RETIRE_TRAIN_FORCE_WEAR = 0.8  # and sells one this worn even with no replacement (it loses money)
+AI_RETIRE_TRAINS_PER_TURN = 2
+
+
+def _ai_retire_worn_out_trains(ops, player, game_map) -> list:
+    """Sell the company's most worn-out trains (from AI_RETIRE_TRAIN_WEAR), each after putting a
+    replacement on its line; a line's last train only goes without one when it is worn past
+    AI_RETIRE_TRAIN_FORCE_WEAR. At most AI_RETIRE_TRAINS_PER_TURN a turn. Returns the sales."""
+    if not hasattr(ops, 'old_train_wear'):
+        return []
+    year = ops.get_year()
+    lines = game_map.get_lines_by_name() or {}
+    worn = sorted(
+        ((ops.old_train_wear(ts, year), ts) for ts in list(getattr(player, 'trainsets', None) or [])),
+        key=lambda item: -item[0],
+    )
+    out = []
+    for wear, ts in worn:
+        if wear < AI_RETIRE_TRAIN_WEAR or len(out) >= AI_RETIRE_TRAINS_PER_TURN or _ai_turn_time_low(ops, 20.0):
+            break
+        line_name = ts.get_line_assignment() if hasattr(ts, 'get_line_assignment') else None
+        line = lines.get(line_name) if line_name else None
+        if line is not None:
+            others = [v for v in (getattr(line, 'vehicles', None) or []) if v is not ts]
+            replaced = False
+            # The replacement joins the line first: a younger spare train, else one bought.
+            spares = [v for v in (ops.get_unassigned_trainsets(player) or [])
+                      if v is not ts and ops.old_train_wear(v, year) < AI_RETIRE_TRAIN_WEAR
+                      and not ops.trainset_in_maintenance(v)]
+            for spare in spares:
+                try:
+                    r = ops.submit_move(player, 'assign_trainset', trainset=spare, line_name=line_name)
+                except Exception:
+                    continue
+                if not (isinstance(r, dict) and r.get('success') is False) and spare in (line.vehicles or []):
+                    replaced = True
+                    break
+            if not replaced:
+                try:
+                    count = len(others)
+                    for sale in _ai_vehicle_offers(ops, player, line, _ai_line_vehicle_class(line_name, line)):
+                        if not _ai_buy_vehicle_sale(ops, player, sale):
+                            continue
+                        _ai_try_assign_first_trainset_to_line(ops, player, game_map, line_name)
+                        break
+                    replaced = len([v for v in (line.vehicles or []) if v is not ts]) > count
+                except Exception:
+                    replaced = False
+            if not replaced and not others and wear < AI_RETIRE_TRAIN_FORCE_WEAR:
+                continue
+        try:
+            result = ops.submit_move(player, 'sell_trainset', trainset=ts)
+        except Exception:
+            continue
+        if isinstance(result, dict) and result.get('success', True) is not False:
+            out.append(dict(result, age=ops.train_age(ts, year), line=line_name))
+    return out
 
 
 def _ai_put_vehicle_on_line(ops, player, game_map, line_name: str, line) -> bool:

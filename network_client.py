@@ -107,6 +107,7 @@ class NetworkClient(QObject):
         import uuid
         self.client_run = uuid.uuid4().hex
         self.unanswered_actions: dict = {}   # seq -> (action_type, action_data)
+        self.last_state_version = 0   # (the newest server state received: older ones are ignored)
         self._resend_due = False   # (back in the game: the unanswered actions go before new ones)
         self._resend_lock = threading.Lock()
         
@@ -202,6 +203,7 @@ class NetworkClient(QObject):
                 return
             
             print(f"Game state received: {len(game_state.get('game_data', ''))} chars of game_data")
+            self.last_state_version = game_state.get('state_version') or 0
             self.game_created.emit(data)
             if self.unanswered_actions:
                 self._resend_due = True
@@ -210,6 +212,10 @@ class NetworkClient(QObject):
         
         @self.sio.on('game_state')
         def on_game_state(data):
+            if self._older_than_received((data or {}).get('game_state')):
+                # Sent before a state already received (it still answers an action).
+                self.note_action_answered((data or {}).get('action_result') or {})
+                return
             self.game_state_received.emit(data)
         
         @self.sio.on('player_joined')
@@ -239,6 +245,7 @@ class NetworkClient(QObject):
         
         @self.sio.on('year_advanced')
         def on_year_advanced(data):
+            self._older_than_received((data or {}).get('game_state'))   # (never skipped)
             self.year_advanced.emit(data)
         
         @self.sio.on('end_year_status')
@@ -333,6 +340,16 @@ class NetworkClient(QObject):
                 print(f"Could not send action {seq} again: {e}")
                 self._resend_due = True   # (tried again with the next action or reconnect)
                 return
+
+    def _older_than_received(self, game_state) -> bool:
+        """True for a server state older than one already received; otherwise notes it as the newest."""
+        version = game_state.get('state_version') if isinstance(game_state, dict) else None
+        if not isinstance(version, int):
+            return False
+        if version < self.last_state_version:
+            return True
+        self.last_state_version = version
+        return False
 
     def note_action_answered(self, action_result: dict) -> None:
         """The server answered one of this client's actions: no longer waiting for it, nor (for
