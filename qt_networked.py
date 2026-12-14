@@ -3353,6 +3353,7 @@ class MainWindow(QMainWindow):
         min_pop_row.addWidget(QLabel("AI minimum endpoint population:"))
         ai_min_pop_spin = QSpinBox()
         ai_min_pop_spin.setRange(0, 10000)
+        ai_min_pop_spin.setGroupSeparatorShown(True)  # population shows with commas
         ai_min_pop_spin.setValue(int(current.get('ai_min_population', 100)))
         min_pop_row.addWidget(ai_min_pop_spin)
         min_pop_row.addStretch()

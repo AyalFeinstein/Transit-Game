@@ -992,7 +992,7 @@ def build_osm_map_html(
             var gridX = best.grid_x !== undefined ? best.grid_x : 'N/A';
             var gridY = best.grid_y !== undefined ? best.grid_y : 'N/A';
             L.popup().setLatLng([best.lat, best.lon])
-                .setContent('Population: ' + (best.pop || 0) + '<br/>Coordinates: (' + gridX + ', ' + gridY + ')')
+                .setContent('Population: ' + Math.round(best.pop || 0).toLocaleString('en-US') + '<br/>Coordinates: (' + gridX + ', ' + gridY + ')')
                 .openOn(mapInstance);
         }}
         mapInstance.on('click', showPopulationAtClick);
@@ -1343,7 +1343,7 @@ def build_osm_map_html(
                     marker._specialLoc = loc;
                     window._specialMarkers.push(marker);
                     marker.bindPopup('<div><b>' + escapeSpecialHtml(loc.symbol + ' ' + loc.name) + '</b><br>' +
-                        escapeSpecialHtml(loc.kind) + '<br>People: ' + (loc.pop || 0).toLocaleString() + '</div>');
+                        escapeSpecialHtml(loc.kind) + '<br>People: ' + Math.round(loc.pop || 0).toLocaleString('en-US') + '</div>');
                     marker.addTo(mapInstance);
                     layers.push(marker);
                 }});
