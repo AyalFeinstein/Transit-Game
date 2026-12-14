@@ -8199,7 +8199,7 @@ def _try_build_ferry_line(ops, player, game_map, spendable: int, current_year: i
         elev = ['water'] * max(1, len(points) - 1)
         cost_info = {'cost': cost, 'length': total_length, 'points_count': len(points), 'elevation_levels': elev}
         line_name = _generate_ai_line_name(
-            player, rng, ops=ops, route_points=points, current_year=current_year,
+            player, rng, ops=ops, route_points=points, current_year=current_year, kind='ferry',
         )
         try:
             if hasattr(ops, "_validate_ferry_route"):
@@ -8849,6 +8849,54 @@ def _geo_corridor_line_name(
     return _ai_pick_unused_line_name(_ai_line_name_alternatives(s, is_ferry=False), taken, None)
 
 
+_AI_LIGHT_RAIL_COLORS = (
+    "Green", "Blue", "Red", "Orange", "Purple", "Yellow", "Silver", "Gold", "Teal", "Crimson",
+    "Brown", "Pink", "Copper", "Indigo", "Jade", "Amber", "Scarlet", "Violet", "Emerald", "Navy",
+)
+
+
+def _ai_specialty_line_name(player, kind, ops, taken: set, used_bases: set) -> Optional[str]:
+    """A line name in the style of the company's specialty, or None to name it after places:
+    in-city rail by letter ("A Line") or number ("1 Line"), one style per company; light rail by
+    colour ("Green Line"); buses by number ("Bus 12", express "X12"; horse cars on rails before
+    buses exist "Route 12"). Commuter rail and ferries are named after places."""
+    from ai_specialties import ALL_BUS, CITY_RAIL, EXPRESS_BUS, LIGHT_RAIL, LOCAL_BUS
+    spec = _AI_TURN_SPECIALTY
+    if kind == 'ferry' or spec is None:
+        return None
+
+    def free(name):
+        return name not in taken and _line_name_base_key(name) not in used_bases
+
+    if spec == CITY_RAIL and kind != 'bus':
+        seed = (_get_game_seed(ops) ^ (int(getattr(player, 'player_id', 0) or 0) * 7919)) & 0xFFFFFFFF
+        if seed % 2 == 0:
+            for k in range(26 * 3):
+                letter = chr(ord('A') + k % 26) * (k // 26 + 1)
+                if free(f"{letter} Line"):
+                    return f"{letter} Line"
+        for n in range(1, 400):
+            if free(f"{n} Line"):
+                return f"{n} Line"
+        return None
+    if spec == LIGHT_RAIL and kind != 'bus':
+        for round_no in range(1, 20):
+            for colour in _AI_LIGHT_RAIL_COLORS:
+                name = f"{colour} Line" if round_no == 1 else f"{colour} Line {round_no}"
+                if free(name):
+                    return name
+        return None
+    if spec in (LOCAL_BUS, ALL_BUS, EXPRESS_BUS):
+        if kind == 'bus':
+            prefix = "X" if spec == EXPRESS_BUS else "Bus "
+        else:
+            prefix = "Route "  # horse cars on rails before there are buses
+        for n in range(1, 1000):
+            if free(f"{prefix}{n}"):
+                return f"{prefix}{n}"
+    return None
+
+
 def _generate_ai_line_name(
     player,
     rng: random.Random,
@@ -8856,6 +8904,7 @@ def _generate_ai_line_name(
     ops=None,
     route_points: list = None,
     current_year: int = None,
+    kind: Optional[str] = None,
 ) -> str:
     """Generate a display-friendly line name for AI. Uses preset default names when available, else one naming scheme per player.
     Names must be unique across the game (existing lines + build queue) so multiple AIs can build in the same turn.
@@ -8868,6 +8917,17 @@ def _generate_ai_line_name(
     used_bases = {_line_name_base_key(n) for n in taken}
     for n in existing:
         used_bases.add(_line_name_base_key(n))
+    # Lines are named in the style of the company's specialty (kind: 'bus', 'ferry' or None).
+    if kind is None and _AI_TURN_SPECIALTY is not None and ops is not None:
+        from ai_specialties import build_mode
+        try:
+            mode = build_mode(_AI_TURN_SPECIALTY, bool(ops.bus_lines_available(current_year or ops.get_year())))
+        except Exception:
+            mode = None
+        kind = 'bus' if mode == 'bus' else ('ferry' if mode == 'ferry' else None)
+    styled = _ai_specialty_line_name(player, kind, ops, taken, used_bases)
+    if styled:
+        return styled
     pid = int(getattr(player, "player_id", 0) or 0)
     preset_name = None
     game_map = ops.get_map() if ops and hasattr(ops, "get_map") else None
@@ -10428,6 +10488,7 @@ def _try_build_osm_line_from_population_pairs(
             continue
         line_name = _generate_ai_line_name(
             player, rng, ops=ops, route_points=road_points, current_year=current_year,
+            kind='bus' if use_bus else 'rail',
         )
         if preset_name and _ai_route_has_water_crossing(road_points, game_map, preset_name):
             chunks = _ai_split_route_at_water_boundaries(

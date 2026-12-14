@@ -343,6 +343,7 @@ You can build several kinds of lines depending on the map preset. Each mode has 
 - Rider counts are shown as simulated, with no extra scaling
 
 ### AI construction
+- AI lines are named in the style of the company's specialty: in-city rail by letter ("A Line") or number ("1 Line"), light rail by colour ("Green Line"), buses by number ("Bus 12"; express buses "X12"; horse cars on rails before buses "Route 12"); commuter rail and ferries are named after the places they serve
 - AI companies work toward **permanent tax cuts**: their idle lawyers draft the permanent property tax reduction (all idle lawyers on it, for better odds) and submit it when ready, and they lobby for it more often, until they have it
 - Every AI company keeps a few **lawyers** to fight lawsuits once it makes money, whatever its focus: **1** from its 5th year, **2** from its 20th (lobbying-focused companies keep up to 3)
 - An AI company that is **losing money** skips lobbying and marketplace shopping (except vehicles its lines need) so its cash goes into building lines, and lets go of idle workers: lawyers not drafting laws, engineers without a train and maintenance workers not assigned to a line
@@ -425,6 +426,7 @@ These exist in the game and settings but are not spelled out in the core section
 - **Preset-specific timeline events** (e.g. NYC history) in addition to the global events in this document
 - **Edit mode** (remove population points) and session-scoped deleted-point memory in networked play
 - **Networked play**: the server plays the AI companies **as each year begins**, while the people play (as in a game on one computer); each AI's moves reach every player as it makes them (the map, the AI Watch tab and a message when an AI has finished its turn), and End Year waits for any AI still playing. If you leave or lose your connection, reconnecting to the same server from the same computer puts you back in charge of your own company (the game keeps your seat while you are away, and the year can end without you)
+- **Server commands** (networked games): the player who started the game can type these in the chat: **/help** (the list), **/players** (each company, its money and lines, and who is connected), **/save**, **/load [save name]** (no name lists the saves), **/endyear** (end the year now without waiting for everyone), **/kick [player]** (disconnect a player; their company stays theirs to rejoin), **/changenumais [num]** (add AI companies, each with the average money of those playing, or retire the newest ones, whose lines go to the marketplace, until that many AIs play), **/addhuman [name]** (add a company, with the average money of those playing, for a new player to join from the lobby) and **/chat [player] [message]** or **/chat [message]**
 - **Government funding** (1970+) and **law drafting** interactions with the chamber (see Lobbying / Government)
 
 ## Strategies and tips
