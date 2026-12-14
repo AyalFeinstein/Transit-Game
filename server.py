@@ -516,6 +516,7 @@ async def _end_year_if_everyone_ready(session_id: str):
         session['advancing_year'] = False
     if result['success']:
         session['end_year_ready'] = set()
+        await _autosave_session(session_id)
         shown_live = session.pop('year_ai_actions', [])
         failures_live = session.pop('year_ai_failures', [])
         state = await session_state(session, result.pop('year_end_result', None))
@@ -536,6 +537,36 @@ async def _end_year_if_everyone_ready(session_id: str):
         if waiting_sid in session['players']:
             await _send_game_created(waiting_sid, session_id, rejoined=True)
     return result
+
+
+def _autosave_path(session_id: str, year: int) -> str:
+    import os
+    return os.path.join(_savegames_dir(), f"server_autosave_{session_id[:8]}_{int(year)}.pkl")
+
+
+def _write_autosave(session: dict, path: str) -> None:
+    import pickle
+    ui = session['ui']
+    with _session_lock(session):
+        game = ui.get_game_for_save() if hasattr(ui, 'get_game_for_save') else session['game']
+        with open(path, 'wb') as f:
+            pickle.dump({'game': game, 'current_player_index': 0}, f)
+
+
+async def _autosave_session(session_id: str) -> None:
+    """Save the game after every year end (savegames/server_autosave_<game>_<year>.pkl, loadable
+    with /load) and note it in the server log."""
+    import asyncio
+    session = game_sessions.get(session_id)
+    if session is None:
+        return
+    year = session['game'].get_year()
+    path = _autosave_path(session_id, year)
+    try:
+        await asyncio.to_thread(_write_autosave, session, path)
+        print(f"Autosaved game {session_id} ({year}) to {path}")
+    except Exception as e:
+        print(f"Autosave of game {session_id} ({year}) failed: {e}")
 
 
 # Operations calls that address the shared build queue by index (first args).
