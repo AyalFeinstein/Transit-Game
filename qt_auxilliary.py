@@ -792,6 +792,8 @@ def build_osm_map_html(
         .special-location {{ background: none; border: none; }}
         /* Map key: layers switched off */
         #map.hide-stations .station-marker {{ display: none !important; }}
+        #map.hide-station-names .station-name-tag {{ display: none !important; }}
+        #map.hide-line-names .leaflet-lineLabels-pane {{ display: none !important; }}
         .station-marker.key-hidden {{ display: none !important; }}
         #map.hide-special .special-location {{ display: none !important; }}
         .map-key {{
@@ -1237,7 +1239,7 @@ def build_osm_map_html(
                 var markerHtml = '<div style="display:inline-block;vertical-align:middle;position:relative;white-space:nowrap;">' + mergeRing +
                     '<div class="station-dot" style="display:inline-block;vertical-align:middle;background-color:' + color + ';width:' + dotSize + 'px;height:' + dotSize +
                     'px;border-radius:50%;border:' + border + 'px solid ' + STATION_OUTLINE + ';box-sizing:border-box;box-shadow:0 0 0 1px rgba(255,255,255,0.8);"></div>' +
-                    (showLabel ? '<span style="' + labelStyle + '"> ' + ((station.name || '').replace(/</g, '&lt;')) + mergeBadge + '</span>' : '') + '</div>';
+                    (showLabel ? '<span class="station-name-tag" style="' + labelStyle + '"> ' + ((station.name || '').replace(/</g, '&lt;')) + mergeBadge + '</span>' : '') + '</div>';
                 return L.divIcon({{
                     className: 'station-marker' + (isMerged ? ' station-marker-merged' : '') +
                         (stationLinesAllHidden(station) ? ' key-hidden' : ''),
@@ -1351,7 +1353,7 @@ def build_osm_map_html(
             }}
             var specialLocationsData = {special_locations_json};
             window._mapSpecialStore = window._diffMapLayers({{}}, specialLocationsData, renderSpecialLocationsOntoMap);
-            // Map key: switch stations, population points, special locations and each company's
+            // Map key: switch stations, station and line name tags, population points, special locations and each company's
             // lines off for a while (just the view; the settings last until the map reloads).
             window.mapHiddenOwners = window.mapHiddenOwners || {{}};
             window.mapPlayerNames = {player_names_json};
@@ -1359,6 +1361,10 @@ def build_osm_map_html(
                 var el = document.getElementById('map');
                 if (kind === 'stations') {{
                     el.classList.toggle('hide-stations', !visible);
+                }} else if (kind === 'line-names') {{
+                    el.classList.toggle('hide-line-names', !visible);
+                }} else if (kind === 'station-names') {{
+                    el.classList.toggle('hide-station-names', !visible);
                 }} else if (kind === 'special') {{
                     el.classList.toggle('hide-special', !visible);
                     window.mapHideSpecial = !visible;
@@ -1408,6 +1414,8 @@ def build_osm_map_html(
                             (swatch ? '<span class="swatch" style="background:' + swatch + '"></span>' : '') + label + '</label>';
                     }}
                     html += row('stations', 'Stations', !el.classList.contains('hide-stations'));
+                    html += row('station-names', 'Station name tags', !el.classList.contains('hide-station-names'));
+                    html += row('line-names', 'Line name tags', !el.classList.contains('hide-line-names'));
                     var popVisible = !(window._populationRenderer && window._populationRenderer._container &&
                         window._populationRenderer._container.style.display === 'none');
                     html += row('population', 'Population points', popVisible);
