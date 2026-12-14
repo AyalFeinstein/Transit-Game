@@ -63,6 +63,38 @@ def serialize_game_state(game: Game, ui: Operations = None, year_end_result: dic
     }
 
 
+def _session_lock(session: dict):
+    """The game's lock: the AIs play in a worker thread while players' moves arrive, so moves,
+    the year end and copying the state for the clients take turns on the game."""
+    import threading
+    lock = session.get('lock')
+    if lock is None:
+        lock = session['lock'] = threading.RLock()
+        # Every move (moves.submit_move) takes it, the AIs' too.
+        session['ui'].__dict__['_move_lock'] = lock
+    return lock
+
+
+def _serialized_state(session: dict, year_end_result: dict = None) -> dict:
+    """serialize_game_state for a session, under its lock (call off the event loop)."""
+    import time
+    with _session_lock(session):
+        for attempt in range(5):
+            try:
+                return serialize_game_state(session['game'], session['ui'], year_end_result)
+            except RuntimeError:
+                # (An AI planning its next move may touch its own notes while they are copied.)
+                if attempt == 4:
+                    raise
+                time.sleep(0.05)
+
+
+async def session_state(session: dict, year_end_result: dict = None) -> dict:
+    """The session's game state message, made in a worker thread so the server keeps answering."""
+    import asyncio
+    return await asyncio.to_thread(_serialized_state, session, year_end_result)
+
+
 def _operations_init_parameters() -> frozenset:
     import inspect
     params = inspect.signature(Operations.__init__).parameters
@@ -108,7 +140,7 @@ async def start_session(creator_sid: str, player_names: list, operations_kwargs:
         'end_year_ready': set(),
         'creator_sid': creator_sid,
     }
-    state = serialize_game_state(game, ui)
+    state = await session_state(game_sessions[session_id])
     names = game_sessions[session_id]['player_names']
     all_players = [{'player_id': pid, 'player_name': names[pid], 'connected': True} for pid in players.values()]
     for client_sid, player_id in players.items():
@@ -122,6 +154,7 @@ async def start_session(creator_sid: str, player_names: list, operations_kwargs:
         }, room=client_sid)
     print(f"Game {session_id} started: {len(players)} connected player(s), "
           f"{len(names) - len(seats)} AI, map {operations_kwargs.get('map_preset_name') or 'default'}")
+    start_ai_in_year_turns(session_id)
     return session_id
 
 
@@ -146,7 +179,7 @@ async def _send_game_created(sid: str, session_id: str, rejoined: bool = False) 
         'session_id': session_id,
         'player_id': player_id,
         'player_name': session['player_names'][player_id],
-        'game_state': serialize_game_state(session['game'], session['ui']),
+        'game_state': await session_state(session),
         'all_players': _connected_players_info(session),
         'rejoined': rejoined,
     }, room=sid)
@@ -320,7 +353,7 @@ async def get_game_state(sid, data):
             return  # everyone gets the new state (year_advanced) when the year end finishes
 
         await sio.emit('game_state', {
-            'game_state': serialize_game_state(game, session['ui'])
+            'game_state': await session_state(session)
         }, room=sid)
         
     except Exception as e:
@@ -350,6 +383,7 @@ async def player_action(sid, data):
         game = session['game']
         ui = session['ui']
         player = game.get_players()[player_id]
+        state = None   # the state after the action (an Operations call makes it with the call)
         # A client sends an unanswered action again after a reconnect: each (client, run, number)
         # is carried out once (the copy is answered with the current state).
         seq, run = data.get('client_seq'), data.get('client_run')
@@ -379,8 +413,12 @@ async def player_action(sid, data):
             result = {'success': False, 'message': 'The year is ending; please wait for the next year.'}
 
         elif action_type == 'operations_call':
-            # action_data: network_rpc.encode_operations_call(...) - any game-changing Operations call
-            result = handle_operations_call(ui, player, action_data)
+            # action_data: network_rpc.encode_operations_call(...) - any game-changing Operations call.
+            # Run in a worker thread under the game's lock (the AIs may be playing); one action at a
+            # time, in the order they arrived.
+            import asyncio
+            async with _action_order(session):
+                result, state = await asyncio.to_thread(_operations_call_and_state, session, player, action_data)
 
         elif action_type == 'end_year':
             # The year ends once every connected, living human is ready (the server runs the AIs).
@@ -427,8 +465,10 @@ async def player_action(sid, data):
         
         # Everyone gets the new state after every action (even a failed one: the state is still
         # the latest); the acting client is also told about a failure.
+        if state is None:
+            state = await session_state(session)
         await sio.emit('game_state', {
-            'game_state': serialize_game_state(game, session['ui']),
+            'game_state': state,
             'action_result': result,
         }, room=session_id)
         if not result.get('success'):
@@ -462,19 +502,35 @@ async def _end_year_if_everyone_ready(session_id: str):
         return None
     session['advancing_year'] = True
     try:
-        result = await handle_advance_year(ui, game)
+        # The AIs finish this year's turns first (they started when the year began).
+        ai_task = session.get('ai_task')
+        if ai_task is not None and not ai_task.done():
+            await sio.emit('chat_message', {'message': 'Server: waiting for the AI companies to finish their turns...',
+                                            'sender': 'Server'}, room=session_id)
+            try:
+                await ai_task
+            except Exception as e:
+                print(f"AI turns failed: {e}")
+        result = await handle_advance_year(ui, game, _session_lock(session))
     finally:
         session['advancing_year'] = False
     if result['success']:
         session['end_year_ready'] = set()
+        shown_live = session.pop('year_ai_actions', [])
+        failures_live = session.pop('year_ai_failures', [])
+        state = await session_state(session, result.pop('year_end_result', None))
         await sio.emit('year_advanced', {
             'new_year': game.get_year(),
             'message': result.get('message', 'Year advanced'),
             # Full game state, with the year-end summary each client shows (finances, events...)
-            'game_state': serialize_game_state(game, ui, result.pop('year_end_result', None)),
-            'ai_actions': result.get('ai_actions', []),
-            'ai_failures': result.get('ai_failures', []),
+            'game_state': state,
+            # The whole year's AI moves: the ones shown as they happened, then the year end's.
+            'ai_actions': shown_live + result.get('ai_actions', []),
+            'ai_actions_shown_live': len(shown_live),
+            'ai_failures': failures_live + result.get('ai_failures', []),
+            'ai_failures_shown_live': len(failures_live),
         }, room=session_id)
+        start_ai_in_year_turns(session_id)
     # Players who (re)joined during the year end get the game now.
     for waiting_sid in list(session.pop('awaiting_game', set())):
         if waiting_sid in session['players']:
@@ -526,11 +582,113 @@ def handle_operations_call(ui, player, action_data):
     return {'success': True, 'method': method}
 
 
-async def handle_advance_year(ui, game):
+async def handle_advance_year(ui, game, lock=None):
     """Run the AI turns and the year end in a worker thread, so the server keeps answering
     clients (a long End Year must not time out their connections)."""
     import asyncio
-    return await asyncio.to_thread(advance_year_now, ui, game)
+    import contextlib
+
+    def run():
+        with lock or contextlib.nullcontext():
+            return advance_year_now(ui, game)
+    return await asyncio.to_thread(run)
+
+
+def _action_order(session: dict):
+    """Players' actions run one at a time in the order they arrived (asyncio.Lock is first come,
+    first served)."""
+    import asyncio
+    order = session.get('action_order')
+    if order is None:
+        order = session['action_order'] = asyncio.Lock()
+    return order
+
+
+def _operations_call_and_state(session: dict, player, action_data) -> tuple:
+    """A player's Operations call and the state just after it, under the game's lock."""
+    with _session_lock(session):
+        result = handle_operations_call(session['ui'], player, action_data)
+        return result, _serialized_state(session)
+
+
+# How often (seconds) the clients get the state while an AI is still playing its turn.
+AI_LIVE_STATE_INTERVAL_SEC = 4.0
+
+
+def start_ai_in_year_turns(session_id: str):
+    """Start the AIs' turns for the session's current year: they play while the people do (as in
+    a game on one computer), each AI's moves going to every client as they are made. The year end
+    waits for them (session['ai_task'])."""
+    import asyncio
+    session = game_sessions.get(session_id)
+    if session is None or session['ui'].is_game_over():
+        return None
+    if not session['ui'].get_ai_players_needing_in_year_turn():
+        return None
+    loop = asyncio.get_running_loop()
+    task = loop.create_task(asyncio.to_thread(_play_ai_in_year_turns, session_id, loop))
+    session['ai_task'] = task
+    return task
+
+
+def _play_ai_in_year_turns(session_id: str, loop) -> None:
+    """(Worker thread) Each AI that has not played this year plays its turn; its moves take the
+    game's lock one at a time (moves.submit_move), so people's moves go in between."""
+    import asyncio
+    import time
+    from ai import run_pending_ai_in_year_turns, AI_TURN_TIME_BUDGET_SEC
+    session = game_sessions.get(session_id)
+    if session is None:
+        return
+    ui = session['ui']
+    _session_lock(session)
+    year = ui.get_year()
+    actions_log = session.setdefault('year_ai_actions', [])
+    failures_log = session.setdefault('year_ai_failures', [])
+
+    def broadcast(actions, failures, ai_done=None):
+        if loop.is_closed():
+            return
+        payload = {'game_state': _serialized_state(session), 'ai_actions': actions,
+                   'ai_failures': failures, 'ai_year': year}
+        if ai_done is not None:
+            payload['ai_turn_done'] = ai_done
+        if loop.is_closed():
+            return  # (the server is shutting down)
+        try:
+            asyncio.run_coroutine_threadsafe(sio.emit('game_state', payload, room=session_id), loop).result(timeout=60)
+        except Exception as e:
+            print(f"Could not send the AI moves: {e}")
+
+    for player in list(ui.get_ai_players_needing_in_year_turn()):
+        if game_sessions.get(session_id) is not session or ui.get_year() != year or ui.is_game_over():
+            return
+        name = player.get_name()
+        unsent = []
+        last_sent = [time.monotonic()]
+
+        def on_progress(ai_name, description):
+            entry = (str(ai_name), str(description))
+            unsent.append(entry)
+            actions_log.append(entry)
+            if time.monotonic() - last_sent[0] >= AI_LIVE_STATE_INTERVAL_SEC:
+                broadcast(list(unsent), [])
+                unsent.clear()
+                last_sent[0] = time.monotonic()
+        try:
+            _results, failures = run_pending_ai_in_year_turns(
+                ui, players=[player], deadline_sec=AI_TURN_TIME_BUDGET_SEC, progress_callback=on_progress)
+        except Exception as e:
+            import traceback
+            traceback.print_exc()
+            failures = [(name, str(e))]
+            ui.mark_ai_in_year_turn_completed(player)
+        failures = [(str(n), str(r)) for n, r in failures]
+        failures_log.extend(failures)
+        for n, r in failures:
+            print(f"AI problem ({n}): {r}")
+        print(f"{name} played {year}: {int(getattr(player, '_ai_in_year_action_count', 0) or 0)} action(s)")
+        broadcast(list(unsent), failures, ai_done=name)
 
 
 def advance_year_now(ui, game):

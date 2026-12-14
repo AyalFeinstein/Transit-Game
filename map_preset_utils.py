@@ -1025,3 +1025,73 @@ def ai_ferry_segment_candidates(preset_name: str, bounds: dict, game_map, max_po
         if len(out) >= max(1, int(max_points)):
             return out
     return out
+
+
+def _band_shares(bands, cells, latlon_of):
+    """{band index: (share, cells)} spreading each latitude band's share (bands: ((upper lat,
+    share), ...)) over its cells; a band with no cells gives its share to the nearest band that
+    has some (the map moves people off water to the nearest land the same way)."""
+    by_band = {}
+    for cell in cells:
+        lat = latlon_of[cell][0]
+        index = next((i for i, (upper, _) in enumerate(bands) if lat < upper), len(bands) - 1)
+        by_band.setdefault(index, []).append(cell)
+    if not by_band:
+        return {}
+    shares = {i: 0.0 for i in by_band}
+    for i, (_, share) in enumerate(bands):
+        nearest = min(by_band, key=lambda j: (abs(j - i), -j))
+        shares[nearest] += share
+    used = sum(shares.values()) or 1.0
+    return {i: (shares[i] / used, band_cells) for i, band_cells in by_band.items()}
+
+
+def weight_population_by_census_and_workplaces(population: dict, latlon_of: dict, areas: list,
+                                               census_total: float, eligible=None) -> dict:
+    """Starting population from census counts, with workplaces counted.
+
+    ``population`` {cell: raw value} gives the shape of each area (where in it people are);
+    ``latlon_of`` {cell: (lat, lon)}; ``areas`` dicts with ``areas`` (lat/lon boxes) or
+    ``contains`` (callable(lat, lon) -> bool), ``residents`` (census count), and optionally
+    ``eligible`` (the cells it may hold, instead of the call's ``eligible``), ``resident_bands`` and ``workplace_bands``
+    (((upper lat, share), ...) spreading the area's residents or jobs by latitude, evenly over each
+    band's cells) and ``workplace_weight`` (the part of the area's people spread like its
+    workplaces: a cell's people stand for trips from homes and to jobs). A cell belongs to the first
+    area that holds it (only cells in ``eligible`` when given); every other cell is the rest of
+    the map, with the residents the areas do not account for. Each area adds up to its census
+    count and the whole to ``census_total``.
+    """
+    cells = [c for c, v in population.items() if v and v > 0 and c in latlon_of]
+    groups, claimed = [], set()
+    for area in areas:
+        allowed = area.get('eligible', eligible)
+        contains = area.get('contains') or (lambda lat, lon, boxes=area.get('areas', ()): any(
+            b['min_lat'] <= lat <= b['max_lat'] and b['min_lon'] <= lon <= b['max_lon'] for b in boxes))
+        inside = [c for c in cells if c not in claimed and (allowed is None or c in allowed)
+                  and contains(*latlon_of[c])]
+        claimed.update(inside)
+        if inside:
+            groups.append((area, inside))
+    rest = [c for c in cells if c not in claimed]
+    if rest:
+        groups.append(({'residents': max(0.0, census_total - sum(a['residents'] for a, _ in groups))}, rest))
+    result = {}
+    for area, inside in groups:
+        jobs = float(area.get('workplace_weight', 0.0))
+        for part, bands_key in ((1.0 - jobs, 'resident_bands'), (jobs, 'workplace_bands')):
+            if part <= 0:
+                continue
+            amount = area['residents'] * part
+            bands = area.get(bands_key) or area.get('resident_bands')
+            parts = (_band_shares(bands, inside, latlon_of).values() if bands else [(1.0, inside)])
+            for share, part_cells in parts:
+                # (Within a band evenly: the band says where the people were; elsewhere the
+                # old values give the shape.)
+                weights = {c: (1.0 if bands else population[c]) for c in part_cells}
+                raw = sum(weights.values()) or 1.0
+                for c in part_cells:
+                    result[c] = result.get(c, 0.0) + amount * share * weights[c] / raw
+    out = dict(population)
+    for c, value in result.items():
+        out[c] = max(1, int(round(value)))
+    return out

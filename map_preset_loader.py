@@ -1214,6 +1214,49 @@ def apply_preset_workplace_density(preset_name: str, population: dict, width: in
     return population
 
 
+def apply_preset_start_population_shares(preset_name: str, population: dict, width: int, height: int) -> dict:
+    """Give areas their census share of the starting population.
+
+    A preset may define ``START_POPULATION_SHARES``: dicts with ``areas`` (lat/lon boxes with
+    ``min_lat``, ``max_lat``, ``min_lon``, ``max_lon``) and ``residents`` (the area's census count
+    for the map's base year). The area's inhabited cells are scaled so it holds ``residents`` over
+    the map's starting census total of the people, and the rest of the map the remainder: the
+    total stays the same (the map's load-time fills and moves no longer change its share).
+    """
+    preset = load_map_preset(preset_name) if preset_name else None
+    shares = getattr(preset, 'START_POPULATION_SHARES', None) if preset is not None else None
+    if not shares or not population:
+        return population
+    bounds = get_map_bounds(preset_name) or {}
+    if not all(k in bounds for k in ('min_lat', 'max_lat', 'min_lon', 'max_lon')):
+        return population
+    settings = get_preset_population_settings(preset_name) or {}
+    total = sum(v for v in population.values() if v and v > 0)
+    targets = settings.get('population_targets_by_year')
+    census_total = targets.get(settings.get('base_year'), min(targets.items())[1]) if targets else total
+    if total <= 0 or not census_total:
+        return population
+    latlon = {cell: convert_preset_grid_to_latlon(preset_name, cell[0], cell[1], bounds, width, height)
+              for cell, pop in population.items() if pop and pop > 0}
+    claimed = set()
+    for area in shares:
+        cells = [cell for cell, (lat, lon) in latlon.items() if cell not in claimed and any(
+            box['min_lat'] <= lat <= box['max_lat'] and box['min_lon'] <= lon <= box['max_lon']
+            for box in area['areas'])]
+        rest = [cell for cell in latlon if cell not in claimed and cell not in cells]
+        inside = sum(population[c] for c in cells)
+        outside = sum(population[c] for c in rest)
+        if inside <= 0 or outside <= 0:
+            continue
+        pool = inside + outside
+        new_inside = min(total * area['residents'] / census_total, pool * 0.98)
+        for cells_, factor in ((cells, new_inside / inside), (rest, (pool - new_inside) / outside)):
+            for c in cells_:
+                population[c] = max(1, int(round(population[c] * factor)))
+        claimed.update(cells)
+    return population
+
+
 def apply_preset_population_moves(preset_name: str, population: dict, width: int, height: int) -> dict:
     """Move starting population where the preset says so.
 
