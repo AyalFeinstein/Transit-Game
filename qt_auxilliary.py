@@ -918,20 +918,21 @@ def build_osm_map_html(
             
             mapInstance.setMaxBounds([[{min_lat}, {min_lon}], [{max_lat}, {max_lon}]]);
             
-            // Population coloring: Green up to 1000, then yellow, orange, red
+            // Population coloring: green, then yellow, orange (from 15,000) and red (from 30,000)
             function getPopulationColor(pop) {{
+                // Orange from 15,000 people, red from 30,000.
                 if (pop === 0) {{
                     return '#cccccc'; // Light gray for 0 population
-                }} else if (pop <= 1000) {{
-                    return '#88ff00'; // Green for 0-1000
-                }} else if (pop <= 2000) {{
-                    return '#ffff00'; // Yellow for 1001-2000
-                }} else if (pop <= 3000) {{
-                    return '#ff8800'; // Orange for 2001-3000
-                }} else if (pop <= 5000) {{
-                    return '#ff4400'; // Red-orange for 3001-5000
+                }} else if (pop < 7500) {{
+                    return '#88ff00'; // Green below 7,500
+                }} else if (pop < 15000) {{
+                    return '#ffff00'; // Yellow 7,500-14,999
+                }} else if (pop < 22500) {{
+                    return '#ff8800'; // Orange 15,000-22,499
+                }} else if (pop < 30000) {{
+                    return '#ff4400'; // Red-orange 22,500-29,999
                 }} else {{
-                    return '#ff0000'; // Red for 5000+
+                    return '#ff0000'; // Red 30,000+
                 }}
             }}
         
