@@ -583,14 +583,14 @@ LOAN_BASE_CREDIT = 40000
 LOAN_NET_YEARS = 8
 LOAN_SEIZURE_DEBT_YEARS = 3
 # Yearly line maintenance (upkeep) is this share of the line's base cost.
-LINE_MAINTENANCE_COST_MULTIPLIER = 3.5 * 0.85 * 1.2 * 0.9 * 1.05 * 0.9 * 1.1 * 0.9 * 1.1 * 1.4  # 4.630 (recurring costs raised 40% later on 13 December 2026; raised 10% on 13 December 2026; recurring costs cut 10% on 12 December 2026; raised 10% on 11 December 2026; cut 10% on 7 December 2026, night; raised 5% later on 7 December 2026; cut 10% on 7 December 2026; raised 20% on 6 December 2026; was 2.975x, 5x, 3x, 2x, 4.56x, 2.28x, 4.5x and 3.5x)
+LINE_MAINTENANCE_COST_MULTIPLIER = 3.5 * 0.85 * 1.2 * 0.9 * 1.05 * 0.9 * 1.1 * 0.9 * 1.1 * 1.4 * 1.2  # 5.555 (recurring costs raised 20% on 13 December 2026, after 40% earlier that day; raised 10% on 13 December 2026; recurring costs cut 10% on 12 December 2026; raised 10% on 11 December 2026; cut 10% on 7 December 2026, night; raised 5% later on 7 December 2026; cut 10% on 7 December 2026; raised 20% on 6 December 2026; was 2.975x, 5x, 3x, 2x, 4.56x, 2.28x, 4.5x and 3.5x)
 # Building a line or extension costs this many times the base construction cost.
 LINE_CONSTRUCTION_COST_MULTIPLIER = 1.575  # +40%, x1.5, then 3/4
 # New vehicles cost this many times their catalog base price (vehicle_presets).
 VEHICLE_PRICE_MULTIPLIER = 1.125  # x1.5, then 3/4
 # Yearly trainset maintenance is the vehicles' own maintenance cost times this (tripled, halved,
 # doubled, 3/4 twice, halved, doubled, x1.5, x0.9, doubled, halved, doubled, then set to 2x).
-VEHICLE_MAINTENANCE_COST_MULTIPLIER = 2.75 * 0.85 * 1.2 * 0.9 * 1.05 * 0.9 * 1.1 * 0.9 * 1.4  # 3.3065 (recurring costs raised 40% on 13 December 2026; cut 10% on 12 December 2026; raised 10% on 11 December 2026; cut 10% on 7 December 2026, night; raised 5% later on 7 December 2026; cut 10% on 7 December 2026; raised 20% on 6 December 2026; was 2.3375x, 3x, before that 2x, then 2.75x)
+VEHICLE_MAINTENANCE_COST_MULTIPLIER = 2.75 * 0.85 * 1.2 * 0.9 * 1.05 * 0.9 * 1.1 * 0.9 * 1.4 * 1.2  # 3.9678 (recurring costs raised 40%, then 20%, on 13 December 2026; cut 10% on 12 December 2026; raised 10% on 11 December 2026; cut 10% on 7 December 2026, night; raised 5% later on 7 December 2026; cut 10% on 7 December 2026; raised 20% on 6 December 2026; was 2.3375x, 3x, before that 2x, then 2.75x)
 # Train operating cost = fuel (resources) plus the flat crew and upkeep rates per train-hour
 # (TRAIN_HOUR_FLAT_RATES, below). Every vehicle in service pays its fuel's price for
 # every hour it runs on its line's timetable (train-hours: the vehicles a period's schedule keeps
@@ -609,7 +609,7 @@ RESOURCE_BASE_PRICES = {
 # Per train-hour: was 2.0 per vehicle per year; charged per train-hour that would be thousands
 # of times more, so cut to fit the game's fares (0.0025: coal about $0.10 a train-hour in 1830),
 # then cut to a third (coal about $0.033), doubled (coal about $0.067), then cut 15% (coal about $0.057).
-RESOURCE_COST_MULTIPLIER = 0.0025 / 3 * 2 * 0.85 / 2 * 1.05 * 0.8 * 0.9 * 1.1 * 1.4   # (recurring costs raised 40% later on 13 December 2026; operating costs raised 10% on 13 December 2026; recurring costs cut 10% on 12 December 2026; cut 20% on 7 December 2026, night; raised 5% on 7 December 2026; halved on 6 December 2026, rising faster: below)
+RESOURCE_COST_MULTIPLIER = 0.0025 / 3 * 2 * 0.85 / 2 * 1.05 * 0.8 * 0.9 * 1.1 * 1.4 * 1.2   # (recurring costs raised 40%, then 20%, later on 13 December 2026; operating costs raised 10% on 13 December 2026; recurring costs cut 10% on 12 December 2026; cut 20% on 7 December 2026, night; raised 5% on 7 December 2026; halved on 6 December 2026, rising faster: below)
 # Fuel, crew and upkeep prices rise with inflation up to this factor by the end of the timeline
 # (was 5.5, like the other running costs; raised so running trains keeps getting dearer as fares
 # rise: x2.7 by 1850, x7 by 1900, x20 by 2050).
@@ -652,9 +652,9 @@ def resource_prices_per_train_hour(year: int) -> dict:
 # then cut 15%, then raised 5% on 7 December 2026, then cut 20% that night; all cut 10% on
 # 12 December 2026 with the other recurring costs.)
 TRAIN_HOUR_FLAT_RATES = {
-    'Crew': 0.10 / 3 * 2 * 0.85 * 1.05 * 0.8 * 0.9 * 1.1 * 1.4,   # (operating costs raised 10% on 13 December 2026, then all recurring costs 40%)
-    'Vehicle upkeep': 0.05 / 3 * 2 * 0.85 * 1.05 * 0.8 * 1.1 * 0.9 * 1.1 * 1.4,   # (upkeep raised 10% on 11 December 2026; recurring costs 40% on 13 December 2026)
-    'Track upkeep': 0.05 / 3 * 2 * 0.85 * 1.05 * 0.8 * 1.1 * 0.9 * 1.1 * 1.4,
+    'Crew': 0.10 / 3 * 2 * 0.85 * 1.05 * 0.8 * 0.9 * 1.1 * 1.4 * 1.2,   # (operating costs raised 10% on 13 December 2026, then all recurring costs 40% and 20%)
+    'Vehicle upkeep': 0.05 / 3 * 2 * 0.85 * 1.05 * 0.8 * 1.1 * 0.9 * 1.1 * 1.4 * 1.2,   # (upkeep raised 10% on 11 December 2026; recurring costs 40% and 20% on 13 December 2026)
+    'Track upkeep': 0.05 / 3 * 2 * 0.85 * 1.05 * 0.8 * 1.1 * 0.9 * 1.1 * 1.4 * 1.2,
 }
 
 
@@ -1017,8 +1017,8 @@ OFF_STREET_MAINTENANCE_COST_BONUS_PER_FRACTION = 0.5  # (was 1.0: where a line r
 # water. A bus line pays only for its off-street stretches, at the railroad rate. Their vehicles
 # are charged their own maintenance, and each stop or terminal a yearly upkeep (before
 # inflation): bus stops are cheap, ferry terminals (piers) expensive.
-BUS_STOP_MAINTENANCE_PER_YEAR = 10 * 0.85 * 1.2 * 0.9 * 1.1 * 0.9 * 1.1 * 1.4   # (cut 15% from 10, raised 20%, cut 10%, raised 10%, cut 10% on 12 December 2026, raised 10% on 13 December 2026, then 40%)
-FERRY_TERMINAL_MAINTENANCE_PER_YEAR = 400 * 0.85 * 1.2 * 0.9 * 1.1 * 0.9 * 1.1 * 1.4  # (cut 15% from 400, raised 20%, cut 10%, raised 10%, cut 10% on 12 December 2026, raised 10% on 13 December 2026, then 40%)
+BUS_STOP_MAINTENANCE_PER_YEAR = 10 * 0.85 * 1.2 * 0.9 * 1.1 * 0.9 * 1.1 * 1.4 * 1.2   # (then 20% more on 13 December 2026) (cut 15% from 10, raised 20%, cut 10%, raised 10%, cut 10% on 12 December 2026, raised 10% on 13 December 2026, then 40%)
+FERRY_TERMINAL_MAINTENANCE_PER_YEAR = 400 * 0.85 * 1.2 * 0.9 * 1.1 * 0.9 * 1.1 * 1.4 * 1.2  # (then 20% more on 13 December 2026) (cut 15% from 400, raised 20%, cut 10%, raised 10%, cut 10% on 12 December 2026, raised 10% on 13 December 2026, then 40%)
 
 # --- War (random world events; configurable in Game settings) ---
 # Per-year probabilities after advancing the calendar (each End Year).
