@@ -181,6 +181,56 @@ WORKPLACE_DENSITY_ZONES = [
 ]
 
 
+# Manhattan at the start (map_preset_loader.apply_preset_start_population_shares): its 1830
+# census residents, on the land of the workplace zones above (Manhattan island).
+MANHATTAN_AREAS = tuple({k: z[k] for k in ('min_lat', 'max_lat', 'min_lon', 'max_lon')}
+                        for z in WORKPLACE_DENSITY_ZONES) + (
+    # Lower East Side below Grand Street (Two Bridges, east Chinatown)
+    {'min_lat': 40.705, 'max_lat': 40.715, 'min_lon': -73.995, 'max_lon': -73.975},
+)
+MANHATTAN_RESIDENTS_1830 = 202_589
+BROOKLYN_AREAS = (
+    {'min_lat': 40.57, 'max_lat': 40.68, 'min_lon': -74.04, 'max_lon': -73.86},   # south and east
+    {'min_lat': 40.68, 'max_lat': 40.70, 'min_lon': -74.00, 'max_lon': -73.90},   # Brooklyn Heights to Bushwick
+    {'min_lat': 40.70, 'max_lat': 40.735, 'min_lon': -73.965, 'max_lon': -73.90},  # Williamsburg, Greenpoint
+)
+QUEENS_AREAS = (
+    {'min_lat': 40.735, 'max_lat': 40.765, 'min_lon': -73.958, 'max_lon': -73.70},  # Long Island City east
+    {'min_lat': 40.765, 'max_lat': 40.80, 'min_lon': -73.935, 'max_lon': -73.70},   # Astoria to Bayside
+    {'min_lat': 40.68, 'max_lat': 40.735, 'min_lon': -73.90, 'max_lon': -73.70},    # Ridgewood to Queens Village
+    {'min_lat': 40.54, 'max_lat': 40.68, 'min_lon': -73.86, 'max_lon': -73.70},     # Jamaica, Rockaways
+)
+STATEN_ISLAND_AREAS = ({'min_lat': 40.49, 'max_lat': 40.652, 'min_lon': -74.26, 'max_lon': -74.05},)
+BRONX_AREAS = ({'min_lat': 40.785, 'max_lat': 40.92, 'min_lon': -73.935, 'max_lon': -73.76},)
+
+# The five boroughs in the 1830 US Census (present-day borders; 242,278 in all): each starts with
+# exactly its census count (generate_nyc_census_population_weights.py, using
+# map_preset_utils.weight_population_by_census_and_workplaces; the NY Metro map gives the rest of
+# its 1830 census total to the rest of the region).
+# Inside Manhattan, by latitude band (upper edge, share), approximately: residents from the 1830
+# wards (the 1st-3rd below City Hall, the 4th-7th and 10th to Canal Street, the 8th, 9th, 11th,
+# 13th and 14th to 14th Street, the 12th - all the island north of it, farms and villages - a few
+# percent), and workplaces, crowded at the wharves, Wall and Pearl Streets and the shipyards.
+MANHATTAN_1830_RESIDENT_BANDS = ((40.7125, 0.15), (40.720, 0.33), (40.737, 0.44), (40.760, 0.05),
+                                 (40.820, 0.02), (90.0, 0.01))
+MANHATTAN_1830_WORKPLACE_BANDS = ((40.7125, 0.50), (40.720, 0.28), (40.737, 0.17), (40.760, 0.03),
+                                  (40.820, 0.015), (90.0, 0.005))
+# A place's people stand for trips from homes (sources) and to workplaces (sinks): this part of
+# Manhattan's census count is spread like its workplaces, the rest like its residents.
+MANHATTAN_1830_WORKPLACE_WEIGHT = 0.3
+
+
+def nyc_1830_census_areas() -> list:
+    """The boroughs' 1830 census areas for map_preset_utils.weight_population_by_census_and_workplaces."""
+    return [
+        {'name': 'Manhattan', 'areas': MANHATTAN_AREAS, 'residents': MANHATTAN_RESIDENTS_1830,
+         'resident_bands': MANHATTAN_1830_RESIDENT_BANDS, 'workplace_bands': MANHATTAN_1830_WORKPLACE_BANDS,
+         'workplace_weight': MANHATTAN_1830_WORKPLACE_WEIGHT},
+        {'name': 'Brooklyn', 'areas': BROOKLYN_AREAS, 'residents': 20_535},
+        {'name': 'Queens', 'areas': QUEENS_AREAS, 'residents': 9_049},
+        {'name': 'Staten Island', 'areas': STATEN_ISLAND_AREAS, 'residents': 7_082},
+        {'name': 'The Bronx', 'areas': BRONX_AREAS, 'residents': 3_023},
+    ]
 def get_nyc_population_at_location(lat: float, lon: float, is_water: bool) -> int:
     """Get population at a specific location for 1830 NYC.
     

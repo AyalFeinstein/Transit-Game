@@ -536,8 +536,11 @@ def submit_move(ops, player, kind: str, **args) -> Any:
     record = MoveRecord(int(ops.get_year()), str(ops.get_player_name(player)), kind, False)
     from operations import _AI_PLAN_CHECKS
     plan_token = _AI_PLAN_CHECKS.set(False)   # (a move meets the game's rules, the same for all)
+    # (A networked game's server lets the AIs play in a worker thread: the server sets the
+    # game's lock here, so one move at a time changes the game.)
+    lock = ops.__dict__.get('_move_lock') or contextlib.nullcontext()
     try:
-        with _inside(ops):
+        with lock, _inside(ops):
             result = handler(ops, player, **args)
         record.ok = not (isinstance(result, dict) and result.get('success') is False)
         if isinstance(result, dict) and result.get('message'):

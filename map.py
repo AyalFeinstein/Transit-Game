@@ -354,6 +354,12 @@ class Map:
             except Exception as e:
                 import warnings
                 warnings.warn(f"Population moves failed for {self.map_preset_name}: {e}")
+            from map_preset_loader import apply_preset_start_population_shares
+            try:
+                apply_preset_start_population_shares(self.map_preset_name, self.population, self.width, self.height)
+            except Exception as e:
+                import warnings
+                warnings.warn(f"Starting population shares failed for {self.map_preset_name}: {e}")
 
         self._scale_population_to_start_target()
 
