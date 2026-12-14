@@ -2711,6 +2711,9 @@ class MainWindow(QMainWindow):
         unanswered, a broadcast made before it would undo it on screen: it is held, and the
         newest held one is adopted once the answer arrives."""
         action_result = data.get('action_result', {}) or {}
+        # The server's AIs play during the year: their moves come with the state (shown even when
+        # the state itself is held back below).
+        self._show_network_ai_moves(data)
         client = self.network_client
         if client is not None and hasattr(client, 'note_action_answered'):
             client.note_action_answered(action_result)
@@ -2732,6 +2735,25 @@ class MainWindow(QMainWindow):
             self._sync_missing_competitor_tabs_from_operations()
             self.refresh_all_displays()
             self._update_end_year_button_state()
+            if data.get('ai_actions') or data.get('ai_turn_done'):
+                self._schedule_ai_map_refresh()
+
+    def _show_network_ai_moves(self, data):
+        """AI moves the server sent while the AIs play their turns: into the AI Watch tab, and a
+        message when an AI has finished its turn."""
+        actions = data.get('ai_actions') or []
+        failures = data.get('ai_failures') or []
+        done = data.get('ai_turn_done')
+        if not (actions or failures or done):
+            return
+        watch = getattr(self, 'ai_watch_text', None)
+        if watch:
+            for name, description in actions:
+                watch.append(f"{name}: {description}")
+            for name, reason in failures:
+                watch.append(f"{name}: problem - {reason}")
+        if done:
+            self.add_message(f"{done} has played its turn for {data.get('ai_year', '')}.".replace(' for .', '.'))
 
     def _adopt_network_game(self, game):
         """Make the server's latest game (and the Operations state sent with it) this client's game."""
@@ -2794,8 +2816,10 @@ class MainWindow(QMainWindow):
         """The server runs the AIs: put the AI actions and money log it sent into the AI Watch tab."""
         if not (getattr(self, 'ai_watch_text', None) and self.ai_watch_text):
             return
-        actions = data.get('ai_actions') or []
-        failures = data.get('ai_failures') or []
+        # (The moves the AIs made during the year were shown as they came: only the year end's.)
+        shown = int(data.get('ai_actions_shown_live') or 0)
+        actions = (data.get('ai_actions') or [])[shown:]
+        failures = (data.get('ai_failures') or [])[int(data.get('ai_failures_shown_live') or 0):]
         if not actions and not failures:
             return
         self.ai_watch_text.append(f"End of year {year - 1} - AI actions:")

@@ -58,6 +58,7 @@ nyc_historical_roads_osm_generated.py
 /generate_nyc_population_points.py
 /generate_nyc_water_cache.py
 /generate_ny_metro_population_points.py
+/generate_nyc_census_population_weights.py
 /generate_osm_nyc_streets_png.py
 /HOW_TO_START_SERVER.md
 /.idea/
