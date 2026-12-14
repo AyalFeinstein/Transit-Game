@@ -779,6 +779,260 @@ async def list_games(sid, data):
     await sio.emit('games_list', {'games': available_games}, room=sid)
 
 
+SERVER_COMMANDS_HELP = (
+    "Server commands (game creator only): "
+    "/help - this list; "
+    "/players - each company, its money and lines, and who is connected; "
+    "/save - save the game; "
+    "/load [save name] - load a saved game for everyone (no name: list the saves); "
+    "/endyear - end the year now without waiting for everyone; "
+    "/kick [player] - disconnect a player (their company stays theirs to rejoin); "
+    "/changenumais [num] - add or retire AI companies until [num] are playing; "
+    "/addhuman [name] - add a company for a new human player to join; "
+    "/chat [player] [message] or /chat [message] - message from the server"
+)
+
+
+def _savegames_dir() -> str:
+    import os
+    path = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'savegames')
+    os.makedirs(path, exist_ok=True)
+    return path
+
+
+def _find_player_index(session: dict, name: str):
+    """Index of the company called ``name`` (case ignored), or None."""
+    names = [p.get_name() for p in session['game'].get_players()]
+    wanted = (name or '').strip().lower()
+    return next((i for i, n in enumerate(names) if n.lower() == wanted), None)
+
+
+async def _broadcast_state(session_id: str) -> None:
+    session = game_sessions[session_id]
+    session['player_names'] = [p.get_name() for p in session['game'].get_players()]
+    await sio.emit('game_state', {'game_state': await session_state(session)}, room=session_id)
+
+
+def _players_report(session: dict) -> str:
+    game, ui = session['game'], session['ui']
+    connected = set(session['players'].values())
+    rows = []
+    for i, p in enumerate(game.get_players()):
+        kind = 'AI' if getattr(p, 'is_ai', False) else 'human'
+        if getattr(p, 'is_eliminated', False):
+            status = 'out of the game'
+        elif getattr(p, 'is_ai', False):
+            status = 'playing'
+        else:
+            status = 'connected' if i in connected else 'not connected'
+        rows.append(f"{p.get_name()} ({kind}, {status}): ${int(ui.get_player_money(p)):,}, "
+                    f"{len(p.get_line_names() or [])} lines")
+    return "Companies: " + "; ".join(rows)
+
+
+def _active_ais(game) -> list:
+    return [p for p in game.get_players()
+            if getattr(p, 'is_ai', False) and not getattr(p, 'is_eliminated', False)
+            and not getattr(p, 'is_public_ta', False)]
+
+
+def _change_number_of_ais(session: dict, target: int) -> str:
+    """Add AI companies (each joins with the average money of those playing) or retire the
+    newest ones (their lines go to the marketplace) until ``target`` AIs are playing."""
+    ui, game = session['ui'], session['game']
+    with _session_lock(session):
+        active = _active_ais(game)
+        added, retired = [], []
+        while len(active) < target:
+            spawned = ui._try_spawn_random_ai(game.get_year())
+            if not spawned:
+                break
+            added.append(spawned['name'])
+            active = _active_ais(game)
+        while len(active) > target:
+            newest = active[-1]
+            ui.eliminate_player(newest)
+            retired.append(newest.get_name())
+            active = _active_ais(game)
+    parts = []
+    if added:
+        parts.append("added " + ", ".join(added))
+    if retired:
+        parts.append("retired " + ", ".join(retired) + " (their lines go to the marketplace)")
+    noun = 'company' if len(active) == 1 else 'companies'
+    return (f"{len(active)} AI {noun} now playing" + (": " + "; ".join(parts) if parts else "") + ".")
+
+
+def _add_human_company(session: dict, name: str) -> str:
+    """A new company for a human player to join, with the average money of those playing."""
+    from operations import create_single_ai_player
+    from player_colors import assign_player_color_index, next_available_color_index
+    from game_presets import STARTING_TRAINSETS
+    ui, game = session['ui'], session['game']
+    with _session_lock(session):
+        players = game.get_players()
+        if any(p.get_name().lower() == name.lower() for p in players):
+            return f"A company called {name} already exists."
+        playing = [p for p in players if not getattr(p, 'is_eliminated', False)
+                   and not getattr(p, 'is_public_ta', False)]
+        money = max(5000, int(sum(int(ui.get_player_money(p)) for p in playing) / len(playing))) if playing else 50000
+        player_id = max((p.get_player_id() for p in players), default=-1) + 1
+        new_player = create_single_ai_player(player_id, name, money)
+        new_player.is_ai = False
+        new_player.ai_focus = None
+        new_player.trainsets = list(new_player.trainsets[:max(0, int(STARTING_TRAINSETS))])
+        assign_player_color_index(new_player, next_available_color_index(players))
+        game.add_player(new_player)
+    return (f"Added {name} with ${money:,}. A player can now join the game from the lobby "
+            f"to take that company.")
+
+
+def _load_saved_game(name: str):
+    """(Operations, save name) for a save in savegames/, or raise ValueError."""
+    import os
+    import pickle
+    from operations import Operations
+    folder = _savegames_dir()
+    base = os.path.basename(name or '').removesuffix('.pkl')
+    path = os.path.join(folder, base + '.pkl')
+    if not base or not os.path.isfile(path):
+        raise ValueError(f"No save called {name}")
+    with open(path, 'rb') as f:
+        save_data = pickle.load(f)
+    ui = Operations([])
+    ui.set_game_from_load(save_data['game'])
+    from inflation_utils import set_inflation_rate_multiplier
+    set_inflation_rate_multiplier(getattr(save_data['game'], 'inflation_rate', 1.0))
+    return ui, base
+
+
+async def _server_command(sid: str, session_id: str, session: dict, message: str) -> None:
+    """Run a game creator's /command typed in the chat."""
+    import asyncio
+
+    async def reply(text, everyone=False):
+        await sio.emit('chat_message', {'message': f"Server: {text}", 'sender': 'Server'},
+                       room=session_id if everyone else sid)
+
+    parts = message[1:].split(maxsplit=2)
+    cmd = (parts[0] if parts else '').lower()
+    rest = message[1:].split(maxsplit=1)[1].strip() if len(message[1:].split(maxsplit=1)) > 1 else ''
+    game = session['game']
+    player_names = session['player_names']
+    if cmd == 'help':
+        await reply(SERVER_COMMANDS_HELP)
+    elif cmd == 'players':
+        await reply(_players_report(session))
+    elif cmd == 'save':
+        import os
+        import pickle
+        import time
+        save_name = f"server_save_{int(time.time())}"
+        save_path = os.path.join(_savegames_dir(), f"{save_name}.pkl")
+        try:
+            with _session_lock(session):
+                with open(save_path, 'wb') as f:
+                    pickle.dump({'game': game, 'current_player_index': 0}, f)
+            await reply(f"Game saved as {save_name}", everyone=True)
+        except Exception as e:
+            await reply(f"Save failed: {e}")
+    elif cmd == 'load':
+        import os
+        if not rest:
+            saves = sorted(f[:-4] for f in os.listdir(_savegames_dir()) if f.endswith('.pkl'))
+            await reply("Saves: " + (", ".join(saves[-20:]) if saves else "none") + ". Use /load [save name].")
+            return
+        if session.get('advancing_year') or (session.get('ai_task') is not None and not session['ai_task'].done()):
+            await reply("Wait until the AI companies and the year end have finished, then load.")
+            return
+        try:
+            ui, base = await asyncio.to_thread(_load_saved_game, rest)
+        except Exception as e:
+            await reply(f"Load failed: {e}")
+            return
+        with _session_lock(session):
+            session['ui'], session['game'] = ui, ui.get_game()
+            session['lock'] = None
+            session.pop('lock', None)
+        count = len(ui.get_game().get_players())
+        session['players'] = {s: pid for s, pid in session['players'].items() if pid < count}
+        session['player_names'] = [p.get_name() for p in ui.get_game().get_players()]
+        session['end_year_ready'] = set()
+        await reply(f"Loaded {base} ({ui.get_game().get_year()}).", everyone=True)
+        for seated_sid in list(session['players']):
+            await _send_game_created(seated_sid, session_id, rejoined=True)
+        start_ai_in_year_turns(session_id)
+    elif cmd == 'endyear':
+        if session.get('advancing_year'):
+            await reply("The year is already ending.")
+            return
+        await reply("Ending the year now.", everyone=True)
+        session['end_year_ready'] = set(_year_enders(session)) | set(session['end_year_ready'])
+        if await _end_year_if_everyone_ready(session_id) is None:
+            await reply("The year could not end (no connected players?).")
+    elif cmd == 'kick':
+        index = _find_player_index(session, rest)
+        if index is None:
+            await reply(f"Unknown player {rest}. Use /players.")
+            return
+        target_sid = next((s for s, pid in session['players'].items() if pid == index), None)
+        if target_sid is None:
+            await reply(f"{player_names[index]} is not connected.")
+            return
+        if target_sid == sid:
+            await reply("You cannot kick yourself.")
+            return
+        await sio.emit('chat_message', {'message': 'Server: You were disconnected by the game creator.',
+                                        'sender': 'Server'}, room=target_sid)
+        await disconnect(target_sid)
+        try:
+            await sio.disconnect(target_sid)
+        except Exception:
+            pass
+        await reply(f"{player_names[index]} was disconnected (their company stays theirs if they rejoin).",
+                    everyone=True)
+    elif cmd == 'changenumais':
+        try:
+            target = int(rest)
+        except ValueError:
+            await reply("Usage: /changenumais [number of AI companies]")
+            return
+        if target < 0 or target > 20:
+            await reply("Choose between 0 and 20 AI companies.")
+            return
+        text = await asyncio.to_thread(_change_number_of_ais, session, target)
+        await reply(text, everyone=True)
+        await _broadcast_state(session_id)
+    elif cmd == 'addhuman':
+        if not rest:
+            await reply("Usage: /addhuman [company name]")
+            return
+        text = await asyncio.to_thread(_add_human_company, session, rest[:40])
+        await reply(text, everyone=True)
+        await _broadcast_state(session_id)
+    elif cmd == 'chat':
+        # /chat [player] [message] or /chat [message]
+        if len(parts) >= 2:
+            arg = parts[1]
+            if len(parts) >= 3:
+                target_name, text = arg, parts[2]
+                target_id = next((i for i, n in enumerate(player_names) if n.lower() == target_name.lower()), None)
+                if target_id is not None:
+                    target_sid = next((s for s, pid in session['players'].items() if pid == target_id), None)
+                    if target_sid:
+                        await sio.emit('chat_message', {'message': f"Server: {text}", 'sender': 'Server'}, room=target_sid)
+                    else:
+                        await reply(f"Player {target_name} not connected")
+                else:
+                    await reply(f"Unknown player {target_name}")
+            else:
+                await reply(arg, everyone=True)
+        else:
+            await sio.emit('error', {'message': 'Usage: /chat [player] [message] or /chat [message]'}, room=sid)
+    else:
+        await reply("Unknown command. Type /help for the list.")
+
+
 @sio.event
 async def chat(sid, data):
     """Handle chat messages. Server controller (game creator) can use /commands."""
@@ -798,44 +1052,7 @@ async def chat(sid, data):
         creator_sid = session.get('creator_sid')
         # Commands: only game creator can use
         if message.startswith('/') and sid == creator_sid:
-            parts = message[1:].split(maxsplit=2)
-            cmd = (parts[0] or '').lower()
-            if cmd == 'save':
-                import os
-                save_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'savegames')
-                os.makedirs(save_dir, exist_ok=True)
-                import time
-                save_name = f"server_save_{int(time.time())}"
-                save_path = os.path.join(save_dir, f"{save_name}.pkl")
-                try:
-                    save_data = {'game': game, 'current_player_index': 0}
-                    with open(save_path, 'wb') as f:
-                        pickle.dump(save_data, f)
-                    msg = f"Server: Game saved as {save_name}"
-                    await sio.emit('chat_message', {'message': msg, 'sender': 'Server'}, room=session_id)
-                except Exception as e:
-                    await sio.emit('chat_message', {'message': f"Server: Save failed: {e}", 'sender': 'Server'}, room=sid)
-            elif cmd == 'chat':
-                # /chat [player] [message] or /chat [message]
-                if len(parts) >= 2:
-                    arg = parts[1]
-                    if len(parts) >= 3:
-                        target_name, rest = arg, parts[2]
-                        target_id = next((i for i, n in enumerate(player_names) if n.lower() == target_name.lower()), None)
-                        if target_id is not None:
-                            target_sid = next((s for s, pid in session['players'].items() if pid == target_id), None)
-                            if target_sid:
-                                await sio.emit('chat_message', {'message': f"Server: {rest}", 'sender': 'Server'}, room=target_sid)
-                            else:
-                                await sio.emit('chat_message', {'message': f"Server: Player {target_name} not connected", 'sender': 'Server'}, room=sid)
-                        else:
-                            await sio.emit('chat_message', {'message': f"Server: Unknown player {target_name}", 'sender': 'Server'}, room=sid)
-                    else:
-                        await sio.emit('chat_message', {'message': f"Server: {arg}", 'sender': 'Server'}, room=session_id)
-                else:
-                    await sio.emit('error', {'message': 'Usage: /chat [player] [message] or /chat [message]'}, room=sid)
-            else:
-                await sio.emit('chat_message', {'message': f"Server: Unknown command. Use /save or /chat [player] [message]", 'sender': 'Server'}, room=sid)
+            await _server_command(sid, session_id, session, message)
         else:
             if message.startswith('/') and sid != creator_sid:
                 await sio.emit('chat_message', {'message': 'Only the game creator can use /commands', 'sender': 'Server'}, room=sid)
