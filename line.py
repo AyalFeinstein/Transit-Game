@@ -134,7 +134,16 @@ class Line(RightOfWay):
         Railcar quality contributes up to 0.5 to line quality (average of all railcars on line).
         Quality range is now 1.0-15.0, with 10.0-15.0 reserved for first class cars.
         Max line quality is 3.0 (for ridership calculations), but individual vehicle quality can be up to 15.0."""
-        base_quality = min(3.0, 1.0 + (self.maintenance_workers * 0.1))
+        # Maintenance workers on strike do no work (their line gets no quality from them).
+        working = int(self.maintenance_workers or 0)
+        owner = getattr(self, 'owner', None)
+        try:
+            rental = owner.get_worker_rental("Maintenance Worker") if owner is not None else None
+            if rental is not None and rental.is_on_strike():
+                working = 0
+        except Exception:
+            pass
+        base_quality = min(3.0, 1.0 + (working * 0.1))
         
         locomotive_quality_sum = 0.0
         locomotive_count = 0

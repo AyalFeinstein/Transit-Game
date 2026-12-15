@@ -123,7 +123,10 @@ class Game:
         return getattr(self, 'government', None)
 
     def _get_player_available_lawyer_count(self, player) -> int:
-        """Lawyers available for lawsuits (total minus those drafting laws)."""
+        """Lawyers available for lawsuits (total minus those drafting laws); none while they strike."""
+        rental = player.get_worker_rental("Lawyer") if hasattr(player, 'get_worker_rental') else None
+        if rental is not None and rental.is_on_strike():
+            return 0
         total = player.get_lawyer_count()
         drafts = getattr(self, '_law_drafts', [])
         drafting = sum((d[3] if len(d) > 3 else 1) for d in drafts if d[0] == player.get_player_id())

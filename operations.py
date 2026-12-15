@@ -3496,6 +3496,10 @@ class Operations:
             return
         if isinstance(vehicle, Trainset) and vehicle.get_line_assignment() is not None:
             return
+        from worker import ENGINEER
+        rental = player.get_worker_rental(ENGINEER.name) if hasattr(player, 'get_worker_rental') else None
+        if rental is not None and rental.is_on_strike():
+            raise ValueError("Your engineers are on strike: no vehicle can be put on a line until the strike ends.")
         engineers = int(player.get_engineer_count() or 0)
         in_service = self.player_vehicles_on_lines(player)
         if in_service >= engineers:
@@ -6622,8 +6626,11 @@ class Operations:
         return player.is_player_eliminated()
     
     def player_maintenance_workers_rented(self, player: Player) -> int:
+        """Maintenance workers the company can put to work (none while they strike)."""
         from worker import MAINTENANCE_WORKER
         rental = self.get_player_worker_rental(player, MAINTENANCE_WORKER.name)
+        if rental is not None and rental.is_on_strike():
+            return 0
         return int(getattr(rental, 'quantity', 0) or 0) if rental else 0
 
     def player_maintenance_workers_assigned(self, player: Player, exclude_line: str = None) -> int:
