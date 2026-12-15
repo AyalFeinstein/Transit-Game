@@ -43,7 +43,7 @@ PUBLIC_TA_CONFIG = {
 NYC_ZOOM = {
     'default_zoom': 11,
     'min_zoom': 10,  # Can't zoom out too far
-    'max_zoom': 19,
+    'max_zoom': 20,  # (OSM tiles stop at 19: zoom 20 enlarges them)
 }
 
 # Default line names for companies on this map (first line A, second B, etc.)

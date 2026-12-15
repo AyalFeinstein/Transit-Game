@@ -35,7 +35,9 @@ game_settings = {
     'player_count': 2,
     'player_names': ['Player1', 'Player2'],
     'starting_money': _STARTING_MONEY,
-    'worker_replenishment_rate': 1.0
+    'worker_replenishment_rate': 1.0,
+    # The whole new-game setup as last applied (Apply button) by a client: every window shows it.
+    'pregame': None,
 }
 # True once a client has changed a lobby setting. Until then a connecting client keeps its own
 # setup and sends it to the server, instead of being reset to these defaults.
@@ -247,6 +249,7 @@ async def connect(sid, environ, auth=None):
     # Send current game settings to new client (it keeps its own setup while nobody has changed them)
     await sio.emit('settings_updated', dict(game_settings, _customized=settings_customized), room=sid)
     await _seat_returning_client(sid)
+    await _broadcast_lobby()
 
 
 @sio.event
@@ -268,6 +271,18 @@ async def disconnect(sid, *_reason):
             # Everyone still here may already be waiting for this player to end the year.
             await _end_year_if_everyone_ready(session_id)
             break
+    await _broadcast_lobby()
+
+
+async def _broadcast_lobby() -> None:
+    """Tell every connected window who is connected (before a game starts too): one entry per
+    client in connection order, with whether it is already playing in a game."""
+    seated = {c for session in game_sessions.values() for c in session['players']}
+    clients = [{'id': (client_ids.get(c) or c)[:6], 'sid': c, 'in_game': c in seated} for c in connected_clients]
+    try:
+        await sio.emit('lobby_players', {'count': len(clients), 'clients': clients}, room=None)
+    except Exception as e:
+        print(f"Could not send the lobby: {e}")
 
 
 async def _start_for_connected_clients(sid, player_names: list, operations_kwargs: dict):

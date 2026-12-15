@@ -1313,7 +1313,7 @@ def _ai_borrow_vehicle_from_other_line(ops, player, lines: dict, line_name: str,
                 if _ai_assign_vehicle(ops, player, ops.get_map(), line_name, line):
                     return True
             else:
-                ops.submit_move(player, 'assign_vehicle', vehicle=vehicle, line_name=line_name)
+                _ai_assign_move(ops, player, 'vehicle', vehicle=vehicle, line_name=line_name)
                 return True
         except Exception:
             continue
@@ -1396,7 +1396,7 @@ def ai_put_idle_vehicles_on_lines(ops, player) -> list:
             best = min(rail, key=lambda n: len(getattr(lines[n], 'vehicles', None) or []))
         for name in [best] + [n for n in rail if n != best]:
             try:
-                ops.submit_move(player, 'assign_vehicle', vehicle=ts, line_name=name)
+                _ai_assign_move(ops, player, 'vehicle', vehicle=ts, line_name=name)
                 placed.append((getattr(ts, 'name', 'trainset'), name))
                 break
             except Exception:
@@ -1410,7 +1410,7 @@ def ai_put_idle_vehicles_on_lines(ops, player) -> list:
             fits = []
         for name in sorted(fits, key=lambda n: len(getattr(lines[n], 'vehicles', None) or [])):
             try:
-                ops.submit_move(player, 'assign_vehicle', vehicle=v, line_name=name)
+                _ai_assign_move(ops, player, 'vehicle', vehicle=v, line_name=name)
                 placed.append((getattr(v, 'name', 'vehicle'), name))
                 break
             except Exception:
@@ -2890,7 +2890,7 @@ def _run_ai_turn(ops, player, progress_callback=None, deadline_sec=None, *, _str
                     best_line = _pick_best_line_for_trainset(ops, player, ts, lines_with_stations)
                     if best_line:
                         try:
-                            ops.submit_move(player, 'assign_trainset', trainset=ts, line_name=best_line)
+                            _ai_assign_move(ops, player, 'trainset', trainset=ts, line_name=best_line)
                             return ('assign_trainset', {'line': best_line})
                         except Exception:
                             pass
@@ -3448,7 +3448,7 @@ def _run_ai_turn(ops, player, progress_callback=None, deadline_sec=None, *, _str
                 best_line = _pick_best_line_for_trainset(ops, player, ts, lines_with_stations)
                 if best_line:
                     try:
-                        ops.submit_move(player, 'assign_trainset', trainset=ts, line_name=best_line)
+                        _ai_assign_move(ops, player, 'trainset', trainset=ts, line_name=best_line)
                         _do_action('assign_trainset', {'line': best_line})
                     except Exception:
                         pass
@@ -3785,7 +3785,7 @@ def _run_ai_turn(ops, player, progress_callback=None, deadline_sec=None, *, _str
             best_line = _pick_best_line_for_trainset(ops, player, ts, lines_with_stations)
             if best_line:
                 try:
-                    ops.submit_move(player, 'assign_trainset', trainset=ts, line_name=best_line)
+                    _ai_assign_move(ops, player, 'trainset', trainset=ts, line_name=best_line)
                     _do_action('assign_trainset', {'line': best_line})
                     return
                 except Exception:
@@ -4573,7 +4573,7 @@ def _ai_try_assign_trainset_to_line(
     if ts is None:
         ts = unassigned[0]
     try:
-        ops.submit_move(player, 'assign_trainset', trainset=ts, line_name=line_name)
+        _ai_assign_move(ops, player, 'trainset', trainset=ts, line_name=line_name)
         return {'line': line_name}
     except Exception:
         return None
@@ -4748,7 +4748,7 @@ def _ai_add_vehicle_to_full_line(ops, player, game_map, line_name: str, line, re
         if v is None:
             return False
         try:
-            ops.submit_move(player, 'assign_vehicle', vehicle=v, line_name=line_name)
+            _ai_assign_move(ops, player, 'vehicle', vehicle=v, line_name=line_name)
         except Exception:
             return False
         return len(line.vehicles) > before
@@ -5744,7 +5744,7 @@ def _ai_retire_worn_out_trains(ops, player, game_map) -> list:
                       and not ops.trainset_in_maintenance(v)]
             for spare in spares:
                 try:
-                    r = ops.submit_move(player, 'assign_trainset', trainset=spare, line_name=line_name)
+                    r = _ai_assign_move(ops, player, 'trainset', trainset=spare, line_name=line_name)
                 except Exception:
                     continue
                 if not (isinstance(r, dict) and r.get('success') is False) and spare in (line.vehicles or []):
@@ -9224,7 +9224,7 @@ def _try_assign_unassigned_ferry_to_line(ops, player, line_name: str) -> bool:
     for boat in getattr(player, 'ferries', None) or []:
         if isinstance(boat, FerryVessel) and id(boat) not in in_service:
             try:
-                ops.submit_move(player, 'assign_vehicle', vehicle=boat, line_name=line_name)
+                _ai_assign_move(ops, player, 'vehicle', vehicle=boat, line_name=line_name)
                 return True
             except Exception:
                 return False
@@ -9260,7 +9260,7 @@ def _try_assign_unassigned_bus_to_line(ops, player, line_name: str) -> None:
                     assigned_elsewhere = True
                     break
             if not assigned_elsewhere:
-                ops.submit_move(player, 'assign_vehicle', vehicle=bus, line_name=line_name)
+                _ai_assign_move(ops, player, 'vehicle', vehicle=bus, line_name=line_name)
                 return
     except Exception:
         pass
@@ -12235,6 +12235,25 @@ def _try_rent_engineer_for_assignment(
         return {'worker': ENGINEER.name, 'quantity': 1}
     except Exception:
         return None
+
+
+def _ai_assign_move(ops, player, kind: str, line_name: str = None, vehicle=None, trainset=None):
+    """Put a vehicle on a line (the 'assign_vehicle' / 'assign_trainset' move), hiring an engineer
+    first when it needs one: every vehicle on a line needs an engineer."""
+    v = vehicle if vehicle is not None else trainset
+    try:
+        needs = ops.player_vehicles_on_lines(player) >= int(player.get_engineer_count() or 0)
+        on_line = any(x is v for line in (ops.get_map().get_lines_by_name() or {}).values()
+                      for x in (getattr(line, 'vehicles', None) or []))
+    except Exception:
+        needs, on_line = False, True
+    if needs and not on_line:
+        spendable = max(0, int(ops.get_player_money(player)) - 2000)
+        _try_rent_engineer_for_assignment(ops, player, ops.get_year(), spendable, ops.get_map(),
+                                          for_additional_trainset=True)
+    if kind == 'trainset':
+        return ops.submit_move(player, 'assign_trainset', trainset=v, line_name=line_name)
+    return ops.submit_move(player, 'assign_vehicle', vehicle=v, line_name=line_name)
 
 
 def _try_rent_workers(ops, player, current_year: int, spendable: int) -> Optional[dict]:

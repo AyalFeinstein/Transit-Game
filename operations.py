@@ -1700,7 +1700,30 @@ def _validate_land_line_route_for_build(game_map: Map, route_points: list, **kwa
     if ts:
         ts._preset_only_water = True
     try:
-        return _validate_land_line_route_for_build_impl(game_map, route_points, **kwargs)
+        try:
+            result = _validate_land_line_route_for_build_impl(game_map, route_points, **kwargs)
+            failure = None if result.get('success', True) else result
+        except ValueError as e:
+            result, failure = None, e
+        if failure is None:
+            return result
+        # Commuter rail is a train line like any other: a person's train line that does not follow
+        # the streets is still accepted when it meets the commuter rail rules (straight runs
+        # between towns, few street crossings, no high ground or open water).
+        if (not kwargs.get('is_bus_line') and not kwargs.get('is_ferry_line') and not kwargs.get('commuter_rail')
+                and not plan_checks_active()):
+            from ai_commuter_router import commuter_route_rule_error
+            try:
+                commuter_err = commuter_route_rule_error(
+                    game_map, route_points, kwargs.get('current_year'), segments=kwargs.get('new_segments'),
+                )
+            except Exception:
+                commuter_err = 'not checked'
+            if not commuter_err:
+                return {'success': True}
+        if isinstance(failure, Exception):
+            raise failure
+        return failure
     finally:
         if ts:
             ts._preset_only_water = prev
@@ -3283,6 +3306,8 @@ class Operations:
         target_line = self.game.get_map().get_lines_by_name().get(line_name)
         if not target_line:
             raise ValueError(f"Line '{line_name}' not found")
+        # Every vehicle on a line needs an engineer (moving one between lines keeps its own).
+        self.require_engineer_for_vehicle(self._vehicle_owner(trainset), trainset)
         if self.trainset_in_maintenance(trainset):
             raise ValueError("This train is in the workshop for maintenance this year.")
         # Only rail lines accept trainsets; bus and ferry lines require bus/ferry vehicles
@@ -3446,6 +3471,46 @@ class Operations:
             self.invalidate_ridership_cache()
         return sent
 
+    def player_vehicles_on_lines(self, player: Player) -> int:
+        """How many of the company's vehicles (trainsets, buses, ferries, boats) run on a line:
+        each needs an engineer."""
+        count = 0
+        lines = self.game.get_map().get_lines_by_name() or {}
+        for line_name in (player.get_line_names() or []):
+            line = lines.get(line_name)
+            count += len(getattr(line, 'vehicles', None) or []) if line is not None else 0
+        on_lines = {id(v) for line in lines.values() for v in (getattr(line, 'vehicles', None) or [])}
+        # Trainsets assigned to a line that is not (yet) on the map still hold their engineer.
+        for ts in (player.get_trainsets() or []):
+            if ts.get_line_assignment() is not None and id(ts) not in on_lines:
+                count += 1
+        return count
+
+    def require_engineer_for_vehicle(self, player: Player, vehicle) -> None:
+        """Raise ValueError when putting ``vehicle`` on a line would leave it without an engineer
+        (a vehicle already on a line keeps its engineer when it moves)."""
+        if player is None:
+            return
+        lines = self.game.get_map().get_lines_by_name() or {}
+        if any(v is vehicle for line in lines.values() for v in (getattr(line, 'vehicles', None) or [])):
+            return
+        if isinstance(vehicle, Trainset) and vehicle.get_line_assignment() is not None:
+            return
+        engineers = int(player.get_engineer_count() or 0)
+        in_service = self.player_vehicles_on_lines(player)
+        if in_service >= engineers:
+            raise ValueError(
+                f"Every vehicle on a line needs an engineer: you have {engineers} and {in_service} "
+                "vehicle(s) already running. Hire engineers in the Workers tab.")
+
+    def _vehicle_owner(self, vehicle):
+        for p in self.get_players():
+            fleets = (list(p.get_trainsets() or []) + list(getattr(p, 'buses', None) or [])
+                      + list(getattr(p, 'ferries', None) or []))
+            if any(v is vehicle for v in fleets):
+                return p
+        return None
+
     def assign_vehicle_to_line(self, player: Player, vehicle, line_name: str) -> dict:
         """Put one of the company's vehicles on one of its lines: a trainset on a rail line
         (assign_trainset_to_line), a bus on a bus line, a ferry or boat on a ferry line. A vehicle
@@ -3466,6 +3531,7 @@ class Operations:
             raise ValueError("Buses can only run on bus lines.")
         if isinstance(vehicle, (FerryVessel, Boat)) and not isinstance(line, FerryLine):
             raise ValueError("Ferries and boats can only run on ferry lines.")
+        self.require_engineer_for_vehicle(player, vehicle)
         self.unassign_vehicle_from_line(vehicle)
         line.vehicles.append(vehicle)
         if hasattr(vehicle, 'assign_to_line'):
@@ -6350,10 +6416,13 @@ class Operations:
             options.append({'key': f"trainset:{loco.name}", 'kind': 'trainset', 'name': what,
                             'capacity': capacity, 'pulls_cars': pulls,
                             'text': f"Train: {what} ({capacity} seats, rail lines)"})
+        from game_presets import STARTING_BUSES_PER_PICK
+        per_pick = max(1, int(STARTING_BUSES_PER_PICK))
         for bus, _y in registry.get_buses_by_year(year) or []:
             capacity = int(getattr(bus, 'capacity', 0) or 0)
-            options.append({'key': f"bus:{bus.name}", 'kind': 'bus', 'name': bus.name, 'capacity': capacity,
-                            'text': f"Bus: {bus.name} ({capacity} seats, bus lines)"})
+            options.append({'key': f"bus:{bus.name}", 'kind': 'bus', 'name': f"{per_pick} × {bus.name}",
+                            'capacity': capacity,
+                            'text': f"Buses: {per_pick} × {bus.name} ({capacity} seats each, bus lines)"})
         for boat, _y in registry.get_ferries_by_year(year) or []:
             capacity = int(getattr(boat, 'capacity', 0) or 0)
             options.append({'key': f"ferry:{boat.name}", 'kind': 'ferry', 'name': boat.name, 'capacity': capacity,
@@ -6407,10 +6476,15 @@ class Operations:
         bad = [c for c in choices if c not in keys]
         if bad:
             raise MoveError(f"Not a starting vehicle: {bad[0]}")
+        from game_presets import STARTING_BUSES_PER_PICK
         fleet = {'trainset': [], 'bus': [], 'ferry': []}
         for key in choices:
             kind, vehicle = self._new_starting_vehicle(key)
             fleet[kind].append(vehicle)
+            if kind == 'bus':
+                # A bus pick gives a fleet of them (STARTING_BUSES_PER_PICK).
+                for _ in range(max(1, int(STARTING_BUSES_PER_PICK)) - 1):
+                    fleet[kind].append(self._new_starting_vehicle(key)[1])
         # The default starting vehicles (marked when the game was set up) give way.
         def keep(items):
             return [v for v in (items or []) if not getattr(v, '_starting_vehicle', False)]
@@ -8166,8 +8240,8 @@ class Operations:
         return player.get_construction_worker_count()
     
     def get_player_assigned_trainsets_count(self, player: Player) -> int:
-        """Get the number of trainsets assigned to lines for a player"""
-        return player.get_assigned_trainsets_count()
+        """Vehicles of the player's on its lines (trainsets, buses, ferries): each needs an engineer."""
+        return self.player_vehicles_on_lines(player)
     
     def get_player_lawyer_count(self, player: Player) -> int:
         """Get the number of lawyers a player has"""
@@ -10292,7 +10366,7 @@ class Operations:
         
         # Calculate cost (half-price extension when merging into nearby same-name station)
         base_cost = self.calculate_station_cost(
-            len(line_names), x, y, player=player, station_name=station_name,
+            len(line_names), x, y, player=player, station_name=station_name, line_names=line_names,
         )
         
         # Check if player can afford
@@ -10416,7 +10490,7 @@ class Operations:
         )
         
         cost = self.calculate_station_cost(
-            len(line_names), x, y, player=player, station_name=station_name,
+            len(line_names), x, y, player=player, station_name=station_name, line_names=line_names,
         )
         
         if self.get_player_money(player) < cost:
@@ -11715,10 +11789,12 @@ class Operations:
         y: float = None,
         player: Player = None,
         station_name: str = None,
+        line_names: list = None,
     ) -> int:
         """Calculate station creation cost.
 
-        New stop: base + per additional line selected at once.
+        New stop: base + per additional line selected at once. A stop serving only bus lines
+        (``line_names``) costs BUS_STOP_COST_FRACTION of that.
         Merge extension (same owner, same name, within STATION_MERGE_MAX_DISTANCE_M):
         discounted per-line extension cost only.
         """
@@ -11730,14 +11806,21 @@ class Operations:
             merge_target = self.find_player_station_merge_target(
                 player, station_name, float(x), float(y),
             )
+        fraction = 1.0
+        if line_names:
+            from game_presets import BUS_STOP_COST_FRACTION
+            lines = self.get_map_lines() or {}
+            found = [lines.get(n) for n in line_names]
+            if found and all(isinstance(l, BusLine) for l in found):
+                fraction = float(BUS_STOP_COST_FRACTION)   # a bus stop: a quarter of a station
         if merge_target is not None:
             from game_presets import STATION_MERGE_CONSTRUCTION_COST_FRACTION
             cost = additional_cost * max(1, int(num_lines))
             return self._scale_construction_cost(
-                max(1, int(cost * float(STATION_MERGE_CONSTRUCTION_COST_FRACTION)))
+                max(1, int(cost * float(STATION_MERGE_CONSTRUCTION_COST_FRACTION) * fraction))
             )
         cost = base_cost + ((num_lines - 1) * additional_cost)
-        return self._scale_construction_cost(cost)
+        return self._scale_construction_cost(max(1, int(cost * fraction)))
 
     def calc_player_station_merge_maintenance_savings(self, player: Player, current_year: int) -> int:
         """Annual maintenance reduction for multi-line merged station hubs."""
