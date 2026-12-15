@@ -34,7 +34,7 @@ PUBLIC_TA_CONFIG = {
 STANDARD_ZOOM = {
     'default_zoom': 12,
     'min_zoom': 8,  # Can't zoom out too far (calculated from map size)
-    'max_zoom': 19,
+    'max_zoom': 20,  # (OSM tiles stop at 19: zoom 20 enlarges them)
 }
 
 # Population settings for standard map - realistic urban growth curve

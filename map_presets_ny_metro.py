@@ -232,7 +232,7 @@ NY_METRO_TIMELINE = {
 NY_METRO_ZOOM = {
     'default_zoom': 10,
     'min_zoom': 8,
-    'max_zoom': 15,
+    'max_zoom': 18,  # (was 15; raised to zoom in further)
 }
 
 # Population settings — OSM NYC land cells + Long Island (OSM relation 3955977)

@@ -7,6 +7,8 @@ STARTING_MONEY = 50000   # (50,000, doubled, cut to 70,000 on 13 December 2026, 
 POST_END_POPULATION_DECLINE_PER_YEAR = 0.01
 # Trainsets every company starts with (an AI company's suit its specialties).
 STARTING_TRAINSETS = 2
+# Each starting vehicle picked as a bus (the horse omnibus at the start) gives this many buses.
+STARTING_BUSES_PER_PICK = 10
 # Train maintenance (each company's own trains, not a government matter): at each year end every
 # train running on a line may need the workshop and runs on no line for the coming year (a turn).
 # It cannot happen in a train's first TRAIN_MAINTENANCE_FREE_YEARS years; in its fifth year the
@@ -1017,6 +1019,8 @@ OFF_STREET_MAINTENANCE_COST_BONUS_PER_FRACTION = 0.5  # (was 1.0: where a line r
 # water. A bus line pays only for its off-street stretches, at the railroad rate. Their vehicles
 # are charged their own maintenance, and each stop or terminal a yearly upkeep (before
 # inflation): bus stops are cheap, ferry terminals (piers) expensive.
+# A stop that serves only bus lines costs this share of a station to build.
+BUS_STOP_COST_FRACTION = 0.25
 BUS_STOP_MAINTENANCE_PER_YEAR = 10 * 0.85 * 1.2 * 0.9 * 1.1 * 0.9 * 1.1 * 1.4 * 1.2   # (then 20% more on 13 December 2026) (cut 15% from 10, raised 20%, cut 10%, raised 10%, cut 10% on 12 December 2026, raised 10% on 13 December 2026, then 40%)
 FERRY_TERMINAL_MAINTENANCE_PER_YEAR = 400 * 0.85 * 1.2 * 0.9 * 1.1 * 0.9 * 1.1 * 1.4 * 1.2  # (then 20% more on 13 December 2026) (cut 15% from 400, raised 20%, cut 10%, raised 10%, cut 10% on 12 December 2026, raised 10% on 13 December 2026, then 40%)
 

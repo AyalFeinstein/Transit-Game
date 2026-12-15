@@ -890,6 +890,7 @@ def build_osm_map_html(
                 attribution: '© <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors',
                 minZoom: {min_zoom},
                 maxZoom: {max_zoom},
+                maxNativeZoom: Math.min({max_zoom}, 19),  // past OSM's last tile level, enlarge its tiles
                 tileSize: 256,
                 zoomOffset: 0,
                 keepBuffer: 4  // keep nearby tiles when panning instead of fetching them again
@@ -902,7 +903,7 @@ def build_osm_map_html(
                 mapInstance.removeLayer(osmTiles);
                 L.tileLayer('https://{{s}}.basemaps.cartocdn.com/rastertiles/voyager/{{z}}/{{x}}/{{y}}.png', {{
                     attribution: '© <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors © <a href="https://carto.com/attributions">CARTO</a>',
-                    subdomains: 'abcd', minZoom: {min_zoom}, maxZoom: {max_zoom}
+                    subdomains: 'abcd', minZoom: {min_zoom}, maxZoom: {max_zoom}, maxNativeZoom: Math.min({max_zoom}, 19)
                 }}).addTo(mapInstance);
             }});
             window.mapInstance = mapInstance;
