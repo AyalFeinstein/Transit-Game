@@ -119,6 +119,7 @@ You can build several kinds of lines depending on the map preset. Each mode has 
 - **Base pay** (1830 money, a year): engineer **\$353**, construction worker **\$471**, maintenance worker **\$176**, lawyer **\$1,412**
 - **Least pay accepted**: workers accept **1×** pay until **worker protection laws** (see Lobbying and Laws) raise the least pay they accept from your company, **5%** a law (compounding, at most 5×). A law does not raise your pay: if you now pay less, a **strike warning** goes out at the year end, and if you still pay less a year later they go on strike. Workers you hire are paid at least that least pay
 - Strikes last **1–5** turns. **Engineers** on strike: assigned trainsets cannot earn line revenue. **Construction workers** on strike: you have **no effective construction headcount** for building until the strike ends
+- **Workers on strike cannot be used**: striking engineers cannot have vehicles put on lines (and their trains earn nothing), striking construction workers build nothing, striking maintenance workers cannot be assigned and give their lines no quality, and striking lawyers cannot file lawsuits or draft laws
 
 ## Marketplace
 
