@@ -775,7 +775,8 @@ def _ok_only_popup_as_message(kind: str):
             return original(parent, title, text, *args, **kwargs)
         flat = " ".join(str(text or '').replace('\u26a0\ufe0f', '').split())
         label = (str(title or '').strip() + ": ") if title and not flat.lower().startswith(str(title).lower()) else ""
-        window.add_message(label + flat, popup=True)
+        level = {'critical': 'urgent', 'warning': 'important'}.get(kind)
+        window.add_message(label + flat, popup=True, level=level)
         if kind != 'information':
             # A warning raised inside an open dialog also shows by the pointer, where the player is.
             try:
@@ -4597,7 +4598,7 @@ class MainWindow(QMainWindow):
                 except RuntimeError:
                     pass
 
-    def add_message(self, msg: str, target: dict = None, popup: bool = False):
+    def add_message(self, msg: str, target: dict = None, popup: bool = False, level: str = None):
         """Add a one-line message to all players' Messages tabs. New messages appear on top.
         Messages expire after 2 years. ``target`` says where double-clicking it goes ({'tab':
         subtab name} or {'map': (x, y)}); without one it is worked out from the text. A pop-up
@@ -4619,9 +4620,30 @@ class MainWindow(QMainWindow):
                 target = self._message_target(msg)
             except Exception:
                 target = None
-        self._game_messages.insert(0, (msg, current_year, target))
+        # How urgent: worked out from the text unless given; the text can only raise it.
+        inferred = self._message_level(msg)
+        rank = {None: 0, 'important': 1, 'urgent': 2}
+        if rank.get(inferred, 0) > rank.get(level, 0):
+            level = inferred
+        self._game_messages.insert(0, (msg, current_year, target, level))
         self._prune_old_messages()
         self._refresh_messages_display()
+
+    # Words that make a message urgent (bold red) or important (bold orange).
+    _URGENT_MESSAGE_WORDS = ('strike', 'bankrupt', 'eliminated', 'seized', 'connection to the server lost',
+                             'natural disaster', 'stayed in debt', 'cannot afford', 'out of money')
+    _IMPORTANT_MESSAGE_WORDS = ('lawsuit', 'sued', 'war declared', 'war ended', 'draft call-up', 'turned away',
+                                'workshop', 'maintenance:', 'loan', 'new company', 'entered the market',
+                                'merged', 'takes over', 'audit', 'damaged', 'repair', 'fine', 'wins')
+
+    def _message_level(self, msg: str):
+        """'urgent', 'important' or None for an ordinary message."""
+        text = (msg or '').lower()
+        if any(w in text for w in self._URGENT_MESSAGE_WORDS):
+            return 'urgent'
+        if any(w in text for w in self._IMPORTANT_MESSAGE_WORDS):
+            return 'important'
+        return None
 
     # Words in a message and the tab it is about (first match wins).
     _MESSAGE_TAB_KEYWORDS = (
@@ -4694,10 +4716,11 @@ class MainWindow(QMainWindow):
             if isinstance(item, tuple):
                 msg, year = item[0], item[1]
                 target = item[2] if len(item) > 2 else None
+                level = item[3] if len(item) > 3 else None
                 if year >= cutoff:
-                    migrated.append((msg, year, target))
+                    migrated.append((msg, year, target, level))
             else:
-                migrated.append((item, current_year, None))
+                migrated.append((item, current_year, None, None))
         self._game_messages = migrated
 
     def prune_and_refresh_messages(self):
@@ -4721,6 +4744,8 @@ class MainWindow(QMainWindow):
                 result.append(m)
         return result
 
+    _MESSAGE_LEVEL_COLORS = {'urgent': '#c62828', 'important': '#e67e00'}
+
     def _visible_message_entries(self):
         """(text, target) for the messages still shown (within 2 years), newest first."""
         items = getattr(self, '_game_messages', [])
@@ -4730,9 +4755,9 @@ class MainWindow(QMainWindow):
             if isinstance(m, tuple):
                 if cutoff is not None and m[1] < cutoff:
                     continue
-                out.append((m[0], m[2] if len(m) > 2 else None))
+                out.append((m[0], m[2] if len(m) > 2 else None, m[3] if len(m) > 3 else None))
             else:
-                out.append((m, None))
+                out.append((m, None, None))
         return out
 
     def _refresh_messages_display(self):
@@ -4746,8 +4771,13 @@ class MainWindow(QMainWindow):
                         w.itemDoubleClicked.connect(self._on_message_double_clicked)
                         w._message_links_connected = True
                     w.clear()
-                    for msg, target in visible:
+                    for msg, target, level in visible:
                         item = QListWidgetItem(msg)
+                        if level in self._MESSAGE_LEVEL_COLORS:
+                            font = item.font()
+                            font.setBold(True)
+                            item.setFont(font)
+                            item.setForeground(QColor(self._MESSAGE_LEVEL_COLORS[level]))
                         if target:
                             item.setData(Qt.ItemDataRole.UserRole, target)
                             where = target.get('label') or target.get('tab') or 'the map'
