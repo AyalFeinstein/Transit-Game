@@ -85,6 +85,7 @@ class NetworkClient(QObject):
     year_advanced = pyqtSignal(dict)  # Emitted when year advances
     end_year_status = pyqtSignal(dict)  # Emitted when end year status updates
     chat_received = pyqtSignal(dict)  # Emitted when chat message received {message, sender}
+    lobby_players = pyqtSignal(dict)  # Who is connected to the server (before a game starts too)
     
     def __init__(self, server_url: str = "http://localhost:8080", port: Optional[int] = None):
         super().__init__()
@@ -242,6 +243,10 @@ class NetworkClient(QObject):
         @self.sio.on('settings_updated')
         def on_settings_updated(data):
             self.settings_updated.emit(data)
+
+        @self.sio.on('lobby_players')
+        def on_lobby_players(data):
+            self.lobby_players.emit(data or {})
         
         @self.sio.on('year_advanced')
         def on_year_advanced(data):
