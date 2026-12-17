@@ -10376,7 +10376,8 @@ def _try_build_osm_line_from_population_pairs(
             use_bus = build_mode == 'bus'
         else:
             use_bus = mode_roll < 0.46 and ops.bus_lines_available(current_year)
-        bus_cost = max(15, int(total_length * road_cost_per_unit * 0.5 * 1.5))
+        from game_presets import BUS_LINE_COST_FRACTION
+        bus_cost = max(15, int(total_length * road_cost_per_unit * BUS_LINE_COST_FRACTION * 1.5))
         rail_cost = max(15, int(total_length * road_cost_per_unit * 1.5))
         cost = bus_cost if use_bus else rail_cost
         ep_pop1 = _ai_population_at_anchor(game_map, p1[0], p1[1])
@@ -10476,7 +10477,8 @@ def _try_build_osm_line_from_population_pairs(
         ):
             continue
         total_length = _route_polyline_length(road_points)
-        bus_cost = max(15, int(total_length * road_cost_per_unit * 0.5 * 1.5))
+        from game_presets import BUS_LINE_COST_FRACTION
+        bus_cost = max(15, int(total_length * road_cost_per_unit * BUS_LINE_COST_FRACTION * 1.5))
         rail_cost = max(15, int(total_length * road_cost_per_unit * 1.5))
         cost = bus_cost if use_bus else rail_cost
         if not mandatory_opener:

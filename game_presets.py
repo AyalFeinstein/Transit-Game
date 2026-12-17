@@ -1,14 +1,20 @@
 """Game Presets
 All game configuration values should be defined here."""
 
-STARTING_MONEY = 50000   # (50,000, doubled, cut to 70,000 on 13 December 2026, back to 50,000 the same day)
+STARTING_MONEY = 35000   # (50,000, doubled, cut to 70,000 on 13 December 2026, back to 50,000 the same day; 35,000 on 15 December 2026)
 # A game set to have no end (the New Game setting) plays on past the timeline's end year; from
 # then on the map's population falls by this share every year (and riders with it).
 POST_END_POPULATION_DECLINE_PER_YEAR = 0.01
 # Trainsets every company starts with (an AI company's suit its specialties).
 STARTING_TRAINSETS = 2
-# Each starting vehicle picked as a bus (the horse omnibus at the start) gives this many buses.
-STARTING_BUSES_PER_PICK = 10
+# Each starting vehicle picked as a bus gives this many buses (one, like any other pick).
+STARTING_BUSES_PER_PICK = 1
+# Buses are plentiful in the marketplace: from the start and every year, each bus model on sale is
+# topped up to at least this many in all (ten times the usual 2).
+MARKETPLACE_BUS_MIN_STOCK = 20
+# A bus line costs this share of a street-level rail line of the same length to build
+# (halved from 0.5 on 15 December 2026).
+BUS_LINE_COST_FRACTION = 0.25
 # Train maintenance (each company's own trains, not a government matter): at each year end every
 # train running on a line may need the workshop and runs on no line for the coming year (a turn).
 # It cannot happen in a train's first TRAIN_MAINTENANCE_FREE_YEARS years; in its fifth year the

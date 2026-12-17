@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import heapq
 import math
+import re
 
 import numpy as np
 from collections import OrderedDict
@@ -31,6 +32,9 @@ CONNECTOR_PENALTY_GRID = 0.02
 MAX_DETOUR = 1.8               # longest street route considered, relative to the straight line
 MIN_ROUTABLE_COMPONENT = 150    # vertices; smaller networks are isolated scraps
 MIN_WATER_FRACTION = 0.4        # share of an off-street chord that must be over water
+MAX_BRIDGE_SPAN_M = 3000.0      # a bridge or tunnel segment this long can still be a real span
+BRIDGE_CROSSING_MATCH_M = 600.0  # a long bridge segment must lie this close to an open crossing
+_BRIDGE_NAME_RE = re.compile(r'(?:^|[_\s])(?:bridge|tunnel)(?:[_\s]|$)', re.IGNORECASE)
 _SEG_HASH_M = 30.0
 _GRAPH_CACHE_MAX = 6
 _GRAPH_CACHE: "OrderedDict[tuple, StreetGraph]" = OrderedDict()
@@ -107,6 +111,7 @@ class StreetGraph:
         self.loaded_segments: set[tuple[int, int]] = set()
         self._seg_pairs: dict[tuple[int, int], tuple[int, int]] = {}  # (road id, index) -> pair
         self._recheck_pairs: list[tuple[int, int]] = []
+        self._spans: set[tuple[int, int]] = set()   # long bridge/tunnel spans (no junctions along them)
 
     # -- construction -------------------------------------------------------
     def _dist_m(self, ax, ay, bx, by) -> float:
@@ -173,6 +178,14 @@ class StreetGraph:
             self._new_pairs.append(pair)
         return pair
 
+    def add_bridge_span(self, x1, y1, x2, y2) -> tuple[int, int] | None:
+        """A bridge or tunnel segment longer than a street segment may be (see get_street_graph).
+        Streets passing under or over it are not joined to it along the way, only at its ends."""
+        pair = self._add_street_pair(self._node(x1, y1), self._node(x2, y2))
+        if pair is not None:
+            self._spans.add(pair)
+        return pair
+
     def _hash_segment(self, pair: tuple[int, int]) -> None:
         (x1, y1), (x2, y2) = self.nodes[pair[0]], self.nodes[pair[1]]
         cx1, cx2 = sorted((int(x1 * self.mx // _SEG_HASH_M), int(x2 * self.mx // _SEG_HASH_M)))
@@ -227,6 +240,8 @@ class StreetGraph:
         new_pairs = new_pairs + [p for p in recheck if p in self._street_pairs]
         # New segments: sample along them and add a junction wherever any vertex is close.
         for a, b in new_pairs:
+            if (a, b) in self._spans:
+                continue
             ax, ay = nodes[a]
             bx, by = nodes[b]
             length_m = math.hypot((bx - ax) * mx, (by - ay) * my)
@@ -425,6 +440,52 @@ def _road_year_bucket(ru, year: int) -> int:
     return bisect.bisect_right(thresholds, int(year))
 
 
+_CROSSINGS_CACHE: dict = {}
+
+
+def _open_land_crossings(game_map, year: int) -> list:
+    """Grid chords of the bridges and tunnels open in ``year`` (the map preset's list; [] if none)."""
+    preset = getattr(game_map, 'map_preset_name', None)
+    key = (preset, id(game_map), int(year))
+    out = _CROSSINGS_CACHE.get(key)
+    if out is None:
+        out = []
+        try:
+            from map_preset_loader import get_preset_land_crossings
+            for poly in get_preset_land_crossings(preset, game_map, int(year)) or []:
+                pts = [(float(p[0]), float(p[1])) for p in poly]
+                out.extend(zip(pts, pts[1:]))
+        except Exception:
+            out = []
+        if len(_CROSSINGS_CACHE) > 64:
+            _CROSSINGS_CACHE.clear()
+        _CROSSINGS_CACHE[key] = out
+    return out
+
+
+def _point_segment_m(mx, my, px, py, ax, ay, bx, by) -> float:
+    px, py, ax, ay, bx, by = px * mx, py * my, ax * mx, ay * my, bx * mx, by * my
+    dx, dy = bx - ax, by - ay
+    den = dx * dx + dy * dy
+    t = 0.0 if den <= 0 else max(0.0, min(1.0, ((px - ax) * dx + (py - ay) * dy) / den))
+    return math.hypot(px - (ax + t * dx), py - (ay + t * dy))
+
+
+def _is_open_bridge_span(graph, name, x1, y1, x2, y2, crossings) -> bool:
+    """A segment too long for a street that is really a bridge (or tunnel) span: its road is
+    named as one, and both its ends lie by a crossing that is open this year."""
+    if not crossings or not _BRIDGE_NAME_RE.search(str(name or '')):
+        return False
+    if graph._dist_m(x1, y1, x2, y2) > MAX_BRIDGE_SPAN_M:
+        return False
+    mx, my = graph.mx, graph.my
+    for (ax, ay), (bx, by) in crossings:
+        if (_point_segment_m(mx, my, x1, y1, ax, ay, bx, by) <= BRIDGE_CROSSING_MATCH_M
+                and _point_segment_m(mx, my, x2, y2, ax, ay, bx, by) <= BRIDGE_CROSSING_MATCH_M):
+            return True
+    return False
+
+
 def get_street_graph(game_map, points, current_year: int, bounds=None, margin_cells: int = 1) -> StreetGraph | None:
     """Street graph covering the given grid points. None when no road data is loaded.
 
@@ -440,7 +501,8 @@ def get_street_graph(game_map, points, current_year: int, bounds=None, margin_ce
     lat0, lat1, lon0, lon1 = _cell_range_for_points(points, game_map, b, margin_cells)
     sig = ru._spatial_index_bounds_signature(game_map)
     year = int(current_year)
-    key = (sig, _road_year_bucket(ru, year))
+    crossings = _open_land_crossings(game_map, year)
+    key = (sig, _road_year_bucket(ru, year), len(crossings))
     graph = _GRAPH_CACHE.get(key)
     if graph is not None and len(graph.nodes) > _MAX_GRAPH_NODES:
         graph = None
@@ -465,7 +527,7 @@ def get_street_graph(game_map, points, current_year: int, bounds=None, margin_ce
     polys: dict = {}
     for cell in missing:
         graph.loaded_cells.add(cell)
-        for _name, road, i in index.get(cell, ()):
+        for name, road, i in index.get(cell, ()):
             seg_key = (id(road), i)
             if seg_key in seen:
                 pair = graph._seg_pairs.get(seg_key)
@@ -485,6 +547,9 @@ def get_street_graph(game_map, points, current_year: int, bounds=None, margin_ce
                 continue
             (x1, y1), (x2, y2) = poly[i], poly[i + 1]
             pair = graph.add_street_segment(x1, y1, x2, y2)
+            if (pair is None and graph._dist_m(x1, y1, x2, y2) > MAX_STREET_SEGMENT_M
+                    and _is_open_bridge_span(graph, name, x1, y1, x2, y2, crossings)):
+                pair = graph.add_bridge_span(x1, y1, x2, y2)
             if pair is not None:
                 graph._seg_pairs[seg_key] = pair
     graph.finalize()
@@ -685,6 +750,133 @@ def find_ai_street_route(
         keep.add(idx)
         keep.add(idx + 1)
     return _simplify(points, keep, graph.mx, graph.my)
+
+
+SNAP_SEARCH_RADII_M = (60.0, 250.0, 1000.0, 3000.0)   # how far a clicked point looks for a street
+SNAP_MAX_DETOUR = 3.0                                 # longest snapped street route vs the straight line
+SNAP_WATER_CROSSING_PENALTY = 4.0   # a straight water crossing counts this many times its length,
+                                    # so a bridge that is a longer way round is still preferred
+SNAP_BRIDGE_MAX_DETOUR = 6.0        # farthest street route searched when only water lies between
+
+
+def _nearest_street_segment(graph: StreetGraph, x: float, y: float, max_m: float):
+    """(distance m, (px, py), (node a, node b)) for the closest point on a real street segment
+    (data jumps are not in the graph), preferring streets that are part of a usable network;
+    None when no street is within ``max_m``."""
+    px, py = x * graph.mx, y * graph.my
+    nodes = graph.nodes
+    for radius in SNAP_SEARCH_RADII_M:
+        radius = min(radius, max_m)
+        best = scrap = None
+        for a, b in graph._segments_near(x, y, radius):
+            (x1, y1), (x2, y2) = nodes[a], nodes[b]
+            ax, ay, bx, by = x1 * graph.mx, y1 * graph.my, x2 * graph.mx, y2 * graph.my
+            dx, dy = bx - ax, by - ay
+            den = dx * dx + dy * dy
+            t = 0.0 if den <= 0 else max(0.0, min(1.0, ((px - ax) * dx + (py - ay) * dy) / den))
+            d = math.hypot(px - (ax + t * dx), py - (ay + t * dy))
+            if d > radius:
+                continue
+            hit = (d, (x1 + t * (x2 - x1), y1 + t * (y2 - y1)), (a, b))
+            if graph.component_size(a) >= MIN_ROUTABLE_COMPONENT:
+                if best is None or d < best[0]:
+                    best = hit
+            elif scrap is None or d < scrap[0]:
+                scrap = hit
+        if best is not None:
+            return best
+        if radius >= max_m:
+            return scrap
+    return None
+
+
+def snap_point_and_route(game_map, point, prev=None, prev_snapped: bool = False,
+                         current_year: int = 1830, bounds=None, max_snap_grid: float = 3.0):
+    """Snap ``point`` to the nearest point on a street and route to it along the streets from
+    ``prev`` (the route point before it), like a navigation app. Returns (snapped point, path,
+    snapped): ``path`` is the street vertices between ``prev`` and the snapped point (the shortest
+    way along the street polylines; [] when there is no ``prev``, both are on the same street
+    segment, or no street route exists), ``snapped`` False when no street is near.
+    ``prev_snapped``: ``prev`` is itself on a street; otherwise the route starts at the nearest
+    point on a street to it."""
+    x, y = float(point[0]), float(point[1])
+    pts = [(x, y)]
+    if prev is not None:
+        prev = (float(prev[0]), float(prev[1]))
+        if math.hypot(prev[0] - x, prev[1] - y) <= MAX_ROUTE_SPAN_GRID:
+            pts.append(prev)
+        else:
+            prev = None   # (too far apart to route: the connection stays straight)
+    graph = get_street_graph(game_map, pts, current_year, bounds, margin_cells=1 if len(pts) == 1 else 2)
+    if graph is None or not graph.nodes:
+        return (x, y), [], False
+    unit_m = max(graph.mx, graph.my)
+    hit = _nearest_street_segment(graph, x, y, max_snap_grid * unit_m)
+    if hit is None:
+        return (x, y), [], False
+    _d, q, (qa, qb) = hit
+    if prev is None:
+        return q, [], True
+    start = _nearest_street_segment(graph, prev[0], prev[1], (0.05 if prev_snapped else max_snap_grid) * unit_m)
+    if start is None:
+        return q, [], True
+    _ds, p0, (pa, pb) = start
+    lead = [] if prev_snapped or math.hypot(p0[0] - prev[0], p0[1] - prev[1]) < 1e-9 else [p0]
+    if {pa, pb} == {qa, qb}:
+        return q, lead, True   # the same street segment: straight along it
+    nodes = graph.nodes
+    straight = math.hypot(q[0] - p0[0], q[1] - p0[1])
+
+    def street_route(limit):
+        best = None
+        for s in (pa, pb):
+            head = math.hypot(nodes[s][0] - p0[0], nodes[s][1] - p0[1])
+            for g in (qa, qb):
+                tail = math.hypot(nodes[g][0] - q[0], nodes[g][1] - q[1])
+                if s == g:
+                    total, node_path = head + tail, [s]
+                else:
+                    dist, prev_of = graph.shortest_paths(s, g, max_dist=limit)
+                    if g not in dist or dist[g] > limit:
+                        continue
+                    total, node_path = head + dist[g] + tail, graph.path_to(prev_of, g)
+                if best is None or total < best[0]:
+                    best = (total, node_path)
+        return best
+
+    best = street_route(SNAP_MAX_DETOUR * straight + 1.0)
+    crossing = []
+    if best is None:
+        # Nothing along the streets within an ordinary detour, usually because water lies
+        # between: the route to the shore, one straight crossing and on from the far shore,
+        # unless a bridge (or tunnel) gets there for less than the crossing counts
+        # (SNAP_WATER_CROSSING_PENALTY times its length), even if it is a longer way round.
+        try:
+            crossing = find_ai_street_route(game_map, p0[0], p0[1], q[0], q[1], current_year, bounds,
+                                            max_snap_grid=0.3)
+        except Exception:
+            crossing = []
+        limit = SNAP_BRIDGE_MAX_DETOUR * straight + 1.0
+        if crossing:
+            legs = [math.hypot(b[0] - a[0], b[1] - a[1]) for a, b in zip(crossing, crossing[1:])]
+            ends = (math.hypot(crossing[0][0] - p0[0], crossing[0][1] - p0[1])
+                    + math.hypot(crossing[-1][0] - q[0], crossing[-1][1] - q[1]))
+            in_water = _water_checker(game_map)
+            wet = sum(leg for leg, a, b in zip(legs, crossing, crossing[1:])
+                      if _chord_water_fraction(in_water, a[0], a[1], b[0], b[1]) >= MIN_WATER_FRACTION)
+            cost = sum(legs) + ends + (SNAP_WATER_CROSSING_PENALTY - 1.0) * wet
+            limit = min(limit, cost)
+        best = street_route(limit)
+    if best is not None:
+        full = [prev] + lead + [nodes[n] for n in best[1]] + [q]
+        full = _simplify(full, set(), graph.mx, graph.my)
+    elif crossing:
+        full = [prev] + lead + [(float(c[0]), float(c[1])) for c in crossing] + [q]
+    else:
+        return q, lead, True
+    path = [pt for pt in full[1:-1]
+            if math.hypot(pt[0] - prev[0], pt[1] - prev[1]) > 1e-7 and math.hypot(pt[0] - q[0], pt[1] - q[1]) > 1e-7]
+    return q, path, True
 
 
 AVOID_LINE_M = 25.0
