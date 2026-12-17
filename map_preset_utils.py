@@ -533,26 +533,6 @@ def route_turn_angle_degrees(p0, p1, p2) -> float:
     return math.degrees(math.acos(cos_a))
 
 
-def route_exceeds_max_turn(
-    points: list,
-    max_turn_degrees: float,
-    *,
-    min_segment_grid: float = 0.025,
-) -> bool:
-    """True if any interior vertex turns sharper than ``max_turn_degrees``."""
-    pts = _polyline_xy_points(points)
-    if len(pts) < 3:
-        return False
-    for i in range(1, len(pts) - 1):
-        l1 = math.hypot(pts[i][0] - pts[i - 1][0], pts[i][1] - pts[i - 1][1])
-        l2 = math.hypot(pts[i + 1][0] - pts[i][0], pts[i + 1][1] - pts[i][1])
-        if l1 < min_segment_grid or l2 < min_segment_grid:
-            continue
-        if route_turn_angle_degrees(pts[i - 1], pts[i], pts[i + 1]) > float(max_turn_degrees):
-            return True
-    return False
-
-
 def polyline_has_reverse_corridor(points: list, tolerance: float) -> bool:
     """True when two non-adjacent segments run opposite directions on the same corridor."""
     pts = _polyline_xy_points(points)
