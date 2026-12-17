@@ -675,6 +675,11 @@ TRAIN_HOUR_FLAT_RATES = {
 }
 
 
+# Each car attached to a trainset adds this share of the trainset's train-hour price (fuel, crew
+# and upkeep) to its running costs (16 December 2026).
+RUNNING_COST_SHARE_PER_CAR = 0.05
+
+
 def train_hour_flat_rates(year: int) -> dict:
     """{item: price of one train-hour} in ``year`` (inflation included)."""
     from inflation_utils import get_inflation_factor
@@ -977,9 +982,9 @@ def format_schedule_frequency(frequency: float) -> str:
     return f"{freq:.2f}".rstrip('0').rstrip('.') + "/hr"
 
 # --- Rail / bus route geometry (grid units; ~1 unit ≈ 1 km on standard maps) ---
-# Maximum heading change at a vertex (degrees). Blocks U-turns and hairpins on rail lines.
+# AI route planning only (no building rule): AI train routes avoid corners sharper than this
+# (degrees of heading change at a vertex).
 MAX_TRAIN_ROUTE_TURN_DEGREES = 105
-MAX_BUS_ROUTE_TURN_DEGREES = 145
 # Ignore OSM micro-vertices shorter than this when checking turn angles.
 ROUTE_TURN_CHECK_MIN_SEGMENT_GRID = 0.025
 

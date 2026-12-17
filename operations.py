@@ -160,7 +160,7 @@ def _ai_line_doubles_back(points: list, game_map: Map) -> bool:
     return bool(polyline_has_self_overlap(points, tolerance=ai_grid_polyline_overlap_tolerance(game_map)))
 
 
-def _ai_route_has_backtracking(points: list, game_map: Map) -> bool:
+def _ai_route_has_backtracking(points: list, game_map: Map, *, sharp_turns: bool = True) -> bool:
     """True when a route doubles back (loops, hairpins, parallel reverse legs, excessive detours)."""
     if not points or len(points) < 2:
         return False
@@ -198,7 +198,8 @@ def _ai_route_has_backtracking(points: list, game_map: Map) -> bool:
                 return True
             # Street-following routes turn 90 degrees at intersections; the sharp-turn test only
             # makes sense for free-drawn chords on maps without road data.
-            if not _ai_land_straight_limit_applies(game_map):
+            # (AI planning only: turns are no building rule, so the rule check passes sharp_turns=False.)
+            if sharp_turns and not _ai_land_straight_limit_applies(game_map):
                 for i in range(1, len(pts) - 1):
                     if route_turn_angle_degrees(pts[i - 1], pts[i], pts[i + 1]) >= float(AI_ROUTE_BACKTRACK_TURN_DEGREES):
                         return True
@@ -253,35 +254,6 @@ def _route_exceeds_max_turn_except_water_corners(
         if route_turn_angle_degrees(pts[i - 1], pts[i], pts[i + 1]) > float(max_turn_degrees):
             return True
     return False
-
-
-def _validate_route_geometry(
-    points: list,
-    game_map: Map,
-    *,
-    is_bus_line: bool = False,
-    is_ferry_line: bool = False,
-    skip_osm: bool = False,
-) -> None:
-    """Reject routes that exceed turn limits (rail and bus; not ferries). Backtracking is AI-only."""
-    if is_ferry_line or not points or len(points) < 3:
-        return
-    from game_presets import (
-        MAX_BUS_ROUTE_TURN_DEGREES,
-        MAX_TRAIN_ROUTE_TURN_DEGREES,
-        ROUTE_TURN_CHECK_MIN_SEGMENT_GRID,
-    )
-
-    max_turn = MAX_BUS_ROUTE_TURN_DEGREES if is_bus_line else MAX_TRAIN_ROUTE_TURN_DEGREES
-    min_seg = ROUTE_TURN_CHECK_MIN_SEGMENT_GRID
-    if _route_exceeds_max_turn_except_water_corners(
-        game_map, points, max_turn, min_segment_grid=min_seg, skip_osm=skip_osm,
-    ):
-        kind = 'Bus' if is_bus_line else 'Train'
-        raise ValueError(
-            f"{kind} routes cannot turn more than {int(max_turn)}° at a corner. "
-            "Use a gentler curve or a longer alignment."
-        )
 
 
 def _route_segment_is_water_crossing(
@@ -1558,12 +1530,6 @@ def _validate_land_line_route_for_build_impl(
     if is_ferry_line or not route_points or len(route_points) < 2:
         return {'success': True}
 
-    if not for_extension:
-        # (AI fast-path builds too: corner angles are rules for everyone)
-        _validate_route_geometry(
-            route_points, game_map, is_bus_line=is_bus_line, is_ferry_line=is_ferry_line,
-            skip_osm=skip_osm,
-        )
     if plan_checks_active() and _ai_land_straight_limit_applies(game_map):
         # Street rule for every AI land build, fast path included: OSM polylines, connectors
         # of at most 10 m, longer off-street segments only as water crossings. Commuter rail may
@@ -1595,7 +1561,7 @@ def _validate_land_line_route_for_build_impl(
         if for_extension:
             if _ai_line_doubles_back(route_points, game_map):
                 raise ValueError("This extension would double back on the line.")
-        elif _ai_route_has_backtracking(route_points, game_map):
+        elif _ai_route_has_backtracking(route_points, game_map, sharp_turns=False):
             raise ValueError("This route doubles back on itself.")
         if commuter_rail and not is_bus_line:
             # An AI's commuter rail line has passed its own street rules above (straight runs

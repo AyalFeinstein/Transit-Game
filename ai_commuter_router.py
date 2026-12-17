@@ -657,8 +657,8 @@ def _finished_route(route: list, game_map, mx: float, my: float) -> list:
 
 
 def _tight_train_corner(pts: list, game_map):
-    """Index of the first corner sharper than trains may turn (the build's corner-angle rule,
-    operations._validate_route_geometry), or None."""
+    """Index of the first corner sharper than AI train routes take (AI planning only:
+    MAX_TRAIN_ROUTE_TURN_DEGREES; there is no building rule on turns), or None."""
     from game_presets import MAX_TRAIN_ROUTE_TURN_DEGREES, ROUTE_TURN_CHECK_MIN_SEGMENT_GRID
     from map_preset_utils import route_turn_angle_degrees
     from operations import _route_corner_borders_water_crossing
