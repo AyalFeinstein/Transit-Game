@@ -255,33 +255,6 @@ def _route_exceeds_max_turn_except_water_corners(
     return False
 
 
-def _route_violates_min_turn_radius_except_water_corners(
-    game_map: Map,
-    points: list,
-    min_radius_grid: float,
-    *,
-    min_segment_grid: float = 0.025,
-    skip_osm: bool = False,
-) -> bool:
-    from map_preset_utils import _polyline_xy_points, route_turn_angle_degrees, route_approx_turn_radius_grid
-
-    pts = _polyline_xy_points(points)
-    if len(pts) < 3:
-        return False
-    for i in range(1, len(pts) - 1):
-        if _route_corner_borders_water_crossing(game_map, pts, i, skip_osm=skip_osm):
-            continue
-        l1 = math.hypot(pts[i][0] - pts[i - 1][0], pts[i][1] - pts[i - 1][1])
-        l2 = math.hypot(pts[i + 1][0] - pts[i][0], pts[i + 1][1] - pts[i][1])
-        if l1 < min_segment_grid or l2 < min_segment_grid:
-            continue
-        if route_turn_angle_degrees(pts[i - 1], pts[i], pts[i + 1]) < 8.0:
-            continue
-        if route_approx_turn_radius_grid(pts[i - 1], pts[i], pts[i + 1]) < float(min_radius_grid):
-            return True
-    return False
-
-
 def _validate_route_geometry(
     points: list,
     game_map: Map,
@@ -296,7 +269,6 @@ def _validate_route_geometry(
     from game_presets import (
         MAX_BUS_ROUTE_TURN_DEGREES,
         MAX_TRAIN_ROUTE_TURN_DEGREES,
-        MIN_TRAIN_TURN_RADIUS_GRID,
         ROUTE_TURN_CHECK_MIN_SEGMENT_GRID,
     )
 
@@ -309,12 +281,6 @@ def _validate_route_geometry(
         raise ValueError(
             f"{kind} routes cannot turn more than {int(max_turn)}° at a corner. "
             "Use a gentler curve or a longer alignment."
-        )
-    if not is_bus_line and _route_violates_min_turn_radius_except_water_corners(
-        game_map, points, MIN_TRAIN_TURN_RADIUS_GRID, min_segment_grid=min_seg, skip_osm=skip_osm,
-    ):
-        raise ValueError(
-            "Turn radius is too tight for trains at one or more corners."
         )
 
 
@@ -1593,7 +1559,7 @@ def _validate_land_line_route_for_build_impl(
         return {'success': True}
 
     if not for_extension:
-        # (AI fast-path builds too: corner angles and turn radius are rules for everyone)
+        # (AI fast-path builds too: corner angles are rules for everyone)
         _validate_route_geometry(
             route_points, game_map, is_bus_line=is_bus_line, is_ferry_line=is_ferry_line,
             skip_osm=skip_osm,
@@ -3430,12 +3396,54 @@ class Operations:
                 })
         return suits
 
+    @staticmethod
+    def _trainset_similarity_key(broken, other) -> tuple:
+        """How unlike ``broken`` a trainset is (smaller is more alike): same locomotive model,
+        then the same kind and fuel, then the nearest capacity, speed and number of cars."""
+        a, b = getattr(broken, 'locomotive', None), getattr(other, 'locomotive', None)
+
+        def rel(x, y):
+            x, y = float(x or 0), float(y or 0)
+            return abs(x - y) / max(1.0, abs(x), abs(y))
+        return (
+            getattr(a, 'name', None) != getattr(b, 'name', None),
+            getattr(a, 'category', None) != getattr(b, 'category', None),
+            getattr(getattr(a, 'fuel', None), 'name', getattr(a, 'fuel', None))
+            != getattr(getattr(b, 'fuel', None), 'name', getattr(b, 'fuel', None)),
+            round(rel(broken.get_capacity(), other.get_capacity())
+                  + rel(getattr(a, 'average_speed', 0), getattr(b, 'average_speed', 0)), 6),
+            abs(len(getattr(broken, 'cars', None) or []) - len(getattr(other, 'cars', None) or [])),
+        )
+
+    def _replace_broken_down_trainset(self, player, broken, line, new_year: int):
+        """Put the company's most similar spare trainset (on no line, not in the workshop, able
+        to run on ``line``) on the line in place of ``broken``, which leaves the line for good
+        (it comes back from the workshop as a spare). Returns the replacement, or None when
+        there is no suitable spare (``broken`` then keeps its line, as before)."""
+        spares = [
+            ts for ts in (getattr(player, 'trainsets', None) or [])
+            if ts is not broken and not ts.get_line_assignment()
+            and getattr(ts, 'maintenance_year', None) is None
+        ]
+        line_name = line.name
+        for spare in sorted(spares, key=lambda ts: self._trainset_similarity_key(broken, ts)):
+            broken.assign_to_line(None)   # (frees its engineer for the replacement)
+            try:
+                self.assign_trainset_to_line(spare, line_name)
+            except Exception:
+                broken.assign_to_line(line_name)
+                continue
+            return spare
+        return None
+
     def process_train_maintenance(self, new_year: int) -> list:
         """Year end, each company's own event: trains back from the workshop return to their
         line (with the timetable the line had), then each train running on a line may need
-        maintenance (train_maintenance_chance) and runs on no line in ``new_year``. It stays
-        assigned to its line and returns at the next year end. Returns
-        [{'player_id', 'player', 'trainset', 'line', 'age'}] for the trains sent to the workshop."""
+        maintenance (train_maintenance_chance) and runs on no line in ``new_year``. The company's
+        most similar spare trainset takes its place on the line when it has one that can run
+        there (the broken one then comes back as a spare); otherwise it stays assigned to its
+        line and returns at the next year end. Returns [{'player_id', 'player', 'trainset',
+        'line', 'age', 'repair', 'replacement'}] for the trains sent to the workshop."""
         lines = self.game.get_map().get_lines_by_name() or {}
         sent = []
         for player in self.get_players():
@@ -3473,6 +3481,10 @@ class Operations:
                 ts.maintenance_year = int(new_year)
                 ts.maintenance_schedule = dict(getattr(line, 'schedule', None) or {})
                 line.vehicles.remove(ts)
+                replacement = self._replace_broken_down_trainset(player, ts, line, new_year)
+                if replacement is not None:
+                    ts.maintenance_schedule = None
+                    returned.add(id(replacement))   # (not itself checked for the workshop this year)
                 self.enforce_line_schedule_limits(line)
                 if repair > 0:
                     self.deduct_player_money(player, repair, "Old train repairs")
@@ -3480,6 +3492,8 @@ class Operations:
                     'player_id': self.get_player_id(player), 'player': player.get_name(),
                     'trainset': getattr(getattr(ts, 'locomotive', None), 'name', None) or 'Train',
                     'line': line.name, 'age': self.train_age(ts, new_year), 'repair': repair,
+                    'replacement': (getattr(getattr(replacement, 'locomotive', None), 'name', None) or 'Train')
+                    if replacement is not None else None,
                 })
         if sent:
             self.invalidate_ridership_cache()
@@ -4099,11 +4113,13 @@ class Operations:
                         category="Venture",
                     )
 
-    def _scale_line_construction_cost(self, cost: int) -> int:
-        """Construction cost of a line or extension: the global construction multiplier and the
-        line construction multiplier (LINE_CONSTRUCTION_COST_MULTIPLIER)."""
-        from game_presets import LINE_CONSTRUCTION_COST_MULTIPLIER
-        return max(1, int(self._scale_construction_cost(cost) * LINE_CONSTRUCTION_COST_MULTIPLIER))
+    def _scale_line_construction_cost(self, cost: int, bus_or_ferry: bool = False) -> int:
+        """Construction cost of a line or extension: the global construction multiplier, the
+        line construction multiplier (LINE_CONSTRUCTION_COST_MULTIPLIER) and the factor for the
+        kind of line (train, or bus and ferry)."""
+        from game_presets import LINE_CONSTRUCTION_COST_MULTIPLIER, line_construction_cost_factor
+        return max(1, int(self._scale_construction_cost(cost) * LINE_CONSTRUCTION_COST_MULTIPLIER
+                          * line_construction_cost_factor(bus_or_ferry)))
 
     def _scale_construction_cost(self, cost: int) -> int:
         """Apply global construction cost multiplier (line, extension, station, upgrade, ferry)."""
@@ -9335,7 +9351,7 @@ class Operations:
             # Calling _validate_ferry_route here blocks the UI for minutes on OSM maps.
             ferry_cost = max(15, int(total_length * FERRY_LENGTH_COST_PER_UNIT * LINE_COST_MULTIPLIER))
             return {
-                'cost': self._scale_line_construction_cost(ferry_cost),
+                'cost': self._scale_line_construction_cost(ferry_cost, bus_or_ferry=True),
                 'length': total_length,
                 'points_count': len(points),
                 'elevation_levels': list(elevation_levels)
@@ -9346,7 +9362,7 @@ class Operations:
             from game_presets import BUS_LINE_COST_FRACTION
             bus_cost = max(15, int(total_length * road_cost_per_unit * BUS_LINE_COST_FRACTION * LINE_COST_MULTIPLIER))
             return {
-                'cost': self._scale_line_construction_cost(bus_cost),
+                'cost': self._scale_line_construction_cost(bus_cost, bus_or_ferry=True),
                 'length': total_length,
                 'points_count': len(points),
                 'elevation_levels': list(elevation_levels)
@@ -10714,7 +10730,7 @@ class Operations:
             # Fast cost preview — full ferry validation runs in extend_line_complete.
             ferry_cost = max(15, int(total_length * FERRY_LENGTH_COST_PER_UNIT * LINE_COST_MULTIPLIER))
             return {
-                'cost': self._scale_line_construction_cost(ferry_cost),
+                'cost': self._scale_line_construction_cost(ferry_cost, bus_or_ferry=True),
                 'length': total_length,
                 'points_count': len(additional_points),
                 'elevation_levels': list(elevation_levels),
@@ -10723,7 +10739,7 @@ class Operations:
             from game_presets import BUS_LINE_COST_FRACTION
             bus_cost = max(15, int(total_length * road_cost_per_unit * BUS_LINE_COST_FRACTION * LINE_COST_MULTIPLIER))
             return {
-                'cost': self._scale_line_construction_cost(bus_cost),
+                'cost': self._scale_line_construction_cost(bus_cost, bus_or_ferry=True),
                 'length': total_length,
                 'points_count': len(additional_points),
                 'elevation_levels': list(elevation_levels),
