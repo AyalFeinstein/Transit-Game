@@ -533,20 +533,6 @@ def route_turn_angle_degrees(p0, p1, p2) -> float:
     return math.degrees(math.acos(cos_a))
 
 
-def route_approx_turn_radius_grid(p0, p1, p2) -> float:
-    """Approximate turn radius at ``p1`` using the shorter adjacent leg."""
-    angle = math.radians(route_turn_angle_degrees(p0, p1, p2))
-    if angle < math.radians(2.0):
-        return float('inf')
-    l1 = math.hypot(float(p1[0]) - float(p0[0]), float(p1[1]) - float(p0[1]))
-    l2 = math.hypot(float(p2[0]) - float(p1[0]), float(p2[1]) - float(p1[1]))
-    leg = min(l1, l2)
-    half = math.sin(angle * 0.5)
-    if half < 1e-9:
-        return float('inf')
-    return leg / (2.0 * half)
-
-
 def route_exceeds_max_turn(
     points: list,
     max_turn_degrees: float,

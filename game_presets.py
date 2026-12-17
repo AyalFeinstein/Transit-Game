@@ -594,6 +594,15 @@ LOAN_SEIZURE_DEBT_YEARS = 3
 LINE_MAINTENANCE_COST_MULTIPLIER = 3.5 * 0.85 * 1.2 * 0.9 * 1.05 * 0.9 * 1.1 * 0.9 * 1.1 * 1.4 * 1.2  # 5.555 (recurring costs raised 20% on 13 December 2026, after 40% earlier that day; raised 10% on 13 December 2026; recurring costs cut 10% on 12 December 2026; raised 10% on 11 December 2026; cut 10% on 7 December 2026, night; raised 5% later on 7 December 2026; cut 10% on 7 December 2026; raised 20% on 6 December 2026; was 2.975x, 5x, 3x, 2x, 4.56x, 2.28x, 4.5x and 3.5x)
 # Building a line or extension costs this many times the base construction cost.
 LINE_CONSTRUCTION_COST_MULTIPLIER = 1.575  # +40%, x1.5, then 3/4
+# On top of that, by kind of line: train lines (and their extensions) cost three times as much,
+# bus and ferry lines a quarter (16 December 2026).
+TRAIN_LINE_CONSTRUCTION_COST_FACTOR = 3.0
+BUS_FERRY_LINE_CONSTRUCTION_COST_FACTOR = 0.25
+
+
+def line_construction_cost_factor(is_bus_or_ferry: bool) -> float:
+    """Construction cost factor for a train line, or for a bus or ferry line."""
+    return BUS_FERRY_LINE_CONSTRUCTION_COST_FACTOR if is_bus_or_ferry else TRAIN_LINE_CONSTRUCTION_COST_FACTOR
 # New vehicles cost this many times their catalog base price (vehicle_presets).
 VEHICLE_PRICE_MULTIPLIER = 1.125  # x1.5, then 3/4
 # Yearly trainset maintenance is the vehicles' own maintenance cost times this (tripled, halved,
@@ -971,9 +980,7 @@ def format_schedule_frequency(frequency: float) -> str:
 # Maximum heading change at a vertex (degrees). Blocks U-turns and hairpins on rail lines.
 MAX_TRAIN_ROUTE_TURN_DEGREES = 105
 MAX_BUS_ROUTE_TURN_DEGREES = 145
-# Minimum approximate turn radius for rail (meters-scale when 1 grid unit ≈ 1 km).
-MIN_TRAIN_TURN_RADIUS_GRID = 0.035
-# Ignore OSM micro-vertices shorter than this when checking turn angle / radius.
+# Ignore OSM micro-vertices shorter than this when checking turn angles.
 ROUTE_TURN_CHECK_MIN_SEGMENT_GRID = 0.025
 
 # Stations placed in water must be within this distance of land (meters).
