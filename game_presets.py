@@ -884,6 +884,23 @@ def long_distance_fare_multiplier(route_miles: float) -> float:
     return 1.0 + (LONG_DISTANCE_FARE_MAX_MULTIPLIER - 1.0) * share
 
 
+# Riders pay more for a better line: a line's quality (1 to LINE_QUALITY_FARE_MAX, from its
+# maintenance workers and rolling stock) multiplies the fare they accept by
+# 1 + QUALITY_FARE_BONUS_PER_POINT x (quality - 1): 1x at quality 1, 1.4x at quality 3.
+QUALITY_FARE_BONUS_PER_POINT = 0.2
+LINE_QUALITY_FARE_MAX = 3.0
+
+
+def quality_fare_multiplier(quality: float) -> float:
+    """How many times the year's fare riders accept on a line of this quality (1x to 1.4x)."""
+    try:
+        q = float(quality if quality is not None else 1.0)
+    except (TypeError, ValueError):
+        q = 1.0
+    q = max(1.0, min(LINE_QUALITY_FARE_MAX, q))
+    return 1.0 + QUALITY_FARE_BONUS_PER_POINT * (q - 1.0)
+
+
 # Riders care how often trains come. The share of possible riders who take a line is
 # multiplied by frequency_ridership_factor(trains/hour in the period they travel): nobody rides a
 # line in a period it does not run, RIDERSHIP_FREQUENCY_MIN_FACTOR with very rare service, rising
