@@ -37,6 +37,12 @@ SALARY_MULTIPLIER_MIN = 0.5
 SALARY_MULTIPLIER_MAX = 5.0
 
 
+def pay_below_demand(pay: float, demand: float) -> bool:
+    """True when ``pay`` is less than the least the workers accept, compared as shown (to two
+    decimals, e.g. 1.10x): pay of 1.1x meets a demand shown as 1.10x."""
+    return round(float(pay), 2) < round(float(demand or 0), 2)
+
+
 def clamp_salary_multiplier(multiplier: float) -> float:
     return max(SALARY_MULTIPLIER_MIN, min(SALARY_MULTIPLIER_MAX, float(multiplier)))
 
@@ -97,7 +103,7 @@ class WorkerRental:
 
     def is_underpaid(self) -> bool:
         """Paid less than the least the workers accept."""
-        return self.get_salary_multiplier() < float(self.demanded_multiplier or 0) - 1e-6
+        return pay_below_demand(self.get_salary_multiplier(), self.demanded_multiplier)
 
     def advance_turn(self, current_year: int):
         """Year end: count down a strike, or start one when the workers are still underpaid a

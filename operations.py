@@ -13237,6 +13237,21 @@ class Operations:
         # Remove completed builds from queue
         self.game.build_queue = [b for b in self.game.build_queue if b not in completed_builds]
 
+        # Construction workers whose job is done move straight on to the company's other jobs
+        # (instead of standing idle until the next year end).
+        freed = []
+        for build in completed_builds:
+            owner = build.get('player')
+            if (owner is not None and self.build_needs_construction_workers(build)
+                    and int(build.get('assigned_workers', 0) or 0) > 0 and all(owner is not p for p in freed)):
+                freed.append(owner)
+        for owner in freed:
+            try:
+                if not self.is_player_eliminated(owner):
+                    self.auto_assign_unassigned_workers(owner)
+            except Exception:
+                pass
+
         # (Finished lines go into service when their owner gives them vehicles and a timetable on
         # its next turn, AI or human alike: the AIs used to get theirs automatically here.)
     
