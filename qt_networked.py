@@ -13197,7 +13197,8 @@ Static map (PyQt6-WebEngine not available). Run: poetry install && poetry run py
                 """The row's label at this pay: the strike warning shows only while the pay is
                 below the least the workers accept (and goes as soon as it is raised enough)."""
                 info = on_strike_info
-                if not info and float(multiplier) < floor - 1e-6:
+                from worker import pay_below_demand
+                if not info and pay_below_demand(multiplier, floor):
                     info = (f"<span style='color: #c60; font-weight: bold;'> [Strike warning: they accept no "
                             f"less than {floor:.2f}x]</span>")
                 return (f"  {worker_type.name} Salary Multiplier ({worker_count} {worker_type.name.lower()}s,"
