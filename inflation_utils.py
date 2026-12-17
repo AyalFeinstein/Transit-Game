@@ -52,8 +52,10 @@ def inflate_economic_value(
     return max(1, int(round(float(base_amount) * factor)))
 
 
-# The ceiling of acceptable fares at the end of the timeline (it rises evenly from $0.10). Longer
-# lines accept more than this (game_presets.long_distance_fare_multiplier, up to 5x).
+# The base fare riders accept at the start of the timeline (1830), and the ceiling it rises to
+# evenly by the end. A line's own limit is this times its distance and quality multipliers
+# (game_presets.long_distance_fare_multiplier, game_presets.quality_fare_multiplier).
+FARE_AT_START = 0.03
 FARE_CAP_AT_END = 3.50
 
 
@@ -62,12 +64,13 @@ def get_nominal_fare_cap(
     *,
     start_year: int = DEFAULT_START_YEAR,
     end_year: int = DEFAULT_END_YEAR,
-    min_real_fare: float = 0.1,
+    min_real_fare: float = FARE_AT_START,
     max_real_fare: float = FARE_CAP_AT_END,
     inflation_max_factor: float = 5.5,
 ) -> tuple[float, float]:
-    """Nominal min/max acceptable fare ($0.10 floor; ceiling rises from $0.10 to FARE_CAP_AT_END
-    ($3.50) by end_year; longer lines accept more: game_presets.long_distance_fare_multiplier).
+    """Nominal min/max acceptable base fare (FARE_AT_START, 3 cents, floor; ceiling rises from it
+    to FARE_CAP_AT_END ($3.50) by end_year). A line's own limit multiplies the ceiling by its
+    distance and quality multipliers (Operations.get_line_max_acceptable_fare).
 
     Fares are not inflation-scaled — only player/AI fare changes move the charged amount.
     ``inflation_max_factor`` is accepted for API compatibility and ignored.
@@ -81,17 +84,17 @@ def get_nominal_fare_cap(
     return min_real_fare, max_fare
 
 
-FARE_QUARTER_DOLLARS = 0.05  # fares move in 5-cent steps (the name predates the change from 25 cents)
+FARE_QUARTER_DOLLARS = 0.01  # fares move in 1-cent steps (the name predates the change from 25 cents)
 
 
 def round_fare_to_quarter(dollars: float) -> float:
-    """Round a fare to the nearest fare step (FARE_QUARTER_DOLLARS, 5 cents)."""
+    """Round a fare to the nearest fare step (FARE_QUARTER_DOLLARS, 1 cent)."""
     q = round(float(dollars) / FARE_QUARTER_DOLLARS)
     return round(q * FARE_QUARTER_DOLLARS, 2)
 
 
 def format_fare_display(dollars: float) -> str:
-    """Format a fare for UI labels ($0.10, $1.25, etc.)."""
+    """Format a fare for UI labels ($0.03, $1.25, etc.)."""
     fare = round_fare_to_quarter(dollars)
     if abs(fare - round(fare)) < 1e-9:
         return f"${fmt_money(int(fare))}"

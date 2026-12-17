@@ -780,14 +780,15 @@ def _ok_only_popup_as_message(kind: str):
         level = {'critical': 'urgent', 'warning': 'important'}.get(kind)
         window.add_message(label + flat, popup=True, level=level)
         if kind != 'information':
-            # A warning raised inside an open dialog also shows by the pointer, where the player is.
+            # A warning raised inside an open dialog (an Assign or Build dialog refusing what was
+            # asked) still pops up: the dialog stays open, and the Messages list behind it is not
+            # where the player is looking, so otherwise its button seems to do nothing.
             try:
-                from PyQt6.QtGui import QCursor
-                from PyQt6.QtWidgets import QToolTip
-                if QApplication.activeModalWidget() is not None:
-                    QToolTip.showText(QCursor.pos(), flat[:300])
+                modal = QApplication.activeModalWidget()
             except Exception:
-                pass
+                modal = None
+            if modal is not None:
+                return original(parent if parent is not None else modal, title, text, *args, **kwargs)
         return QMessageBox.StandardButton.Ok
     show._ok_only_wrapper = True
     return show
@@ -7887,6 +7888,14 @@ class MainWindow(QMainWindow):
 
             schedule_summary_label = QLabel("")
             schedule_layout.addWidget(schedule_summary_label)
+            workshop_trains = self.operations.line_trains_in_workshop(line)
+            if workshop_trains:
+                limited = QLabel(
+                    f"<b>Schedule {self.operations.SCHEDULE_MAINTENANCE_NOTE}</b> this year: "
+                    f"{len(workshop_trains)} train(s) in the workshop and no spare trainset to take their place.")
+                limited.setStyleSheet("color: #c60;")
+                limited.setWordWrap(True)
+                schedule_layout.addWidget(limited)
 
             def refresh_schedule_summary():
                 schedule_summary_label.setText(
@@ -12384,7 +12393,7 @@ Static map (PyQt6-WebEngine not available). Run: poetry install && poetry run py
         grid.setHorizontalSpacing(8)
         grid.setVerticalSpacing(1)
         settled = report.get('year')
-        heads = ("", f"{settled} (settled)" if settled else "Last year", f"{year} (expected)")
+        heads = ("", f"{settled} (previous year)" if settled else "Previous year", f"{year} (expected)")
         for c, head in enumerate(heads):
             h = QLabel(f"<i>{head}</i>")
             if c:
@@ -12430,7 +12439,7 @@ Static map (PyQt6-WebEngine not available). Run: poetry install && poetry run py
         holder.setLayout(grid)
         layout.addWidget(holder)
         if not t:
-            layout.addWidget(QLabel("No year has been settled yet."))
+            layout.addWidget(QLabel("There is no previous year yet."))
         lines = report.get('lines') or []
         if not lines:
             return
@@ -12640,7 +12649,7 @@ Static map (PyQt6-WebEngine not available). Run: poetry install && poetry run py
             self.ai_watch_finances_up_text.setPlainText("\n".join(up_lines))
 
     def _fare_slider_quarter_bounds(self) -> tuple[int, int]:
-        """Slider range in 5-cent steps: the fare guideline's minimum ($0.10) to $15.00 times the
+        """Slider range in 1-cent steps: the 1830 base fare (3 cents) to $15.00 times the
         long-distance multiplier (long lines may charge up to 5x the year's cap)."""
         from game_presets import LONG_DISTANCE_FARE_MAX_MULTIPLIER
         from inflation_utils import FARE_QUARTER_DOLLARS, get_nominal_fare_cap
@@ -12693,9 +12702,9 @@ Static map (PyQt6-WebEngine not available). Run: poetry install && poetry run py
         fare_slider.setMaximum(max_fare_quarters)
         fare_slider.setValue(current_quarters)
         fare_slider.setSingleStep(1)
-        fare_slider.setPageStep(20)  # $1
+        fare_slider.setPageStep(int(round(0.10 / FARE_QUARTER_DOLLARS)))  # 10 cents
         fare_slider.setTickPosition(QSlider.TickPosition.TicksBelow)
-        fare_slider.setTickInterval(20)
+        fare_slider.setTickInterval(int(round(1.0 / FARE_QUARTER_DOLLARS)))  # $1
         fare_slider.setMinimumWidth(200)
 
         fare_label = QLabel(format_fare_display(current_fare))
@@ -12710,6 +12719,30 @@ Static map (PyQt6-WebEngine not available). Run: poetry install && poetry run py
         fare_slider.valueChanged.connect(update_fare)
         layout.addWidget(fare_slider)
         layout.addWidget(self._slider_number_box(fare_slider, FARE_QUARTER_DOLLARS, 2, prefix="$"))
+        accepted = self._line_accepted_fare_text(line)
+        if accepted:
+            accepted_label = QLabel(accepted)
+            accepted_label.setToolTip(
+                "Riders pay at most this fare: the year's base fare, times more on longer lines "
+                "(up to 5x at 20 miles) and on better lines (up to 1.4x at quality 3). "
+                "A higher fare earns nothing extra.")
+            layout.addWidget(accepted_label)
+
+    def _line_accepted_fare_text(self, line) -> str:
+        """'Riders accept up to $X (base $B × distance d × quality q)' for the Lines tab."""
+        from inflation_utils import format_fare_display
+        ops = self.operations
+        try:
+            if hasattr(line, 'update_quality'):
+                line.update_quality()
+            _, base = ops.get_nominal_fare_cap()
+            m = ops.get_line_fare_multipliers(line)
+            cap = ops.get_line_max_acceptable_fare(line)
+        except Exception:
+            return ""
+        return (f"Riders accept up to {format_fare_display(cap)} "
+                f"(base {format_fare_display(base)} × distance {m['distance']:.2f} "
+                f"× quality {m['quality']:.2f})")
     
     def DisplayLinesControls(self, player=None):
         if player is None:
@@ -12989,13 +13022,21 @@ Static map (PyQt6-WebEngine not available). Run: poetry install && poetry run py
                     cars = len(self.operations.get_trainset_cars(ts))
                     cap = self.operations.get_trainset_capacity(ts)
                     line_assignment = self.operations.get_trainset_line_assignment(ts)
-                    assignment_text = f" (Assigned to: {line_assignment})" if line_assignment else " (Unassigned)"
+                    in_workshop = self.operations.trainset_in_maintenance(ts)
+                    if in_workshop:
+                        back = (f"returns to {line_assignment} at the year end" if line_assignment
+                                else "a spare from the year end")
+                        assignment_text = f" (Temporarily unassigned: in the workshop, {back})"
+                    else:
+                        assignment_text = f" (Assigned to: {line_assignment})" if line_assignment else " (Unassigned)"
                     trainset_layout = QHBoxLayout()
                     unit = not getattr(getattr(ts, 'locomotive', None), 'can_have_railcars', True)
                     cars_text = "self-contained unit" if unit else f"{cars} cars"
                     trainset_label = QLabel(f"  Trainset {i+1}: {loco_name}, {cars_text}, Capacity: {cap}{assignment_text}")
                     trainset_layout.addWidget(trainset_label)
-                    if line_assignment:
+                    if in_workshop:
+                        pass   # (cannot be moved while in the workshop)
+                    elif line_assignment:
                         unassign_btn = QPushButton("Unassign")
                         def make_unassign_handler(t, p):
                             return lambda: self.on_unassign_trainset_for_trainset(t, p)
@@ -13030,6 +13071,25 @@ Static map (PyQt6-WebEngine not available). Run: poetry install && poetry run py
                     trainsets_section.addWidget(QLabel(f"  Trainset {i+1}: [Error loading]"))
         else:
             trainsets_section.addWidget(QLabel("  No trainsets"))
+        # Workshop: the trains being repaired this year.
+        try:
+            in_workshop_list = self.operations.player_trainsets_in_workshop(player)
+        except Exception:
+            in_workshop_list = []
+        workshop_header = QLabel(f"Workshop: {len(in_workshop_list)} trainset(s)")
+        workshop_header.setStyleSheet("font-weight: bold; font-size: 13px; margin-top: 6px;")
+        trainsets_section.addWidget(workshop_header)
+        if in_workshop_list:
+            numbers = {id(t): n + 1 for n, t in enumerate(trainsets or [])}
+            for ts in in_workshop_list:
+                loco_name = self.operations.get_trainset_locomotive_name(ts)
+                line_assignment = self.operations.get_trainset_line_assignment(ts)
+                after = (f"back on {line_assignment} at the year end (no spare could replace it)" if line_assignment
+                         else "replaced on its line by a spare; a spare itself from the year end")
+                trainsets_section.addWidget(QLabel(
+                    f"  Trainset {numbers.get(id(ts), '?')}: {loco_name} — in for maintenance this year; {after}"))
+        else:
+            trainsets_section.addWidget(QLabel("  No trainsets in the workshop"))
         # Buses and ferries: the spare ones can be put on a bus or ferry line.
         try:
             spare = self.operations.get_unassigned_road_and_water_vehicles(player)
