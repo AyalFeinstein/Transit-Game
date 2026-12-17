@@ -23,7 +23,7 @@ import re
 import time
 from typing import Optional
 
-from game_presets import FERRY_LENGTH_COST_PER_UNIT, AI_BOOTSTRAP_TURNS, AI_DEFAULT_DIFFICULTY, AI_DEFAULT_FOCUS, AI_EARLY_GROWTH_YEARS, AI_EARLY_PAYBACK_YEARS, AI_FOCUSES, AI_MAX_STRAIGHT_LAND_SEGMENT_GRID, AI_SECOND_LINE_BUILD_CHANCE_MIN, AI_SECOND_LINE_BUILD_CHANCE_MAX, AI_SUSTAINED_PROFIT_PAYBACK_YEARS, STARTING_MONEY
+from game_presets import FERRY_LENGTH_COST_PER_UNIT, line_construction_cost_factor, AI_BOOTSTRAP_TURNS, AI_DEFAULT_DIFFICULTY, AI_DEFAULT_FOCUS, AI_EARLY_GROWTH_YEARS, AI_EARLY_PAYBACK_YEARS, AI_FOCUSES, AI_MAX_STRAIGHT_LAND_SEGMENT_GRID, AI_SECOND_LINE_BUILD_CHANCE_MIN, AI_SECOND_LINE_BUILD_CHANCE_MAX, AI_SUSTAINED_PROFIT_PAYBACK_YEARS, STARTING_MONEY
 from money_format import fmt_money
 
 logger = logging.getLogger(__name__)
@@ -4667,7 +4667,7 @@ def _ai_extension_cost(ops, game_map, line_name, additional_points, extend_from_
         return 10 ** 12   # the extension breaks a building rule: never affordable
     except Exception:
         from game_presets import LINE_CONSTRUCTION_COST_MULTIPLIER
-        return int(estimate * LINE_CONSTRUCTION_COST_MULTIPLIER)
+        return int(estimate * LINE_CONSTRUCTION_COST_MULTIPLIER * line_construction_cost_factor(False))
 
 
 def _ai_fill_trainsets_with_railcars(ops, player, line, reserve: int) -> int:
@@ -6834,7 +6834,7 @@ def _ai_build_route_chunks_as_lines(
                 )
             elev = ['water'] * (len(pts) - 1)
             plen = _route_polyline_length(pts)
-            cost = max(15, int(FERRY_LENGTH_COST_PER_UNIT * plen))
+            cost = max(15, int(FERRY_LENGTH_COST_PER_UNIT * plen * line_construction_cost_factor(True)))
             if (budget is not None and cost > budget) or not _ai_can_afford_line_with_two_stations(ops, player, cost):
                 continue
             cost_info = {
@@ -7015,7 +7015,6 @@ def _ai_prepare_osm_route_points(points: list, game_map, min_seg: float = None) 
     from operations import (
         _ai_route_has_backtracking,
         _route_exceeds_max_turn_except_water_corners,
-        _route_violates_min_turn_radius_except_water_corners,
     )
 
     def _route_ok(route_pts: list) -> bool:
@@ -7023,20 +7022,11 @@ def _ai_prepare_osm_route_points(points: list, game_map, min_seg: float = None) 
             return False
         try:
             from game_presets import MAX_TRAIN_ROUTE_TURN_DEGREES, ROUTE_TURN_CHECK_MIN_SEGMENT_GRID
-            from game_presets import MIN_TRAIN_TURN_RADIUS_GRID
 
             if _route_exceeds_max_turn_except_water_corners(
                 game_map,
                 route_pts,
                 MAX_TRAIN_ROUTE_TURN_DEGREES,
-                min_segment_grid=ROUTE_TURN_CHECK_MIN_SEGMENT_GRID,
-                skip_osm=True,
-            ):
-                return False
-            if _route_violates_min_turn_radius_except_water_corners(
-                game_map,
-                route_pts,
-                MIN_TRAIN_TURN_RADIUS_GRID,
                 min_segment_grid=ROUTE_TURN_CHECK_MIN_SEGMENT_GRID,
                 skip_osm=True,
             ):
@@ -8193,7 +8183,7 @@ def _try_build_ferry_line(ops, player, game_map, spendable: int, current_year: i
                 break
         if overlaps:
             continue
-        cost = max(15, int(FERRY_LENGTH_COST_PER_UNIT * total_length))
+        cost = max(15, int(FERRY_LENGTH_COST_PER_UNIT * total_length * line_construction_cost_factor(True)))
         if cost > spendable or not _ai_can_afford_line_with_two_stations(ops, player, cost):
             continue
         elev = ['water'] * max(1, len(points) - 1)
@@ -10377,8 +10367,8 @@ def _try_build_osm_line_from_population_pairs(
         else:
             use_bus = mode_roll < 0.46 and ops.bus_lines_available(current_year)
         from game_presets import BUS_LINE_COST_FRACTION
-        bus_cost = max(15, int(total_length * road_cost_per_unit * BUS_LINE_COST_FRACTION * 1.5))
-        rail_cost = max(15, int(total_length * road_cost_per_unit * 1.5))
+        bus_cost = max(15, int(total_length * road_cost_per_unit * BUS_LINE_COST_FRACTION * 1.5 * line_construction_cost_factor(True)))
+        rail_cost = max(15, int(total_length * road_cost_per_unit * 1.5 * line_construction_cost_factor(False)))
         cost = bus_cost if use_bus else rail_cost
         ep_pop1 = _ai_population_at_anchor(game_map, p1[0], p1[1])
         ep_pop2 = _ai_population_at_anchor(game_map, p2[0], p2[1])
@@ -10478,8 +10468,8 @@ def _try_build_osm_line_from_population_pairs(
             continue
         total_length = _route_polyline_length(road_points)
         from game_presets import BUS_LINE_COST_FRACTION
-        bus_cost = max(15, int(total_length * road_cost_per_unit * BUS_LINE_COST_FRACTION * 1.5))
-        rail_cost = max(15, int(total_length * road_cost_per_unit * 1.5))
+        bus_cost = max(15, int(total_length * road_cost_per_unit * BUS_LINE_COST_FRACTION * 1.5 * line_construction_cost_factor(True)))
+        rail_cost = max(15, int(total_length * road_cost_per_unit * 1.5 * line_construction_cost_factor(False)))
         cost = bus_cost if use_bus else rail_cost
         if not mandatory_opener:
             street_cost_mult = _ai_route_off_street_cost_multiplier(
@@ -11095,7 +11085,7 @@ def _try_build_line_search(ops, player, game_map, spendable: int, current_year: 
         if _ai_population_near_point(game_map, p1[0], p1[1]) <= 0 or _ai_population_near_point(game_map, p2[0], p2[1]) <= 0:
             continue
         if is_ferry:
-            cost = max(15, int(FERRY_LENGTH_COST_PER_UNIT * dist))  # ferry cost formula
+            cost = max(15, int(FERRY_LENGTH_COST_PER_UNIT * dist * line_construction_cost_factor(True)))  # ferry cost formula
             elev = ['water'] * (len(points) - 1)
         else:
             cost = max(15, int(150 * dist * (0.5 if use_bus else 1.0)))

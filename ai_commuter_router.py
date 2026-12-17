@@ -657,11 +657,10 @@ def _finished_route(route: list, game_map, mx: float, my: float) -> list:
 
 
 def _tight_train_corner(pts: list, game_map):
-    """Index of the first corner sharper than trains may turn (the build's corner-angle and
-    turn-radius rules, operations._validate_route_geometry), or None."""
-    from game_presets import (MAX_TRAIN_ROUTE_TURN_DEGREES, MIN_TRAIN_TURN_RADIUS_GRID,
-                              ROUTE_TURN_CHECK_MIN_SEGMENT_GRID)
-    from map_preset_utils import route_approx_turn_radius_grid, route_turn_angle_degrees
+    """Index of the first corner sharper than trains may turn (the build's corner-angle rule,
+    operations._validate_route_geometry), or None."""
+    from game_presets import MAX_TRAIN_ROUTE_TURN_DEGREES, ROUTE_TURN_CHECK_MIN_SEGMENT_GRID
+    from map_preset_utils import route_turn_angle_degrees
     from operations import _route_corner_borders_water_crossing
     for i in range(1, len(pts) - 1):
         l1 = math.hypot(pts[i][0] - pts[i - 1][0], pts[i][1] - pts[i - 1][1])
@@ -671,8 +670,7 @@ def _tight_train_corner(pts: list, game_map):
         angle = route_turn_angle_degrees(pts[i - 1], pts[i], pts[i + 1])
         if angle <= 8.0:
             continue
-        if angle <= MAX_TRAIN_ROUTE_TURN_DEGREES and route_approx_turn_radius_grid(
-                pts[i - 1], pts[i], pts[i + 1]) >= MIN_TRAIN_TURN_RADIUS_GRID:
+        if angle <= MAX_TRAIN_ROUTE_TURN_DEGREES:
             continue
         if _route_corner_borders_water_crossing(game_map, pts, i):
             continue

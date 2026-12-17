@@ -4642,6 +4642,8 @@ class MainWindow(QMainWindow):
                 body = msg.split(": ", 1)[-1]
                 if body and (body in text or text in msg):
                     return
+        if self._duplicate_of_recent_message(msg, popup):
+            return
         current_year = self.operations.get_year() if self.operations else 1830
         if target is None:
             try:
@@ -4656,6 +4658,34 @@ class MainWindow(QMainWindow):
         self._game_messages.insert(0, (msg, current_year, target, level))
         self._prune_old_messages()
         self._refresh_messages_display()
+
+    DUPLICATE_MESSAGE_SECONDS = 5.0
+    DUPLICATE_MESSAGE_OVERLAP = 0.75
+
+    @staticmethod
+    def _message_words(msg: str) -> set:
+        return {w for w in re.findall(r"[a-z0-9$]+", (msg or '').lower()) if len(w) >= 3}
+
+    def _duplicate_of_recent_message(self, msg: str, popup: bool) -> bool:
+        """True when this says again what a message from a moment ago said: an OK pop-up turned
+        into a message after the action posted its own confirmation, or the other way round.
+        (Two messages the game posts itself are never merged: e.g. one strike warning per company.)"""
+        import time
+        now = time.monotonic()
+        words = self._message_words(msg)
+        recent = [r for r in getattr(self, '_recent_message_words', []) if now - r[0] <= self.DUPLICATE_MESSAGE_SECONDS]
+        duplicate = False
+        for _t, other, other_popup in recent:
+            if not (popup or other_popup) or not words or not other:
+                continue
+            shorter = min(len(words), len(other))
+            if len(words & other) >= self.DUPLICATE_MESSAGE_OVERLAP * shorter:
+                duplicate = True
+                break
+        if not duplicate:
+            recent.append((now, words, bool(popup)))
+        self._recent_message_words = recent[-12:]
+        return duplicate
 
     # Words that make a message urgent (bold red) or important (bold orange).
     _URGENT_MESSAGE_WORDS = ('strike', 'bankrupt', 'eliminated', 'seized', 'connection to the server lost',
@@ -4872,14 +4902,78 @@ class MainWindow(QMainWindow):
         """Each visible message's level, None once what it warned about is resolved."""
         return [None if level and self._message_resolved(msg) else level for msg, _t, level in visible]
 
-    def _message_icon(self, level, resolved: bool = False):
-        """Icon beside a message: urgent, important, resolved (a tick) or ordinary news."""
-        style = self.style()
-        pix = QStyle.StandardPixmap
-        if resolved:
-            return style.standardIcon(pix.SP_DialogApplyButton)
-        return style.standardIcon({'urgent': pix.SP_MessageBoxCritical,
-                                   'important': pix.SP_MessageBoxWarning}.get(level, pix.SP_MessageBoxInformation))
+    # What a message is about, for its icon (first match wins); anything else is game info.
+    _MESSAGE_CATEGORY_WORDS = (
+        ('workers', r"\b(strikes?|striking|workers?|engineers?|lawyers?|draft|salary|salaries|wages|hired|fired|rented)\b"),
+        ('law', r"\b(lawsuits?|sued|sues|laws?|lobby|lobbying|lobbied|court|damages|act|bill|congress)\b"),
+        ('trainsets', r"\b(trainsets?|railcars?|locomotives?|vehicles?|trains?|buses|ferries|boats?|workshop|maintenance)\b"),
+        ('lines', r"\b(lines?|extensions?|stations?|stops?|construction|track|routes?|built)\b"),
+    )
+
+    def _message_category(self, msg: str) -> str:
+        text = (msg or '').lower()
+        for category, pattern in self._MESSAGE_CATEGORY_WORDS:
+            if re.search(pattern, text):
+                return category
+        return 'info'
+
+    def _message_icon(self, category: str):
+        """Icon beside a message: lines, trainsets, workers, law, or the "i" for game info."""
+        cache = getattr(self, '_message_icon_cache', None)
+        if cache is None:
+            cache = self._message_icon_cache = {}
+        icon = cache.get(category)
+        if icon is None:
+            icon = cache[category] = self._draw_message_icon(category)
+        return icon
+
+    def _draw_message_icon(self, category: str):
+        if category not in ('lines', 'trainsets', 'workers', 'law'):
+            return self.style().standardIcon(QStyle.StandardPixmap.SP_MessageBoxInformation)
+        from PyQt6.QtCore import QPointF, QRectF
+        pm = QPixmap(32, 32)
+        pm.fill(QColor(0, 0, 0, 0))
+        p = QPainter(pm)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        ink = QColor('#37474f')
+        if category == 'lines':          # a route with three stops
+            p.setPen(QPen(QColor('#1565c0'), 4))
+            p.drawPolyline([QPointF(4, 26), QPointF(13, 12), QPointF(20, 20), QPointF(28, 6)])
+            p.setPen(QPen(QColor('#1565c0'), 2))
+            p.setBrush(QBrush(QColor('white')))
+            for x, y in ((4, 26), (20, 20), (28, 6)):
+                p.drawEllipse(QPointF(x, y), 3.5, 3.5)
+        elif category == 'trainsets':    # a train: body, window, wheels
+            p.setPen(QPen(ink, 2))
+            p.setBrush(QBrush(QColor('#c62828')))
+            p.drawRoundedRect(QRectF(4, 7, 24, 15), 3, 3)
+            p.setBrush(QBrush(QColor('#e3f2fd')))
+            p.drawRect(QRectF(8, 10, 7, 5))
+            p.drawRect(QRectF(18, 10, 7, 5))
+            p.setBrush(QBrush(ink))
+            p.drawEllipse(QPointF(10, 25), 3, 3)
+            p.drawEllipse(QPointF(22, 25), 3, 3)
+        elif category == 'workers':      # a person in a hard hat
+            p.setPen(QPen(ink, 2))
+            p.setBrush(QBrush(QColor('#ffcc80')))
+            p.drawEllipse(QPointF(16, 12), 5, 5)
+            p.setBrush(QBrush(QColor('#f9a825')))
+            p.drawChord(QRectF(10, 4, 12, 10), 0, 180 * 16)
+            p.drawLine(QPointF(8, 9), QPointF(24, 9))
+            p.setBrush(QBrush(QColor('#1565c0')))
+            p.drawRoundedRect(QRectF(8, 18, 16, 12), 4, 4)
+        else:                            # law: scales of justice
+            p.setPen(QPen(ink, 2.2))
+            p.drawLine(QPointF(16, 4), QPointF(16, 27))
+            p.drawLine(QPointF(10, 28), QPointF(22, 28))
+            p.drawLine(QPointF(5, 8), QPointF(27, 8))
+            p.setBrush(QBrush(QColor('#ffd54f')))
+            for cx in (7, 25):
+                p.drawLine(QPointF(cx, 8), QPointF(cx - 4, 18))
+                p.drawLine(QPointF(cx, 8), QPointF(cx + 4, 18))
+                p.drawChord(QRectF(cx - 5, 13, 10, 9), 180 * 16, 180 * 16)
+        p.end()
+        return QIcon(pm)
 
     def _check_resolved_messages(self):
         try:
@@ -4899,7 +4993,6 @@ class MainWindow(QMainWindow):
             years = [None] * len(visible)
         levels = self._message_levels_now(visible)
         self._shown_message_levels = levels
-        original_levels = [old for _m, _t, old in visible]
         visible = [(msg, target, level) for (msg, target, _old), level in zip(visible, levels)]
         if getattr(self, '_resolved_messages_timer', None) is None:
             self._resolved_messages_timer = QTimer(self)
@@ -4920,13 +5013,13 @@ class MainWindow(QMainWindow):
                         w._message_rows_styled = True
                     w.clear()
                     prev_year = None
-                    for (msg, target, level), was, year in zip(visible, original_levels, years):
+                    for (msg, target, level), year in zip(visible, years):
                         if prev_year is not None and year is not None and year != prev_year:
                             for sep in self._year_separator_items(year):   # between years
                                 w.addItem(sep)
                         if year is not None:
                             prev_year = year
-                        item = QListWidgetItem(self._message_icon(level, resolved=bool(was) and not level), msg)
+                        item = QListWidgetItem(self._message_icon(self._message_category(msg)), msg)
                         if level in self._MESSAGE_LEVEL_COLORS:
                             font = item.font()
                             font.setBold(True)
@@ -6113,8 +6206,13 @@ class MainWindow(QMainWindow):
             aged = f" ({age} years old)" if age is not None else ""
             repair = int(entry.get('repair', 0) or 0)
             bill = f" Repairs to the old train cost ${repair:,}." if repair > 0 else ""
-            self.add_message(f"Maintenance: {entry.get('player')}'s {entry.get('trainset')}{aged} on "
-                             f"{entry.get('line')} is in the workshop and will not run this year.{bill}")
+            if entry.get('replacement'):
+                self.add_message(f"Maintenance: {entry.get('player')}'s {entry.get('trainset')}{aged} broke down "
+                                 f"on {entry.get('line')}: a spare {entry.get('replacement')} took its place, and "
+                                 f"the broken train is in the workshop this year, then spare.{bill}")
+            else:
+                self.add_message(f"Maintenance: {entry.get('player')}'s {entry.get('trainset')}{aged} on "
+                                 f"{entry.get('line')} is in the workshop and will not run this year.{bill}")
         for entry in result.get('old_train_suits') or []:
             if entry.get('player_id') in ai_ids:
                 continue
