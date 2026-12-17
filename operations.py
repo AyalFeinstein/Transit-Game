@@ -4480,12 +4480,9 @@ class Operations:
                 line.update_quality()
             except (AttributeError, TypeError, ValueError):
                 pass
-        quality_multiplier = 1.0 + ((float(getattr(line, 'quality', 1.0) or 1.0) - 1.0) * 0.2)
-        sy = self.get_timeline_start_year()
-        ey = self.get_timeline_end_year()
         max_acceptable_fare = self.get_line_max_acceptable_fare(line, int(year))
         effective_fare = min(float(getattr(line, 'fare', 0) or 0), max_acceptable_fare)
-        return float(served) * effective_fare * quality_multiplier
+        return float(served) * effective_fare
 
     def trainset_annual_cost(self, trainset, year: int = None) -> int:
         """What owning one trainset really costs per year: maintenance, operating cost and
@@ -4591,13 +4588,14 @@ class Operations:
             line.schedule = saved_schedule
         if served <= 0:
             return 0.0
-        quality_multiplier = 1.0 + ((float(getattr(line, 'quality', 1.0) or 1.0) - 1.0) * 0.2)
-        _, max_fare = get_nominal_fare_cap(
-            year, start_year=self.get_timeline_start_year(), end_year=self.get_timeline_end_year(),
-        )
+        if hasattr(line, 'update_quality'):
+            try:
+                line.update_quality()
+            except (AttributeError, TypeError, ValueError):
+                pass
         max_fare = self.get_line_max_acceptable_fare(line, year)
         fare = min(float(getattr(line, 'fare', 0) or 0), max_fare)
-        return float(served) * fare * quality_multiplier
+        return float(served) * fare
 
     def compute_max_affordable_ai_schedule(self, line: Line, year: int = None) -> dict:
         """AI timetable: full feasible service (commuter-style lines thinner off-peak and at
@@ -5020,16 +5018,44 @@ class Operations:
             'last_year_fare_profit': int(self.get_line_previous_year_profit(line) or 0),
         }
 
+    SCHEDULE_MAINTENANCE_NOTE = "temporarily limited due to equipment maintenance"
+
+    def line_trains_in_workshop(self, line) -> list:
+        """The line's own trains in the workshop this year that no spare replaced (they stay
+        assigned to it and are off it until the year end)."""
+        name = getattr(line, 'name', None)
+        on_line = {id(v) for v in (getattr(line, 'vehicles', None) or [])}
+        out = []
+        for player in self.get_players():
+            for ts in (getattr(player, 'trainsets', None) or []):
+                if (name and ts.get_line_assignment() == name and id(ts) not in on_line
+                        and self.trainset_in_maintenance(ts)):
+                    out.append(ts)
+        return out
+
+    def line_schedule_limited_by_maintenance(self, line) -> bool:
+        """True when the line runs short this year: a train of its is in the workshop and no spare
+        could take its place."""
+        return bool(self.line_trains_in_workshop(line))
+
+    def player_trainsets_in_workshop(self, player) -> list:
+        """The company's trainsets in the workshop this year."""
+        return [ts for ts in (getattr(player, 'trainsets', None) or []) if self.trainset_in_maintenance(ts)]
+
     def get_line_schedule_display(self, line: Line) -> str:
-        """Public schedule summary (peak / off-peak / night trains per hour)."""
+        """Public schedule summary (peak / off-peak / night trains per hour), noting when it is
+        temporarily limited by trains in the workshop."""
         from game_presets import format_schedule_frequency
 
         sched = getattr(line, 'schedule', None) or {}
-        return (
+        text = (
             f"Peak: {format_schedule_frequency(sched.get('peak', 0))} · "
             f"Off peak: {format_schedule_frequency(sched.get('off_peak', 0))} · "
             f"Night: {format_schedule_frequency(sched.get('night', 0))}"
         )
+        if self.line_schedule_limited_by_maintenance(line):
+            text += f" ({self.SCHEDULE_MAINTENANCE_NOTE})"
+        return text
 
     def get_station_last_year_display_stats(self, station) -> dict:
         """Previous calendar year throughput and fare profit share for map/UI display."""
@@ -5583,16 +5609,26 @@ class Operations:
             max_factor=max_factor,
         )
 
-    def get_line_max_acceptable_fare(self, line, year: int = None) -> float:
-        """Highest fare riders accept on this line this year: the year's fare cap times the
-        long-distance multiplier for the line's length (game_presets.long_distance_fare_multiplier)."""
-        from game_presets import long_distance_fare_multiplier
-        _, cap = self.get_nominal_fare_cap(year)
+    def get_line_fare_multipliers(self, line) -> dict:
+        """What riders will pay on this line relative to the year's base fare: 'distance' (longer
+        lines, game_presets.long_distance_fare_multiplier) and 'quality' (better lines,
+        game_presets.quality_fare_multiplier)."""
+        from game_presets import long_distance_fare_multiplier, quality_fare_multiplier
         try:
             miles = float(line.route_length_miles()) if hasattr(line, 'route_length_miles') else 0.0
         except Exception:
             miles = 0.0
-        return float(cap) * long_distance_fare_multiplier(miles)
+        return {
+            'distance': long_distance_fare_multiplier(miles),
+            'quality': quality_fare_multiplier(getattr(line, 'quality', 1.0)),
+        }
+
+    def get_line_max_acceptable_fare(self, line, year: int = None) -> float:
+        """Highest fare riders accept on this line this year: the year's base fare cap times the
+        line's distance and quality multipliers (get_line_fare_multipliers)."""
+        _, cap = self.get_nominal_fare_cap(year)
+        m = self.get_line_fare_multipliers(line)
+        return float(cap) * m['distance'] * m['quality']
 
     def get_nominal_fare_cap(self, year: int = None) -> tuple[float, float]:
         from inflation_utils import get_nominal_fare_cap
@@ -6347,7 +6383,7 @@ class Operations:
 
     def raise_fares_with_inflation(self, old_year: int, new_year: int) -> None:
         """Every line's fare rises with the game's inflation from ``old_year`` to ``new_year``.
-        Fares are shown in 5-cent steps, so each line keeps its exact fare and small yearly rises
+        Fares are shown in 1-cent steps, so each line keeps its exact fare and small yearly rises
         add up; a fare its owner changed starts again from there."""
         from inflation_utils import get_inflation_factor, round_fare_to_quarter
         start, end = self.get_timeline_start_year(), self.get_timeline_end_year()
@@ -14317,10 +14353,12 @@ class Operations:
 
         sy = self.get_timeline_start_year()
         ey = self.get_timeline_end_year()
-        _, max_acceptable_fare = get_nominal_fare_cap(
-            int(current_year), start_year=sy, end_year=ey,
-        )
-        # Riders on longer lines accept up to 5x the year's cap.
+        # Riders on longer and better lines accept more than the year's base cap.
+        if hasattr(line, 'update_quality'):
+            try:
+                line.update_quality()
+            except (AttributeError, TypeError, ValueError):
+                pass
         max_acceptable_fare = self.get_line_max_acceptable_fare(line, int(current_year))
         effective_fare = min(line.fare, max_acceptable_fare)
         
@@ -14357,10 +14395,9 @@ class Operations:
             line.profit = 0
             return 0
         
-        line.update_quality()
-        quality_multiplier = 1.0 + ((line.quality - 1.0) * 0.2)
-        # Fare revenue: riders times fare (line quality nudges it up or down).
-        total_profit = actual_passengers * effective_fare * quality_multiplier
+        # Fare revenue: riders times the fare they pay (at most what they accept on this line,
+        # which its length and quality raise: get_line_max_acceptable_fare).
+        total_profit = actual_passengers * effective_fare
         
         # Apply event effects
         event_profit_multiplier = 1.0

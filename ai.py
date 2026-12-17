@@ -5082,7 +5082,7 @@ def _ai_line_year_result(ops, line_name: str, line):
 
 
 def _ai_rescue_fare(ops, line) -> Optional[float]:
-    """The fare (in $0.25 steps, within the year's limits for the line) the ridership model
+    """The fare (in 1-cent steps, within the year's limits for the line) the ridership model
     expects to bring in the most, if it beats the current fare by AI_RESCUE_FARE_MIN_GAIN."""
     import ridership_matrix
     from inflation_utils import round_fare_to_quarter
@@ -7727,7 +7727,8 @@ def _adjust_ai_fares(
     *,
     line_names: list = None,
 ) -> list:
-    """Move fares toward the timeline target in $0.25 steps when below cap."""
+    """Move fares toward the timeline target (times the line's quality multiplier, and for
+    commuter rail its distance multiplier) in 1-cent steps when below cap."""
     rng = rng or random.Random()
     map_lines = game_map.get_lines_by_name() or {}
     sy, ey = _timeline_year_span(ops)
@@ -7753,12 +7754,15 @@ def _adjust_ai_fares(
             continue   # (a losing line keeps the fare its rescue chose: _ai_rescue_losing_lines)
         line_target = target_fare
         raise_step = AI_FARE_RAISE_PER_YEAR
-        if _ai_line_service_type(line_name, line) == 'commuter' and not _line_is_ferry(line) \
-                and ops is not None and hasattr(ops, 'get_line_max_acceptable_fare'):
-            # Long-distance riders pay up to 5x the year's cap: commuter rail charges what its
-            # length allows, raising the fare in proportion.
+        if ops is not None and hasattr(ops, 'get_line_fare_multipliers'):
+            # Riders pay more on a better line (quality), and long-distance riders up to 5x the
+            # year's cap: every line charges for its quality, commuter rail for its length too,
+            # raising the fare in proportion.
+            m = ops.get_line_fare_multipliers(line)
+            factor = float(m.get('quality', 1.0))
+            if _ai_line_service_type(line_name, line) == 'commuter' and not _line_is_ferry(line):
+                factor *= float(m.get('distance', 1.0))
             line_cap = float(ops.get_line_max_acceptable_fare(line, current_year))
-            factor = line_cap / max(0.01, float(max_acceptable_fare))
             line_target = round_fare_to_quarter(max(min_fare, min(line_cap, target_fare * factor)))
             raise_step = AI_FARE_RAISE_PER_YEAR * max(1.0, factor)
         current_fare = round_fare_to_quarter(getattr(line, 'fare', line_target) or line_target)
