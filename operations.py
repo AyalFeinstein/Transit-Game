@@ -1689,12 +1689,26 @@ def _validate_land_line_route_for_build_impl(
     )
 
 
+# A networked game window leaves the street rule to the server: the window's own street data may
+# differ from the server's (another computer, a different Python that cannot read the pre-built
+# road index...), which used to force sound routes underground there. The server still checks
+# every route it is sent.
+STREET_RULES_CHECKED_BY_SERVER = False
+
+
+def set_street_rules_checked_by_server(on: bool) -> None:
+    global STREET_RULES_CHECKED_BY_SERVER
+    STREET_RULES_CHECKED_BY_SERVER = bool(on)
+
+
 def _validate_land_line_route_for_build(game_map: Map, route_points: list, **kwargs) -> dict:
     """Shared geometry, street, tile, and land-route checks for create and extend.
 
     Runs entirely on preset water/road data: live Overpass queries made this step take
     minutes on slow connections, and the preset data is what the cost preview already uses.
     """
+    if STREET_RULES_CHECKED_BY_SERVER and not plan_checks_active():
+        return {'success': True}   # (the server checks it: see STREET_RULES_CHECKED_BY_SERVER)
     ts = getattr(game_map, 'tile_system', None)
     prev = getattr(ts, '_preset_only_water', False) if ts else False
     if ts:
@@ -6424,9 +6438,9 @@ class Operations:
         per_pick = max(1, int(STARTING_BUSES_PER_PICK))
         for bus, _y in registry.get_buses_by_year(year) or []:
             capacity = int(getattr(bus, 'capacity', 0) or 0)
-            options.append({'key': f"bus:{bus.name}", 'kind': 'bus', 'name': f"{per_pick} × {bus.name}",
-                            'capacity': capacity,
-                            'text': f"Buses: {per_pick} × {bus.name} ({capacity} seats each, bus lines)"})
+            what = f"{per_pick} × {bus.name}" if per_pick > 1 else bus.name
+            options.append({'key': f"bus:{bus.name}", 'kind': 'bus', 'name': what, 'capacity': capacity,
+                            'text': f"Bus: {what} ({capacity} seats{' each' if per_pick > 1 else ''}, bus lines)"})
         for boat, _y in registry.get_ferries_by_year(year) or []:
             capacity = int(getattr(boat, 'capacity', 0) or 0)
             options.append({'key': f"ferry:{boat.name}", 'kind': 'ferry', 'name': boat.name, 'capacity': capacity,
@@ -8974,6 +8988,57 @@ class Operations:
     def get_player_id(self, player: Player) -> int:
         return player.get_player_id()
     
+    @staticmethod
+    def split_snap_flags(latlon_points: list) -> tuple:
+        """Map points may carry a third value, 1 when the point was clicked with Snap to streets
+        on: returns ([lat, lon] points, [snap flags])."""
+        points, flags = [], []
+        for p in latlon_points or []:
+            points.append([p[0], p[1]])
+            flags.append(bool(len(p) > 2 and p[2]))
+        return points, flags
+
+    def snap_point_to_street(self, point, prev=None, prev_snapped: bool = False) -> dict:
+        """Snap one route point to the nearest street, like a navigation app: returns
+        {'point': the nearest point on a street (the point itself when no street is near),
+         'path': the street vertices between ``prev`` and it (the shortest route along the
+                 streets, copying the street polylines; empty with no ``prev`` or no route),
+         'snapped': whether a street was found}.
+        ``prev_snapped``: ``prev`` is already on a street (the route starts exactly there)."""
+        q = (float(point[0]), float(point[1]))
+        try:
+            from ai_street_router import snap_point_and_route
+            snapped_point, path, snapped = snap_point_and_route(
+                self.game.get_map(), q, prev=prev, prev_snapped=prev_snapped, current_year=int(self.get_year()),
+            )
+        except Exception:
+            return {'point': q, 'path': [], 'snapped': False}
+        return {'point': (float(snapped_point[0]), float(snapped_point[1])),
+                'path': [(float(r[0]), float(r[1])) for r in path], 'snapped': bool(snapped)}
+
+    def snap_route_points_to_streets(self, points: list, flags: list, anchor=None) -> list:
+        """Snap to streets the route points still marked for it (``flags``; the map snaps points
+        as they are clicked, this covers any it had not answered yet): see snap_point_to_street.
+        ``anchor`` (an extension's line end) is the point before the first one."""
+        if not any(flags):
+            return [(float(p[0]), float(p[1])) for p in points]
+        out = []
+        prev = (float(anchor[0]), float(anchor[1])) if anchor is not None else None
+        prev_snapped = anchor is not None
+        for p, flag in zip(points, flags):
+            q = (float(p[0]), float(p[1]))
+            if flag:
+                result = self.snap_point_to_street(q, prev=prev, prev_snapped=prev_snapped)
+                out.extend(result['path'])
+                q = result['point']
+            out.append(q)
+            prev, prev_snapped = q, bool(flag)
+        cleaned = []
+        for q in out:
+            if not cleaned or abs(cleaned[-1][0] - q[0]) > 1e-9 or abs(cleaned[-1][1] - q[1]) > 1e-9:
+                cleaned.append(q)
+        return cleaned
+
     def convert_latlon_points_to_grid(self, latlon_points: list) -> list:
         """Convert list of (lat, lon) tuples to grid (x, y) coordinates"""
         game_map = self.game.get_map()
@@ -8996,7 +9061,8 @@ class Operations:
         )
         
         grid_points = []
-        for lat, lon in latlon_points:
+        for point in latlon_points:
+            lat, lon = point[0], point[1]   # (a third value, the snap flag, is ignored here)
             if use_preset_bounds:
                 y = (
                     (lat - preset_bounds['min_lat'])
@@ -9116,6 +9182,8 @@ class Operations:
         level (street or above ground) would be rejected there: only underground is allowed."""
         if not points or len(points) < 2:
             return set()
+        if STREET_RULES_CHECKED_BY_SERVER:
+            return set()   # (a networked window: the server says which segments are off the streets)
         try:
             return set(_invalid_street_aligned_segment_indices(
                 [(float(p[0]), float(p[1])) for p in points], self.game.get_map(), self.get_year(),
@@ -9275,7 +9343,8 @@ class Operations:
         if is_bus_line:
             # Bus lines are assumed to be on roads (route validation enforces this on supported maps).
             # Use the road base cost and apply the bus discount.
-            bus_cost = max(15, int(total_length * road_cost_per_unit * 0.5 * LINE_COST_MULTIPLIER))
+            from game_presets import BUS_LINE_COST_FRACTION
+            bus_cost = max(15, int(total_length * road_cost_per_unit * BUS_LINE_COST_FRACTION * LINE_COST_MULTIPLIER))
             return {
                 'cost': self._scale_line_construction_cost(bus_cost),
                 'length': total_length,
@@ -10384,9 +10453,14 @@ class Operations:
         x, y = float(x), float(y)
         all_lines = self.get_map_lines()
         for line_name in line_names:
-            route = None
+            # Anywhere on the planned route: the built part, its queued batches and pending
+            # extensions (a stop on track not built yet opens once the track under it is done).
+            try:
+                route = self.get_line_route_including_extensions(line_name)
+            except Exception:
+                route = None
             line = all_lines.get(line_name)
-            if line:
+            if not route and line:
                 route = self.get_line_route(line)
             if not route:
                 all_segments = []
@@ -10646,7 +10720,8 @@ class Operations:
                 'elevation_levels': list(elevation_levels),
             }
         if is_bus_line:
-            bus_cost = max(15, int(total_length * road_cost_per_unit * 0.5 * LINE_COST_MULTIPLIER))
+            from game_presets import BUS_LINE_COST_FRACTION
+            bus_cost = max(15, int(total_length * road_cost_per_unit * BUS_LINE_COST_FRACTION * LINE_COST_MULTIPLIER))
             return {
                 'cost': self._scale_line_construction_cost(bus_cost),
                 'length': total_length,
@@ -13199,16 +13274,62 @@ class Operations:
             )
         return None
 
+    STATION_ON_TRACK_GRID = 0.05   # a stop this close to a stretch of route stands on it
+
+    def point_on_built_line_route(self, line_name: str, x: float, y: float) -> bool:
+        """True when (x, y) lies on the part of the line that is already built."""
+        line = self.get_map_lines().get(line_name)
+        route = self.get_line_route(line) if line is not None else None
+        return bool(route) and self._snap_point_to_route(
+            route, float(x), float(y), max_distance=self.STATION_ON_TRACK_GRID) is not None
+
+    def _pending_track_builds_under(self, line_name: str, x: float, y: float) -> list:
+        """Queued route jobs of the line (its batches and extensions) whose track passes (x, y)."""
+        out = []
+        planned = None
+        for b in self.game.build_queue or []:
+            data = b.get('data') or {}
+            if not ((b.get('type') == 'line' and data.get('name') == line_name)
+                    or (b.get('type') == 'line_extension' and data.get('line_name') == line_name)):
+                continue
+            pts = [_normalize_route_point(p) for p in (data.get('points') or [])]
+            if b.get('type') == 'line_extension' and pts:
+                # (An extension job holds only its new points: take its stretch of the planned
+                # route, with the piece joining it to the track before it.)
+                if planned is None:
+                    planned = [_normalize_route_point(p) for p in self.get_line_route_including_extensions(line_name)]
+
+                def _index(pt):
+                    return min(range(len(planned)), key=lambda k: (planned[k][0] - pt[0]) ** 2 + (planned[k][1] - pt[1]) ** 2)
+                if planned:
+                    i, j = sorted((_index(pts[0]), _index(pts[-1])))
+                    pts = planned[max(0, i - 1): j + 2]
+            if len(pts) >= 2 and self._snap_point_to_route(
+                    pts, float(x), float(y), max_distance=self.STATION_ON_TRACK_GRID) is not None:
+                out.append(b)
+        return out
+
     def station_build_waiting_for_lines(self, build, finishing_builds=()) -> list:
-        """The lines a queued station is waiting for: queued, not yet on the map, and not finishing
-        with ``finishing_builds``."""
+        """The lines a queued station is waiting for: the track under it (a queued line, batch
+        or extension) is not built yet and not finishing with ``finishing_builds``."""
         map_lines = self.game.get_map().get_lines_by_name()
+        finishing_ids = {id(b) for b in finishing_builds}
         finishing = {(b.get('data') or {}).get('name') for b in finishing_builds if b.get('type') == 'line'}
         queued = {(b.get('data') or {}).get('name') for b in self.game.build_queue if b.get('type') == 'line'}
-        return [
-            ln for ln in ((build.get('data') or {}).get('line_names') or [])
-            if ln not in map_lines and ln in queued and ln not in finishing
-        ]
+        data = build.get('data') or {}
+        x, y = data.get('x'), data.get('y')
+        waiting = []
+        for ln in data.get('line_names') or []:
+            if ln not in map_lines:
+                if ln in queued and ln not in finishing:
+                    waiting.append(ln)
+                continue
+            if x is None or y is None or data.get('merge') or self.point_on_built_line_route(ln, x, y):
+                continue
+            under = self._pending_track_builds_under(ln, x, y)
+            if any(id(b) not in finishing_ids for b in under):
+                waiting.append(ln)
+        return waiting
 
     def _station_builds_ready_to_open(self, station_builds: list, finishing_builds: list) -> list:
         ready = []
