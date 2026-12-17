@@ -1029,6 +1029,38 @@ def build_osm_map_html(
                 window._lineLayersByZoom.forEach(function(l) {{ l.setStyle({{ weight: lineWeightForZoom(l._baseWeight) }}); }});
             }});
         }}
+        // Lines drawn within a few pixels of a map point (one layer per line name).
+        window.linesAtMapPoint = function(latlng) {{
+            var out = [], seen = {{}};
+            var p = mapInstance.latLngToContainerPoint(latlng);
+            (window._ownedLineLayers || []).forEach(function(layer) {{
+                if (!mapInstance.hasLayer(layer) || !layer._popupHtml || seen[layer._lineName]) return;
+                var tol = Math.max(6, (layer.options.weight || 4) / 2 + 4);
+                var pts = layer.getLatLngs();
+                if (pts.length && Array.isArray(pts[0])) pts = [].concat.apply([], pts);
+                for (var i = 0; i + 1 < pts.length; i++) {{
+                    var a = mapInstance.latLngToContainerPoint(pts[i]);
+                    var b = mapInstance.latLngToContainerPoint(pts[i + 1]);
+                    if (L.LineUtil.pointToSegmentDistance(p, a, b) <= tol) {{
+                        seen[layer._lineName] = true;
+                        out.push(layer);
+                        return;
+                    }}
+                }}
+            }});
+            return out;
+        }};
+        window.openSideBySideLinePopups = function(latlng, layers) {{
+            var cells = layers.map(function(layer) {{
+                return '<div class="side-by-side-line-popup" style="flex:0 0 auto;min-width:150px;max-width:240px;' +
+                       'padding:0 10px;border-left:3px solid ' + (layer.options.color || '#888') + ';">' +
+                       layer._popupHtml + '</div>';
+            }});
+            L.popup({{ maxWidth: Math.max(320, 250 * layers.length), className: 'multi-line-popup' }})
+                .setLatLng(latlng)
+                .setContent('<div style="display:flex;flex-direction:row;gap:6px;align-items:flex-start;">' + cells.join('') + '</div>')
+                .openOn(mapInstance);
+        }};
         function renderMapLinesOntoMap(linesToRender, layerBucket) {{
         linesToRender.forEach(function(line) {{
                 var isUnderConstruction = line.under_construction || false;
@@ -1069,6 +1101,8 @@ def build_osm_map_html(
                     '<button class="extend-line-btn" data-line-name="' + encodedName + '">Extend Line</button><br/>' +
                     '<button class="add-station-btn" data-line-name="' + encodedName + '">Add Station</button></div>';
                 lineLayer.bindPopup(popupContent);
+                lineLayer._popupHtml = popupContent;
+                lineLayer._lineName = line.name || '';
                 
                 // Add click handler for station creation mode - intercept clicks before popup opens
                 lineLayer.on('click', function(e) {{
@@ -1111,6 +1145,11 @@ def build_osm_map_html(
                             e.originalEvent.stopPropagation();
                         }}
                         return false;
+                    }}
+                    // Several lines through the clicked point: their pop-ups side by side.
+                    var overlapping = window.linesAtMapPoint ? window.linesAtMapPoint(e.latlng) : [];
+                    if (overlapping.length > 1) {{
+                        window.openSideBySideLinePopups(e.latlng, overlapping);
                     }}
                 }});
                 
@@ -1493,20 +1532,19 @@ def build_osm_map_html(
                 try {{
                     var popupEl = e.popup && e.popup.getElement ? e.popup.getElement() : null;
                     if (!popupEl) return;
-                    var extendBtn = popupEl.querySelector('.extend-line-btn');
-                    if (extendBtn) {{
+                    // (A pop-up can hold several lines side by side: wire every line's buttons.)
+                    popupEl.querySelectorAll('.extend-line-btn').forEach(function(extendBtn) {{
                         extendBtn.addEventListener('click', function() {{
                             var name = extendBtn.getAttribute('data-line-name') || '';
                             window.extendLine(decodeURIComponent(name));
                         }});
-                    }}
-                    var addStationBtn = popupEl.querySelector('.add-station-btn');
-                    if (addStationBtn) {{
+                    }});
+                    popupEl.querySelectorAll('.add-station-btn').forEach(function(addStationBtn) {{
                         addStationBtn.addEventListener('click', function() {{
                             var name = addStationBtn.getAttribute('data-line-name') || '';
                             window.addStationToLine(decodeURIComponent(name));
                         }});
-                    }}
+                    }});
                     var closeStationBtn = popupEl.querySelector('.close-station-btn');
                     if (closeStationBtn) {{
                         closeStationBtn.addEventListener('click', function() {{
@@ -1587,6 +1625,7 @@ def build_osm_map_html(
 
             function removeLinePointAtIndex(index) {{
                 clickedPoints.splice(index, 1);
+                resnapAfterRemoval(clickedPoints, index, 'create');
                 mapInstance.eachLayer(function(layer) {{
                     if (layer instanceof L.Marker && layer._isLinePoint && layer._linePointIndex === index) {{
                         mapInstance.removeLayer(layer);
@@ -1611,9 +1650,7 @@ def build_osm_map_html(
                 if (!isCreatingLine || clickedPoints.length < 2) {{
                     return;
                 }}
-                var previewPoints = clickedPoints.map(function(point) {{
-                    return [point[0], point[1]];
-                }});
+                var previewPoints = expandedRoutePoints(clickedPoints, false);
                 window.createPreviewLine = L.polyline(previewPoints, {{
                     color: '#0066ff',
                     weight: 4,
@@ -1622,17 +1659,85 @@ def build_osm_map_html(
                 }}).addTo(mapInstance);
             }}
 
+            // Snap to streets: a switch the player can turn on and off while drawing. A point
+            // clicked with it on (green) moves at once to the nearest point on a street, and the
+            // connection from the point before follows the street lines (the game works both
+            // out: the page queues a request, the game answers with applySnapResult).
+            window.snapToStreets = window.snapToStreets || false;
+            window.setSnapToStreets = function(on) {{ window.snapToStreets = !!on; }};
+            window._snapSeq = window._snapSeq || 0;
+            window.pendingSnapRequests = window.pendingSnapRequests || [];
+            window._snapPointsById = window._snapPointsById || {{}};
+            window.takeSnapRequests = function() {{
+                var taken = window.pendingSnapRequests;
+                window.pendingSnapRequests = [];
+                return taken;
+            }};
+            function snapListFor(kind) {{ return kind === 'extend' ? extendClickedPoints : clickedPoints; }}
+            function extensionAttachPoint() {{
+                var attach = resolveExtensionAttachEndpoints(extendingLineName);
+                if (!attach) return null;
+                return (window.extensionAttachFromEnd === false) ? attach.start : attach.end;
+            }}
+            function requestSnap(pt, kind) {{
+                var list = snapListFor(kind), i = list.indexOf(pt);
+                var prev = i > 0 ? list[i - 1] : (kind === 'extend' ? extensionAttachPoint() : null);
+                var prevSnapped = i > 0 ? !!list[i - 1].snapped : (kind === 'extend');
+                pt.snapId = ++window._snapSeq;
+                pt.snapKind = kind;
+                window._snapPointsById[pt.snapId] = pt;
+                window.pendingSnapRequests.push({{
+                    id: pt.snapId, lat: pt.rawLat, lng: pt.rawLng,
+                    prev: prev ? [prev[0], prev[1]] : null, prevSnapped: prevSnapped
+                }});
+            }}
+            // The game's answer: the point's place on the street and the street route to it.
+            window.applySnapResult = function(id, lat, lng, path) {{
+                var pt = window._snapPointsById[id];
+                delete window._snapPointsById[id];
+                if (!pt || pt.snapId !== id) return;      // (asked again since, or removed)
+                var list = snapListFor(pt.snapKind), i = list.indexOf(pt);
+                if (i < 0) return;
+                var moved = Math.abs(pt[0] - lat) > 1e-9 || Math.abs(pt[1] - lng) > 1e-9;
+                pt[0] = lat; pt[1] = lng; pt.length = 2;  // (snapped: no longer marked for it)
+                pt.path = path || [];
+                pt.snapped = true;
+                if (pt.marker) pt.marker.setLatLng([lat, lng]);
+                if (pt.snapKind === 'extend') updateExtendPreviewLine(); else updateCreatePreviewLine();
+                // A point clicked after this one was routed from where this one was first clicked.
+                if (moved && i + 1 < list.length && list[i + 1].wantsSnap) requestSnap(list[i + 1], pt.snapKind);
+            }};
+            function resnapAfterRemoval(list, index, kind) {{
+                if (index < list.length && list[index].wantsSnap) requestSnap(list[index], kind);
+                else if (index < list.length) list[index].path = [];
+            }}
+            // The route as drawn: each point preceded by its street route from the point before.
+            // keepFlags: points still waiting for the game's answer keep their snap mark.
+            function expandedRoutePoints(list, keepFlags) {{
+                var out = [];
+                list.forEach(function(pt) {{
+                    (pt.path || []).forEach(function(q) {{ out.push([q[0], q[1]]); }});
+                    out.push(keepFlags && pt.length > 2 ? [pt[0], pt[1], pt[2]] : [pt[0], pt[1]]);
+                }});
+                return out;
+            }}
+
             function addLinePoint(lat, lng) {{
-                clickedPoints.push([lat, lng]);
+                var snap = !!window.snapToStreets;
+                var pt = snap ? [lat, lng, 1] : [lat, lng];
+                pt.rawLat = lat; pt.rawLng = lng; pt.wantsSnap = snap;
+                clickedPoints.push(pt);
+                if (snap) requestSnap(pt, 'create');
                 var marker = L.marker([lat, lng], {{
                     icon: L.divIcon({{
                         className: 'line-point-marker',
-                        html: '<div style="background-color: #0066ff; width: 10px; height: 10px; border-radius: 50%; border: 2px solid white;"></div>',
+                        html: '<div style="background-color: ' + (snap ? '#1a9b3c' : '#0066ff') + '; width: 10px; height: 10px; border-radius: 50%; border: 2px solid white;" title="' + (snap ? 'Snapped to the nearest street' : '') + '"></div>',
                         iconSize: [10, 10]
                     }})
                 }}).addTo(mapInstance);
                 marker._linePointIndex = clickedPoints.length - 1;
                 marker._isLinePoint = true;
+                pt.marker = marker;
                 marker.on('click', function(ev) {{
                     if (!isCreatingLine) return;
                     L.DomEvent.stopPropagation(ev);
@@ -1647,6 +1752,7 @@ def build_osm_map_html(
 
             function removeExtendPointAtIndex(index) {{
                 extendClickedPoints.splice(index, 1);
+                resnapAfterRemoval(extendClickedPoints, index, 'extend');
                 mapInstance.eachLayer(function(layer) {{
                     if (layer instanceof L.Marker && layer._isExtendPoint && layer._extendPointIndex === index) {{
                         mapInstance.removeLayer(layer);
@@ -1662,22 +1768,27 @@ def build_osm_map_html(
             }}
 
             function addExtendPoint(lat, lng) {{
-                extendClickedPoints.push([lat, lng]);
+                var snap = !!window.snapToStreets;
+                var pt = snap ? [lat, lng, 1] : [lat, lng];
+                pt.rawLat = lat; pt.rawLng = lng; pt.wantsSnap = snap;
+                extendClickedPoints.push(pt);
                 var marker = L.marker([lat, lng], {{
                     icon: L.divIcon({{
                         className: 'extend-point-marker',
-                        html: '<div style="background-color: #ff6600; width: 10px; height: 10px; border-radius: 50%; border: 2px solid white;"></div>',
+                        html: '<div style="background-color: ' + (snap ? '#1a9b3c' : '#ff6600') + '; width: 10px; height: 10px; border-radius: 50%; border: 2px solid white;" title="' + (snap ? 'Snapped to the nearest street' : '') + '"></div>',
                         iconSize: [10, 10]
                     }})
                 }}).addTo(mapInstance);
                 marker._extendPointIndex = extendClickedPoints.length - 1;
                 marker._isExtendPoint = true;
+                pt.marker = marker;
                 marker.on('click', function(ev) {{
                     if (!isExtendingLine) return;
                     L.DomEvent.stopPropagation(ev);
                     removeExtendPointAtIndex(marker._extendPointIndex);
                 }});
-                updateExtendPreviewLine();
+                updateExtendPreviewLine();   // (also settles which end of the line it joins)
+                if (snap) requestSnap(pt, 'extend');
                 var event = new CustomEvent('mapExtendPointClicked', {{
                     detail: {{ count: extendClickedPoints.length }}
                 }});
@@ -1765,7 +1876,7 @@ def build_osm_map_html(
             // Do not clear isCreatingLine here — Python cancels only after success or Cancel.
             // Returning a copy keeps points if the user backs out of line-type / elevation dialogs.
             window.finishLineCreation = function() {{
-                return clickedPoints.slice();
+                return expandedRoutePoints(clickedPoints, true);
             }};
             
             window.cancelLineCreation = function() {{
@@ -1860,8 +1971,8 @@ def build_osm_map_html(
                 }} else {{
                     previewPoints.push([startExisting[0], startExisting[1]]);
                 }}
-                extendClickedPoints.forEach(function(point) {{
-                    previewPoints.push([point[0], point[1]]);
+                expandedRoutePoints(extendClickedPoints, false).forEach(function(point) {{
+                    previewPoints.push(point);
                 }});
                 
                 // Draw dotted preview line (open polyline only — never connect last point back to start)
@@ -1889,7 +2000,7 @@ def build_osm_map_html(
             // Keep extension mode until Python confirms success or Cancel.
             window.finishLineExtension = function() {{
                 return {{
-                    points: extendClickedPoints.slice(),
+                    points: expandedRoutePoints(extendClickedPoints, true),
                     extendFromEnd: window.extensionAttachFromEnd !== null
                         ? window.extensionAttachFromEnd
                         : true,

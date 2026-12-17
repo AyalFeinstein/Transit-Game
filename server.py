@@ -308,8 +308,7 @@ async def _start_for_connected_clients(sid, player_names: list, operations_kwarg
                        'Add players or reduce the number of AI players.',
         }, room=sid)
         return
-    # The client starting the game takes the first seat.
-    clients.sort(key=lambda c: c != sid)
+    # Players take the human seats in the order they connected (as every lobby window shows).
     await start_session(sid, player_names, operations_kwargs, clients)
 
 

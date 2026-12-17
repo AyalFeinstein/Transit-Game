@@ -1,4 +1,5 @@
 import os
+import re
 import sys
 import threading
 from map_preset_loader import DEFAULT_PRESET_NAME
@@ -31,6 +32,7 @@ except ImportError:
     QDir = None
 
 from PyQt6.QtWidgets import (
+    QStyle,
     QMainWindow,
     QWidget,
     QPushButton,
@@ -66,7 +68,7 @@ from PyQt6.QtWidgets import (
     QAbstractItemView,
 )
 from PyQt6.QtGui import QColor, QPainter, QPen, QBrush, QAction, QPixmap, QIcon, QGuiApplication
-from PyQt6.QtCore import Qt, QRectF, QPointF, QEvent
+from PyQt6.QtCore import Qt, QRectF, QPointF, QEvent, QSize
 from operations import Operations
 from game_presets import STARTING_MONEY
 
@@ -2086,6 +2088,11 @@ class MainWindow(QMainWindow):
         self.apply_settings_status.setStyleSheet("color: #666;")
         apply_row.addWidget(self.apply_settings_status, 1)
         self.layout.addLayout(apply_row)
+        # Networked lobby: which player this window is (filled in once connected).
+        self.lobby_identity_label = QLabel("")
+        self.lobby_identity_label.setStyleSheet("font-weight: bold; font-size: 14px; color: #1a5fb4;")
+        self.lobby_identity_label.setVisible(False)
+        self.layout.addWidget(self.lobby_identity_label)
         self.layout.addWidget(QLabel(""))
         self._applied_pregame = self._pregame_settings_snapshot()
         self._watch_pregame_changes()
@@ -2185,6 +2192,10 @@ class MainWindow(QMainWindow):
                 self.ai_difficulty_combos.append(None)
                 self.ai_specialty_combos.append(None)
     
+        if getattr(self, 'settings_tabs', None) is not None and hasattr(self, '_watch_pregame_changes'):
+            self._watch_pregame_changes()
+            self._update_apply_status()
+
     def _on_set_all_ai_difficulty_changed(self):
         """Apply selected difficulty to all AI combos instantly."""
         level = self.set_all_ai_difficulty_combo.currentText() if hasattr(self, 'set_all_ai_difficulty_combo') else "Easy"
@@ -2292,6 +2303,8 @@ class MainWindow(QMainWindow):
     def _update_apply_status(self) -> None:
         label = getattr(self, 'apply_settings_status', None)
         button = getattr(self, 'apply_settings_button', None)
+        if hasattr(self, '_refresh_lobby_identity'):
+            self._refresh_lobby_identity()   # (names in the setup may have changed)
         if label is None:
             return
         try:
@@ -2517,6 +2530,8 @@ class MainWindow(QMainWindow):
         )
 
     def start_game_with_players(self, player_names: list[str], ai_watch_enabled: bool = False, **settings):
+        from operations import set_street_rules_checked_by_server
+        set_street_rules_checked_by_server(False)   # (a local game checks its own routes)
         ops_kwargs = self.new_game_operations_kwargs(**settings)
         # Road/AI caches are warmed by the background AI thread, not while the window waits.
         self.operations = Operations(player_names, defer_cache_warming=True, **ops_kwargs)
@@ -2829,6 +2844,10 @@ class MainWindow(QMainWindow):
         while self.tabs.count() > 0:
             self.tabs.removeTab(0)
         self.is_network_mode = True
+        # This window's copy of the street data may differ from the server's: the server judges
+        # which routes follow the streets (it still checks every one it is sent).
+        from operations import set_street_rules_checked_by_server
+        set_street_rules_checked_by_server(True)
         self.ai_watch_enabled = bool(ai_watch_enabled)
         self.network_client = network_client
         self.network_thread = network_thread
@@ -4183,6 +4202,15 @@ class MainWindow(QMainWindow):
         
         create_line_btn = QPushButton("Start New Line")
         map_sidebar_layout.addWidget(create_line_btn)
+        # Snap to streets: can be switched on and off while a line or extension is being drawn
+        # (each point keeps the setting it was clicked with; snapped points show green).
+        snap_streets_check = QCheckBox("Snap points to streets")
+        snap_streets_check.setToolTip(
+            "When on, each point you click moves to the nearest street, and between two snapped points "
+            "the route follows the streets. You can switch it on and off while drawing.")
+        snap_streets_check.toggled.connect(lambda on, pid=player_id: self._set_map_snap_to_streets(pid, on))
+        map_sidebar_layout.addWidget(snap_streets_check)
+        player_tabs_dict['snap_streets_check'] = snap_streets_check
         
         line_name_input = QLineEdit()
         line_name_input.setPlaceholderText("Line name...")
@@ -4760,19 +4788,145 @@ class MainWindow(QMainWindow):
                 out.append((m, None, None))
         return out
 
+    _STRIKE_MESSAGE_RE = re.compile(
+        r"([^:;]+?): \d+ ([A-Za-z][A-Za-z ]*?)s (are threatening to strike|on strike)")
+    _NEEDS_MONEY_RE = re.compile(r"needs \$([\d,]+)")
+
+    def _players_named_in(self, text: str) -> list:
+        ops = self.operations
+        return [p for p in (ops.get_players() if ops else [])
+                if (ops.get_player_name(p) or '') and ops.get_player_name(p) in text]
+
+    def _message_resolved(self, msg: str) -> bool:
+        """True when the trouble an urgent or important message is about is over (the strike
+        averted or ended, the money found), so it is shown as an ordinary message."""
+        ops = self.operations
+        if not ops:
+            return False
+        text = msg or ''
+        low = text.lower()
+        try:
+            if 'strike' in low:
+                found = False
+                for name, worker, kind in self._STRIKE_MESSAGE_RE.findall(text):
+                    players = self._players_named_in(name)
+                    if not players:
+                        continue
+                    found = True
+                    rental = players[0].get_worker_rental(worker.strip())
+                    if rental is None:
+                        continue
+                    if rental.is_on_strike() or (kind.startswith('are') and rental.is_underpaid()):
+                        return False
+                if found:
+                    return True
+                players = self._players_named_in(text) or [p for p in ops.get_active_players()]
+                for p in players:
+                    for rental in (getattr(p, 'worker_rentals', None) or {}).values():
+                        if rental and (rental.is_on_strike() or rental.is_underpaid()):
+                            return False
+                return True
+            if 'cannot afford' in low:
+                need = self._NEEDS_MONEY_RE.search(text)
+                players = self._players_named_in(text)
+                if need and players:
+                    return ops.get_player_money(players[0]) >= int(need.group(1).replace(',', ''))
+                return False
+            if 'stayed in debt' in low or 'out of money' in low:
+                players = self._players_named_in(text)
+                return bool(players) and all(ops.get_player_money(p) >= 0 for p in players)
+        except Exception:
+            return False
+        return False
+
+    def _visible_message_years(self) -> list:
+        """The year of each message _visible_message_entries returns, in the same order."""
+        items = getattr(self, '_game_messages', [])
+        current = self.operations.get_year() if self.operations else None
+        cutoff = (current - 2) if current is not None else None
+        out = []
+        for m in items:
+            if isinstance(m, tuple):
+                if cutoff is not None and m[1] < cutoff:
+                    continue
+                out.append(m[1])
+            else:
+                out.append(current)
+        return out
+
+    def _year_separator_items(self, year) -> list:
+        """A blank row, a bold rule naming the year of the messages below it, and a blank row."""
+        rows = []
+        for text in ("", f"━━━━━━━━━━  {year}  ━━━━━━━━━━", ""):
+            item = QListWidgetItem(text)
+            item.setFlags(Qt.ItemFlag.ItemIsEnabled)   # not selectable, nowhere to go
+            if text:
+                font = item.font()
+                font.setBold(True)
+                item.setFont(font)
+                item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+            rows.append(item)
+        return rows
+
+    def _message_levels_now(self, visible) -> list:
+        """Each visible message's level, None once what it warned about is resolved."""
+        return [None if level and self._message_resolved(msg) else level for msg, _t, level in visible]
+
+    def _message_icon(self, level, resolved: bool = False):
+        """Icon beside a message: urgent, important, resolved (a tick) or ordinary news."""
+        style = self.style()
+        pix = QStyle.StandardPixmap
+        if resolved:
+            return style.standardIcon(pix.SP_DialogApplyButton)
+        return style.standardIcon({'urgent': pix.SP_MessageBoxCritical,
+                                   'important': pix.SP_MessageBoxWarning}.get(level, pix.SP_MessageBoxInformation))
+
+    def _check_resolved_messages(self):
+        try:
+            levels = self._message_levels_now(self._visible_message_entries())
+        except Exception:
+            return
+        if levels != getattr(self, '_shown_message_levels', None):
+            self._refresh_messages_display()
+
     def _refresh_messages_display(self):
         """Refresh message widgets with visible messages (after prune). Double-clicking a
-        message goes to where it happened."""
+        message goes to where it happened. Urgent and important messages whose trouble is over
+        show as ordinary ones."""
         visible = self._visible_message_entries()
+        years = self._visible_message_years()
+        if len(years) != len(visible):
+            years = [None] * len(visible)
+        levels = self._message_levels_now(visible)
+        self._shown_message_levels = levels
+        original_levels = [old for _m, _t, old in visible]
+        visible = [(msg, target, level) for (msg, target, _old), level in zip(visible, levels)]
+        if getattr(self, '_resolved_messages_timer', None) is None:
+            self._resolved_messages_timer = QTimer(self)
+            self._resolved_messages_timer.setInterval(1000)
+            self._resolved_messages_timer.timeout.connect(self._check_resolved_messages)
+            self._resolved_messages_timer.start()
         for w in getattr(self, '_message_widgets', []):
             if w is not None and hasattr(w, 'clear'):
                 try:
                     if not getattr(w, '_message_links_connected', False) and hasattr(w, 'itemDoubleClicked'):
                         w.itemDoubleClicked.connect(self._on_message_double_clicked)
                         w._message_links_connected = True
+                    if not getattr(w, '_message_rows_styled', False):
+                        # Every message on its own clearly separate row, with its icon.
+                        w.setSpacing(2)
+                        w.setAlternatingRowColors(True)
+                        w.setIconSize(QSize(16, 16))
+                        w._message_rows_styled = True
                     w.clear()
-                    for msg, target, level in visible:
-                        item = QListWidgetItem(msg)
+                    prev_year = None
+                    for (msg, target, level), was, year in zip(visible, original_levels, years):
+                        if prev_year is not None and year is not None and year != prev_year:
+                            for sep in self._year_separator_items(year):   # between years
+                                w.addItem(sep)
+                        if year is not None:
+                            prev_year = year
+                        item = QListWidgetItem(self._message_icon(level, resolved=bool(was) and not level), msg)
                         if level in self._MESSAGE_LEVEL_COLORS:
                             font = item.font()
                             font.setBold(True)
@@ -5942,7 +6096,8 @@ class MainWindow(QMainWindow):
 
         if result['strike_warnings']:
             strike_warnings = [w['message'] for w in result['strike_warnings']]
-            self.add_message("Strike warning: " + "; ".join(strike_warnings))
+            for warning in strike_warnings:   # one message (one row) each
+                self.add_message("Strike warning: " + warning)
             if not ai_auto_advancing:
                 QMessageBox.warning(self, "Strike Warning", "⚠️ WORKERS THREATENING TO STRIKE ⚠️\n\n" + "\n\n".join(strike_warnings))
 
@@ -9615,6 +9770,47 @@ class MainWindow(QMainWindow):
             return []
         return [name for name, _obj in player_owned_line_combo_entries(self.operations, player_id)]
 
+    def _answer_snap_requests(self, player_id, result) -> None:
+        """Snap to streets: for each point the map asked about, tell it the nearest point on a
+        street and the street route to it from the point before (window.applySnapResult)."""
+        import json
+        try:
+            requests = json.loads(result) if isinstance(result, str) else (result or [])
+        except (TypeError, ValueError):
+            return
+        if not requests or not self.operations:
+            return
+        d = self.player_tabs_dict.get(player_id) or {}
+        page = self._safe_get_webview_page(d.get(f'map_web_view_{player_id}'))
+        if not page:
+            return
+        ops = self.operations
+        game_map = ops.get_map()
+        for req in requests:
+            try:
+                point = ops.convert_latlon_points_to_grid([[req['lat'], req['lng']]])[0]
+                prev = ops.convert_latlon_points_to_grid([req['prev']])[0] if req.get('prev') else None
+                answer = ops.snap_point_to_street(point, prev=prev, prev_snapped=bool(req.get('prevSnapped')))
+                lat, lon = self._grid_point_to_map_latlon(answer['point'][0], answer['point'][1], game_map)
+                path = [self._grid_point_to_map_latlon(x, y, game_map) for x, y in answer['path']]
+            except Exception:
+                logger.debug("snap to streets failed for %s", req, exc_info=True)
+                lat, lon, path = req.get('lat'), req.get('lng'), []
+            page.runJavaScript(
+                f"if (window.applySnapResult) {{ window.applySnapResult({int(req.get('id', 0))}, "
+                f"{float(lat)!r}, {float(lon)!r}, {json.dumps(path)}); }} void 0;")
+
+    def _set_map_snap_to_streets(self, player_id, on=None) -> None:
+        """Tell the player's map whether new route points snap to streets (``on`` None: the
+        sidebar switch's current setting)."""
+        d = self.player_tabs_dict.get(player_id) or {}
+        check = d.get('snap_streets_check')
+        if on is None:
+            on = bool(check.isChecked()) if check is not None else False
+        page = self._safe_get_webview_page(d.get(f'map_web_view_{player_id}'))
+        if page:
+            page.runJavaScript(f"if (window.setSnapToStreets) {{ window.setSnapToStreets({'true' if on else 'false'}); }} void 0;")
+
     def _start_line_extension_from_popup(self, player_tabs_dict: dict, line_name: str) -> None:
         """Start the sidebar extend flow for a line chosen from its map popup."""
         combo = player_tabs_dict.get('extend_line_combo')
@@ -10146,6 +10342,7 @@ class MainWindow(QMainWindow):
                 page = self._safe_get_webview_page(web_view)
                 if page:
                     page.runJavaScript("window.startLineCreation();")
+                    self._set_map_snap_to_streets(player_id, None)   # (the map page may have reloaded)
                     self._set_line_creation_active(current_player_tabs_dict, True)
                     logger.debug("Started line creation for player %s: %s", player_id, line_name)
                 else:
@@ -10256,7 +10453,11 @@ class MainWindow(QMainWindow):
                             return
 
                         try:
+                            latlon_points, snap_flags = self.operations.split_snap_flags(latlon_points)
                             grid_points = self.operations.convert_latlon_points_to_grid(latlon_points)
+                            # Points clicked with Snap to streets on go to the nearest street (and
+                            # the route follows the streets between two of them).
+                            grid_points = self.operations.snap_route_points_to_streets(grid_points, snap_flags)
                         except Exception as e:
                             QMessageBox.warning(self, "Error", str(e))
                             _reenable_finish()
@@ -10450,6 +10651,7 @@ class MainWindow(QMainWindow):
                         f"{json.dumps(attach_start)}, {json.dumps(attach_end)});"
                     )
                     page.runJavaScript(js_code)
+                    self._set_map_snap_to_streets(current_player_id, None)   # (the map page may have reloaded)
                     self._set_line_extension_active(current_player_tabs_dict, True)
                     
                     finish_extend_btn = current_player_tabs_dict.get('finish_extend_btn')
@@ -10588,6 +10790,7 @@ class MainWindow(QMainWindow):
                                 return
 
                             try:
+                                latlon_points, snap_flags = self.operations.split_snap_flags(latlon_points)
                                 grid_points = self.operations.convert_latlon_points_to_grid(latlon_points)
                             except Exception as e:
                                 QMessageBox.warning(self, "Error", str(e))
@@ -10605,6 +10808,12 @@ class MainWindow(QMainWindow):
                             extend_from_end = self.operations.extension_attach_from_closest_end(
                                 selected_line, grid_points[0],
                             )
+                            if any(snap_flags):
+                                # Snap to streets: from the line end the extension joins.
+                                ends = self.operations.get_extension_attach_endpoints(selected_line)
+                                anchor = ends[1] if extend_from_end else ends[0]
+                                grid_points = self.operations.snap_route_points_to_streets(
+                                    grid_points, snap_flags, anchor=anchor)
                             if map_choice is not None and bool(map_choice) != bool(extend_from_end):
                                 logger.info("Extension of %s: map chose the %s end, game chose the %s end",
                                             selected_line, 'end' if map_choice else 'start',
@@ -11053,10 +11262,12 @@ class MainWindow(QMainWindow):
                     return
                 station_name = station_name.strip()
                 try:
-                    if line_name in current_player.get_line_names():
+                    if (line_name in current_player.get_line_names()
+                            and self.operations.point_on_built_line_route(line_name, grid_x, grid_y)):
                         result = self.operations.submit_move(current_player, 'create_station', station_name=station_name, x=grid_x, y=grid_y, line_names=[line_name], immediate=True)
                     else:
-                        # Line still under construction: queue the station to open with it.
+                        # Track here still under construction: queue the station (shown grey) to
+                        # open once the track under it is built.
                         result = self.operations.submit_move(current_player, 'create_station', station_name=station_name, x=grid_x, y=grid_y, line_names=[line_name])
                         if isinstance(result, dict) and result.get('success') is False:
                             raise ValueError(result.get('error_message') or 'Station could not be queued.')
@@ -11558,7 +11769,18 @@ class MainWindow(QMainWindow):
                 extend_page.runJavaScript("window.getCurrentExtendPointCount ? window.getCurrentExtendPointCount() : 0;", handle_count)
         
 
+        def check_snap_requests():
+            # Snap to streets: answer the points the map asked about since the last look.
+            if not self._any_map_edit_in_progress():
+                return
+            snap_page = self._safe_get_webview_page(web_view)
+            if snap_page:
+                snap_page.runJavaScript(
+                    "window.takeSnapRequests ? JSON.stringify(window.takeSnapRequests()) : '[]';",
+                    lambda result: self._answer_snap_requests(player_id, result))
+
         self._register_map_polls(player_id, (
+            (100, check_snap_requests),
             (500, check_extend_line_request),
             (200, check_point_count),
             (500, check_add_station_request),
@@ -12717,11 +12939,50 @@ Static map (PyQt6-WebEngine not available). Run: poetry install && poetry run py
         except Exception:
             spare, fleet = [], []
         if fleet:
-            trainsets_section.addWidget(QLabel(f"Buses and ferries: {len(fleet)} ({len(spare)} spare)"))
-            if spare:
-                road_btn = QPushButton("Assign Bus / Ferry to Line")
-                road_btn.clicked.connect(self.on_assign_road_water_vehicle_clicked)
-                trainsets_section.addWidget(road_btn)
+            header = QLabel(f"Buses and ferries: {len(fleet)} ({len(spare)} spare)")
+            header.setStyleSheet("font-weight: bold; font-size: 13px; margin-top: 6px;")
+            trainsets_section.addWidget(header)
+            # One row per kind of vehicle and the line it runs on (identical buses grouped),
+            # the ones on lines first.
+            from vehicle import Bus as _BusVehicle
+            where = {}
+            for line_name, line in (self.operations.get_map_lines() or {}).items():
+                for v in (getattr(line, 'vehicles', None) or []):
+                    where[id(v)] = line_name
+            groups = {}
+            for v in fleet:
+                kind = "Bus" if isinstance(v, _BusVehicle) else "Ferry"
+                key = (kind, getattr(v, 'name', kind), where.get(id(v)))
+                groups.setdefault(key, []).append(v)
+            for (kind, name, line_name), vehicles in sorted(groups.items(), key=lambda kv: (kv[0][2] is None, kv[0][2] or '', kv[0][0], kv[0][1])):
+                cap = int(getattr(vehicles[0], 'capacity', 0) or 0)
+                count = f" × {len(vehicles)}" if len(vehicles) > 1 else ""
+                state = f"on {line_name}" if line_name else "spare"
+                row = QHBoxLayout()
+                row.addWidget(QLabel(f"  {kind}: {name}{count} — {state} ({cap} seats each)"))
+                if line_name:
+                    off_btn = QPushButton("Take One Off")
+                    off_btn.setToolTip(f"Take one {name} off {line_name} (it becomes a spare and frees its engineer).")
+
+                    def make_off_handler(v, p):
+                        def take_off():
+                            try:
+                                self.operations.submit_move(p, 'unassign_vehicle', vehicle=v)
+                                self.add_message(f"{getattr(v, 'name', 'Vehicle')} taken off its line.")
+                            except Exception as e:
+                                QMessageBox.warning(self, "Take Off Line", str(e))
+                            self.refresh_all_displays()
+                        return take_off
+                    off_btn.clicked.connect(make_off_handler(vehicles[-1], player))
+                    row.addWidget(off_btn)
+                else:
+                    assign_btn = QPushButton("Assign to Line")
+                    assign_btn.clicked.connect(self.on_assign_road_water_vehicle_clicked)
+                    row.addWidget(assign_btn)
+                row.addStretch()
+                holder = QWidget()
+                holder.setLayout(row)
+                trainsets_section.addWidget(holder)
         
         trainsets_w = QWidget()
         trainsets_w.setLayout(trainsets_section)
@@ -14933,6 +15194,49 @@ class NetworkedMainWindow(MainWindow):
     def _setup_player_name_sync(self):
         """(Names are sent with the rest of the setup when Apply is pressed.)"""
 
+    def _lobby_human_seat_names(self) -> list:
+        """The company names of the setup's human seats, in seat order."""
+        try:
+            names, settings, _w = self.collect_new_game_settings()
+        except Exception:
+            return []
+        ai = set(settings.get('ai_player_indices') or [])
+        return [n for i, n in enumerate(names) if i not in ai]
+
+    def _lobby_position(self):
+        """This window's place (1, 2, ...) among the players waiting in the lobby, or None."""
+        sid = getattr(self, '_lobby_my_sid', None)
+        clients = [c for c in (getattr(self, '_lobby_players', None) or {}).get('clients') or []
+                   if not c.get('in_game')]
+        for i, c in enumerate(clients, 1):
+            if sid and c.get('sid') == sid:
+                return i
+        return None
+
+    def _refresh_lobby_identity(self) -> None:
+        """The lobby's 'You are Player N' line: the seat and company this window will play."""
+        label = getattr(self, 'lobby_identity_label', None)
+        if label is None:
+            return
+        try:
+            client = getattr(self, 'network_client', None)
+            connected = bool(getattr(self, 'is_network_mode', False) and client and getattr(client, 'connected_flag', False))
+            position = self._lobby_position() if connected else None
+            if position is None:
+                label.setVisible(False)
+                return
+            seats = self._lobby_human_seat_names()
+            if position <= len(seats):
+                text = (f"You are Player {position}: you will play {seats[position - 1]} "
+                        f"(human seat {position} of {len(seats)}).")
+            else:
+                text = (f"You are Player {position}, but the setup has only {len(seats)} human seat(s): "
+                        "add a human player before starting.")
+            label.setText(text)
+            label.setVisible(True)
+        except RuntimeError:
+            pass
+
     def _send_applied_pregame(self) -> None:
         """Send the applied setup to the server, which shows it in every connected window."""
         if self.is_network_mode and self.network_client and self.network_client.connected_flag:
@@ -14949,15 +15253,22 @@ class NetworkedMainWindow(MainWindow):
             my_sid = getattr(sio, 'sid', None) or (sio.get_sid() if sio is not None else None)
         except Exception:
             my_sid = None
+        self._lobby_my_sid = my_sid
         if hasattr(self, 'players_list_label') and not (getattr(self, 'operations', None) and self.operations.get_players()):
+            seats = self._lobby_human_seat_names()
             rows = []
-            for i, c in enumerate(clients, 1):
+            waiting = [c for c in clients if not c.get('in_game')]
+            for i, c in enumerate(waiting, 1):
                 you = " (you)" if my_sid and c.get('sid') == my_sid else ""
-                where = " — in a game" if c.get('in_game') else ""
-                rows.append(f"{i}. Player {i}{you}{where}")
+                company = f" — plays {seats[i - 1]}" if i - 1 < len(seats) else " — no free human seat"
+                rows.append(f"{i}. Player {i}{you}{company}")
+            busy = sum(1 for c in clients if c.get('in_game'))
+            if busy:
+                rows.append(f"({busy} more connected, playing a game already)")
             self.players_list_label.setText(
                 f"{len(clients)} player(s) connected to the server:\n\n" + "\n".join(rows) if clients
                 else "No players connected to the server.")
+        self._refresh_lobby_identity()
         waiting = sum(1 for c in clients if not c.get('in_game'))
         human = getattr(self, 'human_count_spin', None)
         total = getattr(self, 'player_count_spin', None)

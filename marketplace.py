@@ -984,6 +984,18 @@ class Marketplace:
             self._replenish_standalone_railcars(current_year, min_year, registry, railcars_needed)
         self._replenish_boats(current_year, registry)
         self._ensure_minimum_category_stock(current_year, registry)
+        # Buses are plentiful: each bus model on sale is topped up to at least
+        # MARKETPLACE_BUS_MIN_STOCK in all (added to one of its listings).
+        from game_presets import MARKETPLACE_BUS_MIN_STOCK
+        by_model = {}
+        for item in self.available_vehicles:
+            vehicle = item.get_item()
+            if isinstance(vehicle, Bus) and int(getattr(vehicle, 'year_introduced', 0) or 0) <= int(current_year):
+                by_model.setdefault(vehicle.name, []).append(item)
+        for items in by_model.values():
+            short = int(MARKETPLACE_BUS_MIN_STOCK) - sum(int(i.get_quantity_available()) for i in items)
+            if short > 0:
+                items[0].add_quantity(short)
         self.last_generation_year = current_year
 
     def _replenish_boats(self, current_year: int, registry) -> None:
