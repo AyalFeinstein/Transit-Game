@@ -21,8 +21,12 @@ def vehicle_fuel_price_per_hour(vehicle, prices: dict) -> float:
 
 def vehicle_train_hour_price(vehicle, prices: dict, flat_rate: float) -> float:
     """What one train-hour of ``vehicle`` costs: its fuel at ``prices`` plus ``flat_rate`` (crew
-    and upkeep, game_presets.train_hour_flat_rate)."""
-    return vehicle_fuel_price_per_hour(vehicle, prices) + float(flat_rate or 0)
+    and upkeep, game_presets.train_hour_flat_rate), plus RUNNING_COST_SHARE_PER_CAR of that for
+    each car attached to a trainset."""
+    from game_presets import RUNNING_COST_SHARE_PER_CAR
+    base = vehicle_fuel_price_per_hour(vehicle, prices) + float(flat_rate or 0)
+    cars = len(getattr(vehicle, 'cars', None) or [])
+    return base * (1.0 + RUNNING_COST_SHARE_PER_CAR * cars)
 
 
 class RightOfWay:
