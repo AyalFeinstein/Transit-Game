@@ -1785,7 +1785,7 @@ class MainWindow(QMainWindow):
         set_all_difficulty_layout = QHBoxLayout()
         set_all_difficulty_layout.addWidget(QLabel("Set all AI difficulty:"))
         self.set_all_ai_difficulty_combo = QComboBox()
-        self.set_all_ai_difficulty_combo.addItems(["Easy", "Medium", "Hard"])
+        self.set_all_ai_difficulty_combo.addItems(["Easy", "Medium", "Hard", "Challenge"])
         from game_presets import AI_DEFAULT_DIFFICULTY
         self.set_all_ai_difficulty_combo.setCurrentText(AI_DEFAULT_DIFFICULTY.capitalize())  # Easy
         self.set_all_ai_difficulty_combo.setToolTip(
@@ -2142,7 +2142,7 @@ class MainWindow(QMainWindow):
         specialty_items = ["Random"] + [_SPEC_LABELS[s] for s in _SPECIALTIES]
         human_count = self.human_count_spin.value() if hasattr(self, 'human_count_spin') else count
         focus_items = ["Random", "Lobbying", "Marketplace", "Line expansion", "Balanced"]
-        difficulty_items = ["Easy", "Medium", "Hard"]
+        difficulty_items = ["Easy", "Medium", "Hard", "Challenge"]
         for i in range(count):
             label = QLabel(f"Player {i+1} name:")
             edit = QLineEdit()
@@ -2382,7 +2382,7 @@ class MainWindow(QMainWindow):
         ai_count = max(0, total - human_count)
         ai_indices = list(range(human_count, total)) if ai_count > 0 else []
         ai_focus_map = {"Random": None, "Lobbying": "lobbying", "Marketplace": "marketplace", "Line expansion": "line_expansion", "Balanced": "balanced"}
-        ai_difficulty_map = {"Easy": "easy", "Medium": "medium", "Hard": "hard"}
+        ai_difficulty_map = {"Easy": "easy", "Medium": "medium", "Hard": "hard", "Challenge": "challenge"}
         ai_focus_per_player = {}
         ai_difficulty_per_player = {}
         ai_specialty_per_player = {}
@@ -2482,7 +2482,7 @@ class MainWindow(QMainWindow):
         default_diff = default_ai_difficulty_for_spawns
         if default_diff is None and hasattr(self, 'set_all_ai_difficulty_combo'):
             t = self.set_all_ai_difficulty_combo.currentText()
-            default_diff = {'Easy': 'easy', 'Medium': 'medium', 'Hard': 'hard'}.get(t, 'easy')
+            default_diff = {'Easy': 'easy', 'Medium': 'medium', 'Hard': 'hard', 'Challenge': 'challenge'}.get(t, 'easy')
         from ruleset_loader import get_active_ruleset
         ruleset_name = (
             self.game_ruleset_combo.currentText()

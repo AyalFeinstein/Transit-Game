@@ -120,7 +120,13 @@ class Game:
         self._law_drafts_ready = []  # list of (player_id, law_type, target_player_id or None)
 
     def get_government(self):
-        return getattr(self, 'government', None)
+        gov = getattr(self, 'government', None)
+        if gov is not None:
+            # Keep each company's favour bonus (challenge AIs) in step with its difficulty.
+            from game_presets import ai_government_favor_multiplier
+            gov.set_favor_multipliers({
+                p.get_player_id(): ai_government_favor_multiplier(p) for p in (self.players or [])})
+        return gov
 
     def _get_player_available_lawyer_count(self, player) -> int:
         """Lawyers available for lawsuits (total minus those drafting laws); none while they strike."""
@@ -444,7 +450,7 @@ class Game:
                            * inflation_factor)
 
         player_id = player.get_player_id()
-        gov = getattr(self, 'government', None)
+        gov = self.get_government()
         if gov:
             tax_mult = gov.get_tax_multiplier(player_id)
             property_tax = int(property_tax * tax_mult)
@@ -684,7 +690,7 @@ class Game:
     def government_favor_share(self, player=None) -> float:
         """Share of the National Congress's influence over ``player`` that is for it: 1 all for,
         0 all against, 0.5 when even (or with no government or no player)."""
-        gov = getattr(self, 'government', None)
+        gov = self.get_government()
         if gov is None or player is None:
             return 0.5
         try:
