@@ -385,13 +385,13 @@ async def player_action(sid, data):
         
         if session_id not in game_sessions:
             await sio.emit('error', {'message': 'Game session not found'}, room=sid)
-            return
+            return {'success': False, 'message': 'Game session not found'}
         
         session = game_sessions[session_id]
         
         if sid not in session['players']:
             await sio.emit('error', {'message': 'Not part of this game session'}, room=sid)
-            return
+            return {'success': False, 'message': 'Not part of this game session'}
         
         player_id = session['players'][sid]
         game = session['game']
@@ -478,21 +478,27 @@ async def player_action(sid, data):
                           client_run=run)
         
         # Everyone gets the new state after every action (even a failed one: the state is still
-        # the latest); the acting client is also told about a failure.
+        # the latest); the acting client is also told about a failure. (What the call returned
+        # goes only to the client that made it, in the answer below.)
         if state is None:
             state = await session_state(session)
+        broadcast_result = {k: v for k, v in result.items() if k != 'value'} if isinstance(result, dict) else result
         await sio.emit('game_state', {
             'game_state': state,
-            'action_result': result,
+            'action_result': broadcast_result,
         }, room=session_id)
         if not result.get('success'):
-            await sio.emit('action_failed', result, room=sid)
+            await sio.emit('action_failed', broadcast_result, room=sid)
+        # The answer to a client waiting for it (Socket.IO acknowledgement; sent after the state,
+        # so the client has the state the answer belongs to).
+        return result
 
     except Exception as e:
         print(f"Error processing action: {e}")
         import traceback
         traceback.print_exc()
         await sio.emit('error', {'message': str(e)}, room=sid)
+        return {'success': False, 'message': str(e), 'error_kind': type(e).__name__}
 
 
 def _year_enders(session) -> set:
@@ -615,16 +621,38 @@ def handle_operations_call(ui, player, action_data):
             target = args[1] if len(args) > 1 else kwargs.get('new_index')
             if not isinstance(target, int) or not (0 <= target < len(queue)) or queue[target].get('player') is not player:
                 return {'success': False, 'message': f'{method}: you can only reorder your own constructions'}
-    from network_rpc import seeded_random
+    from network_rpc import encode_value, seeded_random
     seed = action_data.get('seed')
     try:
         with seeded_random(seed if isinstance(seed, int) else None):
             outcome = getattr(ui, method)(*args, **kwargs)
     except (ValueError, KeyError, IndexError) as e:
-        return {'success': False, 'message': str(e)}
+        return {'success': False, 'message': str(e), 'error_kind': type(e).__name__}
+    # (What the call returned goes back to the client that made it: see network_rpc.on_server.)
+    value = encode_value(ui.get_game(), outcome) if outcome is not None else None
     if isinstance(outcome, dict) and outcome.get('success') is False:
-        return {'success': False, 'message': outcome.get('error_message') or outcome.get('message') or f'{method} failed'}
-    return {'success': True, 'method': method}
+        return {'success': False, 'message': outcome.get('error_message') or outcome.get('message') or f'{method} failed',
+                'value': value}
+    return {'success': True, 'method': method, 'value': value}
+
+
+def handle_operations_query(ui, player, action_data):
+    """Work out one of the game's calculations (network_rpc.QUERY_OPERATIONS: line costs,
+    elevation choices, street snapping, forecasts...) on the server's game for a client; returns
+    {'success', 'value'} or the failure. Nothing in the game changes."""
+    from network_rpc import QUERY_OPERATIONS, decode_operations_call, encode_value
+    try:
+        method, args, kwargs = decode_operations_call(ui.get_game(), action_data, allowed=QUERY_OPERATIONS)
+    except Exception as e:
+        return {'success': False, 'message': f'Rejected calculation: {e}'}
+    try:
+        outcome = getattr(ui, method)(*args, **kwargs)
+    except Exception as e:
+        return {'success': False, 'message': str(e), 'error_kind': type(e).__name__}
+    value = encode_value(ui.get_game(), outcome)
+    if value is None and outcome is not None:
+        return {'success': False, 'message': f'{method}: the answer could not be sent'}
+    return {'success': True, 'value': value}
 
 
 async def handle_advance_year(ui, game, lock=None):
@@ -647,6 +675,30 @@ def _action_order(session: dict):
     if order is None:
         order = session['action_order'] = asyncio.Lock()
     return order
+
+
+def _operations_query(session: dict, player, action_data) -> dict:
+    """A client's calculation on the server's game, under the game's lock."""
+    with _session_lock(session):
+        return handle_operations_query(session['ui'], player, action_data)
+
+
+@sio.event
+async def operations_query(sid, data):
+    """A client asks for one of the game's calculations (network_rpc.QUERY_OPERATIONS); the answer
+    goes back to it alone (Socket.IO acknowledgement)."""
+    import asyncio
+    try:
+        session = game_sessions.get((data or {}).get('session_id'))
+        if session is None or sid not in session['players']:
+            return {'success': False, 'message': 'Not part of this game session'}
+        if session.get('advancing_year'):
+            return {'success': False, 'message': 'The year is ending; please wait for the next year.'}
+        player = session['game'].get_players()[session['players'][sid]]
+        return await asyncio.to_thread(_operations_query, session, player, (data or {}).get('action_data') or {})
+    except Exception as e:
+        print(f"Error working out a calculation: {e}")
+        return {'success': False, 'message': str(e)}
 
 
 def _operations_call_and_state(session: dict, player, action_data) -> tuple:

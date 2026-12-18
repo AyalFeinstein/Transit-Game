@@ -1,7 +1,7 @@
 """Game Presets
 All game configuration values should be defined here."""
 
-STARTING_MONEY = 35000   # (50,000, doubled, cut to 70,000 on 13 December 2026, back to 50,000 the same day; 35,000 on 15 December 2026)
+STARTING_MONEY = 50000   # (50,000, doubled, cut to 70,000 on 13 December 2026, back to 50,000 the same day; 35,000 on 15 December 2026; 50,000 on 16 December 2026)
 # A game set to have no end (the New Game setting) plays on past the timeline's end year; from
 # then on the map's population falls by this share every year (and riders with it).
 POST_END_POPULATION_DECLINE_PER_YEAR = 0.01
