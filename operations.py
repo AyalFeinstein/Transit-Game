@@ -20,13 +20,29 @@ _LINE_NIMBY_EXCUSE_CAUSES = frozenset({
 })
 
 # AI difficulty bonuses: easy AIs play by exactly the humans' rules (no bonus, no penalty);
-# medium AIs lobby a little better, hard AIs much better and also pay 75% for building and
-# vehicles; both are saved from bankruptcy at the year end (a rescue loan or takeover,
+# medium AIs lobby a little better and pay 90% of their yearly running costs; hard AIs lobby
+# much better, pay 75% for building and vehicles and 80% of their yearly running costs;
+# challenge AIs have hard's bonuses, larger (65% for building and vehicles, 70% of running
+# costs, +30 points lobbying), and their favourable seats in the National Congress count 1.5x
+# when the government decides whom it favours (game_presets.ai_government_favor_multiplier).
+# Medium and harder AIs are saved from bankruptcy at the year end (a rescue loan or takeover,
 # ai_gets_rescue_rules) and get easier loans after a losing year (losing_ai_aid_boost).
-AI_DIFFICULTY_COST_MULTIPLIER = {'easy': 1.0, 'medium': 1.0, 'hard': 0.75}
-AI_DIFFICULTY_MARKETPLACE_MULTIPLIER = {'easy': 1.0, 'medium': 1.0, 'hard': 0.75}
-AI_DIFFICULTY_LOBBY_BONUS = {'easy': 0.0, 'medium': 0.05, 'hard': 0.20}
-AI_RESCUE_DIFFICULTIES = frozenset({'medium', 'hard'})
+# Yearly running costs: vehicle upkeep, running costs, line upkeep and worker pay (not taxes).
+AI_DIFFICULTY_COST_MULTIPLIER = {'easy': 1.0, 'medium': 1.0, 'hard': 0.75, 'challenge': 0.65}
+AI_DIFFICULTY_MARKETPLACE_MULTIPLIER = {'easy': 1.0, 'medium': 1.0, 'hard': 0.75, 'challenge': 0.65}
+AI_DIFFICULTY_LOBBY_BONUS = {'easy': 0.0, 'medium': 0.05, 'hard': 0.20, 'challenge': 0.30}
+AI_DIFFICULTY_EXPENSE_MULTIPLIER = {'easy': 1.0, 'medium': 0.9, 'hard': 0.8, 'challenge': 0.7}
+AI_RESCUE_DIFFICULTIES = frozenset({'medium', 'hard', 'challenge'})
+
+
+def ai_expense_multiplier(player) -> float:
+    """Share of its yearly running costs an AI company pays (AI_DIFFICULTY_EXPENSE_MULTIPLIER);
+    1.0 for people."""
+    if not getattr(player, 'is_ai', False):
+        return 1.0
+    diff = getattr(player, 'ai_difficulty', None) or _default_ai_difficulty()
+    return float(AI_DIFFICULTY_EXPENSE_MULTIPLIER.get(diff, 1.0))
+
 
 
 import contextvars as _contextvars
@@ -55,7 +71,7 @@ class ai_plan_checks:
 
 
 def ai_gets_rescue_rules(player) -> bool:
-    """Medium and hard AI companies (not easy ones, which play by the humans' rules) are saved
+    """Medium, hard and challenge AI companies (not easy ones, which play by the humans' rules) are saved
     from bankruptcy at the year end: a rescue loan, else a takeover by another AI."""
     if not getattr(player, 'is_ai', False):
         return False
@@ -4093,7 +4109,7 @@ class Operations:
         return max(1, int(cost * CONSTRUCTION_COST_MULTIPLIER))
 
     def get_effective_cost_for_player(self, player: Player, base_cost: int) -> int:
-        """Return effective construction cost for player. AI difficulty applies: hard 0.75x; easy and medium as humans."""
+        """Return effective construction cost for player. AI difficulty applies: hard 0.75x, challenge 0.65x; easy and medium as humans."""
         if not getattr(player, 'is_ai', False):
             return base_cost
         diff = getattr(player, 'ai_difficulty', None) or _default_ai_difficulty()
@@ -4101,7 +4117,7 @@ class Operations:
         return max(1, int(base_cost * mult))
 
     def get_effective_marketplace_price_for_player(self, player: Player, base_price: int) -> int:
-        """Return effective marketplace price for player. AI difficulty applies: hard 0.75x; easy and medium as humans."""
+        """Return effective marketplace price for player. AI difficulty applies: hard 0.75x, challenge 0.65x; easy and medium as humans."""
         if not getattr(player, 'is_ai', False):
             return base_price
         diff = getattr(player, 'ai_difficulty', None) or _default_ai_difficulty()
@@ -4134,7 +4150,7 @@ class Operations:
 
     def get_lobby_success_chance_for_player(self, player: Player, amount: int, option_id: str = None) -> float:
         """Return lobby success chance for player. AI bonus by difficulty (AI_DIFFICULTY_LOBBY_BONUS):
-        hard +20 points, medium +5, easy none (as people)."""
+        challenge +30 points, hard +20, medium +5, easy none (as people)."""
         base = self.get_lobby_success_chance(amount, option_id)
         if not getattr(player, 'is_ai', False):
             return base
@@ -5702,6 +5718,8 @@ class Operations:
             line_maintenance = int(line_maintenance * factor)
         
         worker_costs, is_on_strike = self.game.calc_worker_costs(player, current_year)
+        trainset_maintenance, resource_charge, line_maintenance, worker_costs = self._ai_reduced_expenses(
+            player, trainset_maintenance, resource_charge, line_maintenance, worker_costs)
         wealth_tax, property_tax, income_tax = self.game.calc_taxes(player, current_year, player_profit)
 
         grants = laws.get('grants', {})
@@ -5796,7 +5814,7 @@ class Operations:
             game.__dict__.update(saved)
 
     def losing_ai_aid_boost(self, player) -> float:
-        """How much more likely lenders think a medium or hard AI company that lost money last
+        """How much more likely lenders think a medium, hard or challenge AI company that lost money last
         year is to repay: 1.2 for a small loss up to 1.4 when its losses match its costs
         (LOSING_AI_AID_BOOST_MIN/MAX); 1.0 for everyone else (people and easy AIs alike)."""
         from game_presets import LOSING_AI_AID_BOOST_MAX, LOSING_AI_AID_BOOST_MIN
@@ -5900,7 +5918,17 @@ class Operations:
         worker_costs += extra_workers_estimate * 600
         wealth_tax, property_tax, income_tax = self._calc_taxes_read_only(player, next_year, player_profit)
         taxes = wealth_tax + property_tax + income_tax
-        return taxes + line_maint + trainset_maint + resource + worker_costs
+        running = sum(self._ai_reduced_expenses(player, line_maint, trainset_maint, resource, worker_costs))
+        return taxes + running
+
+    @staticmethod
+    def _ai_reduced_expenses(player, *costs) -> tuple:
+        """The yearly running costs given, as the company pays them: medium, hard and challenge
+        AIs pay a share of them (ai_expense_multiplier); people and easy AIs all of them."""
+        mult = ai_expense_multiplier(player)
+        if mult == 1.0:
+            return tuple(costs)
+        return tuple(int(round(int(c or 0) * mult)) for c in costs)
 
     def get_player_financial_summary(self, player, current_year: int, profit_override: int = None):
         """Get financial summary for a player without modifying player state.
@@ -5925,6 +5953,8 @@ class Operations:
         # A summary only reads costs: advancing workers here re-rolled their demands and could
         # start strikes mid-year, without the warning a strike always gets first.
         worker_costs, is_on_strike = self.game.calc_worker_costs(player, cy, advance=False)
+        trainset_maintenance, resource_charge, line_maintenance, worker_costs = self._ai_reduced_expenses(
+            player, trainset_maintenance, resource_charge, line_maintenance, worker_costs)
         wealth_tax, property_tax, income_tax = self._calc_taxes_read_only(player, cy, player_profit)
 
         total_deductions = (trainset_maintenance + resource_charge + line_maintenance + wealth_tax + property_tax
@@ -7840,7 +7870,7 @@ class Operations:
         ai_ai_merges = []
         if getattr(self.game, 'merge_enabled', False):
             # (AI companies ask to merge with each other in their own turns, by moves: the game
-            # merges no one on its own, apart from the medium and hard AIs' rescue)
+            # merges no one on its own, apart from the medium, hard and challenge AIs' rescue)
             # Remaining desperate AIs propose to human players
             merge_proposals = self.get_ai_merge_proposals()
 
@@ -8853,7 +8883,7 @@ class Operations:
                 if self.get_player_id(p) not in target_ids
             }
             favorable = gov.get_favorable_influence_for_players(helper_ids)
-            unfavorable = gov.get_total_influence() - favorable
+            unfavorable = max(0.0, gov.get_total_influence() - favorable)
             tiebreaker = gov._tiebreaker in helper_ids
         elif law_type in HARMFUL_LAW_TYPES:
             favorable = gov.get_favorable_influence(pid)
@@ -8863,7 +8893,7 @@ class Operations:
             beneficiary_ids = {self.get_player_id(p) for p in beneficiaries if p is not None}
             favorable = gov.get_favorable_influence_for_players(beneficiary_ids)
             total_inf = gov.get_total_influence()
-            unfavorable = total_inf - favorable
+            unfavorable = max(0.0, total_inf - favorable)
             tiebreaker = gov._tiebreaker in beneficiary_ids
         else:
             favorable = gov.get_favorable_influence(pid)
@@ -10704,7 +10734,7 @@ class Operations:
     
     def create_station_immediate(self, station_name: str, x: float, y: float, player: Player, line_names: list[str]) -> dict:
         """Create a station immediately (no build queue). Used for OSM map Add Station flow.
-        Uses calculate_station_cost for pricing (including half-price merge extensions within 20m)."""
+        Uses calculate_station_cost for pricing (including half-price merge extensions within 10m)."""
         from station import Station
         
         station_name = (station_name or "").strip()

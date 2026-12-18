@@ -235,26 +235,35 @@ class Government:
         """Number of seats favorable to this player (legacy count)."""
         return sum(1 for s in self._seats if s == player_id)
 
+    def set_favor_multipliers(self, multipliers: dict) -> None:
+        """{player id: how much its favourable influence counts} (challenge AIs 1.5, else 1)."""
+        self._favor_multipliers = {int(k): float(v) for k, v in (multipliers or {}).items() if float(v) != 1.0}
+
+    def _favor_multiplier(self, player_id) -> float:
+        return float((getattr(self, '_favor_multipliers', None) or {}).get(player_id, 1.0))
+
     def get_favorable_influence(self, player_id: int) -> float:
-        """Total influence of seats favorable to this player."""
+        """Total influence of seats favorable to this player, times its favour multiplier
+        (set_favor_multipliers)."""
         total = 0.0
         for i, s in enumerate(self._seats):
             if s == player_id:
                 total += self._get_seat_influence(i)
         if self._tiebreaker == player_id:
             total += LEADER_INFLUENCE_WEIGHT
-        return total
+        return total * self._favor_multiplier(player_id)
 
     def get_favorable_influence_for_players(self, player_ids: set) -> float:
-        """Total influence of seats favorable to any of the given players (for multi-target good laws)."""
+        """Total influence of seats favorable to any of the given players (for multi-target good
+        laws), each company's seats times its favour multiplier."""
         if not player_ids:
             return 0.0
         total = 0.0
         for i, s in enumerate(self._seats):
             if s in player_ids:
-                total += self._get_seat_influence(i)
+                total += self._get_seat_influence(i) * self._favor_multiplier(s)
         if self._tiebreaker in player_ids:
-            total += LEADER_INFLUENCE_WEIGHT
+            total += LEADER_INFLUENCE_WEIGHT * self._favor_multiplier(self._tiebreaker)
         return total
 
     def get_total_influence(self) -> float:

@@ -198,10 +198,22 @@ NEWS_LOG_MAX_ENTRIES = 120
 
 # --- AI players (canonical strings for focus/difficulty; used by operations, ai, ai_training) ---
 AI_FOCUSES = ('lobbying', 'marketplace', 'line_expansion', 'balanced')
-AI_DIFFICULTIES = ('easy', 'medium', 'hard')
+AI_DIFFICULTIES = ('easy', 'medium', 'hard', 'challenge')
 AI_DEFAULT_FOCUS = 'balanced'
 # New games' AIs (and AIs that join later) play at this level unless another is chosen.
 AI_DEFAULT_DIFFICULTY = 'easy'
+# Challenge AIs' favourable seats in the National Congress count this much more when the
+# government decides whom it favours (laws, taxes, grants, law votes).
+AI_DIFFICULTY_GOVERNMENT_FAVOR_MULTIPLIER = {'challenge': 1.5}
+
+
+def ai_government_favor_multiplier(player) -> float:
+    """How much a company's favourable Congress influence counts (AI_DIFFICULTY_GOVERNMENT_FAVOR_MULTIPLIER
+    by its AI difficulty); 1.0 for people."""
+    if player is None or not getattr(player, 'is_ai', False):
+        return 1.0
+    diff = getattr(player, 'ai_difficulty', None) or AI_DEFAULT_DIFFICULTY
+    return float(AI_DIFFICULTY_GOVERNMENT_FAVOR_MULTIPLIER.get(diff, 1.0))
 # First N year-end settlements may run negative annual net while bootstrapping; after that every year must net positive.
 AI_BOOTSTRAP_TURNS = 5
 # Calendar years from map/timeline start: looser payback / reserve heuristics so AIs can bootstrap like humans.
@@ -278,9 +290,9 @@ AI_ROUTE_BACKTRACK_TURN_DEGREES = 80.0
 AI_STATION_STREET_NAME_MAX_DISTANCE_M = 10.0
 AI_STATION_STREET_NAME_MAX_DISTANCE_GRID = AI_STATION_STREET_NAME_MAX_DISTANCE_M / 1000.0
 # When a new stop is this close to a station on another line, reuse that station's name (transfer hub).
-AI_STATION_TRANSFER_NAME_MAX_DISTANCE_M = 20.0
+AI_STATION_TRANSFER_NAME_MAX_DISTANCE_M = 10.0
 # Same owner + same name within this distance merges into one station (add line to existing stop).
-STATION_MERGE_MAX_DISTANCE_M = 20.0
+STATION_MERGE_MAX_DISTANCE_M = 10.0
 # Same player may reuse a station name when the existing stop with that name is within this distance (m).
 STATION_DUPLICATE_NAME_MAX_DISTANCE_M = STATION_MERGE_MAX_DISTANCE_M
 # Construction cost fraction when extending a same-name station within merge distance (vs full new stop).
