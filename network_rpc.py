@@ -33,11 +33,33 @@ from typing import Any, Callable
 
 # What a client may ask the server's game to do: a player's moves (Operations.submit_move,
 # see moves.py; the server checks they are the client's own company's) and the host's game
-# settings. Everything else a client calls (getters, cost estimates, ...) only reads its local
-# copy and stays local; a move's own game changes run inside it and are not sent separately.
+# settings. A move's own game changes run inside it and are not sent separately.
 NETWORK_OPERATIONS = frozenset({
     'submit_move',
     'apply_runtime_game_settings',
+})
+
+# The game's calculations a client asks the server for instead of working them out on its own
+# copy: they use the server's game and data (streets, bridges, water, elevation, the ridership
+# model), so every player sees the same costs, elevation choices and forecasts whatever their own
+# computer has. They only read the game. Getters that read figures the server already worked out
+# (last year's riders, a line's profit...) and one-line formulas on the shared state (a hiring
+# price, a lobbying chance: the same answer anywhere, asked at every step of a number box) stay
+# local.
+QUERY_OPERATIONS = frozenset({
+    'calculate_line_cost',
+    'calculate_extend_cost',
+    'calculate_station_cost',
+    'get_segment_elevation_options',
+    'get_route_segment_elevation_options',
+    'get_line_creation_elevation_specs',
+    'get_extension_elevation_specs',
+    'snap_point_to_street',
+    'snap_route_points_to_streets',
+    'check_build_plan',
+    'get_player_financial_forecast',
+    'get_loan_offer',
+    'estimate_line_scrap_refund',
 })
 
 _PROJECT_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -241,16 +263,74 @@ def encode_operations_call(game, method: str, args: tuple, kwargs: dict, earlier
     return {'method': method, 'call': base64.b64encode(buf.getvalue()).decode('ascii')}
 
 
-def decode_operations_call(game, data: dict) -> tuple[str, tuple, dict]:
-    """(method, args, kwargs) with references resolved against the server's ``game``."""
+def decode_operations_call(game, data: dict, allowed=NETWORK_OPERATIONS) -> tuple[str, tuple, dict]:
+    """(method, args, kwargs) with references resolved against the server's ``game``. Only
+    ``allowed`` methods (the moves, or QUERY_OPERATIONS for a calculation) are accepted."""
     method = data.get('method')
-    if method not in NETWORK_OPERATIONS:
+    if method not in allowed:
         raise ValueError(f"{method!r} cannot be called over the network")
     raw = base64.b64decode(str(data.get('call') or '').encode('ascii'))
     args, kwargs = RestrictedUnpickler(io.BytesIO(raw), game).load()
     if not isinstance(args, tuple) or not isinstance(kwargs, dict):
         raise ValueError("Malformed network action")
     return method, args, kwargs
+
+
+class _ValuePickler(_CallPickler):
+    """Writes what a server call returned: game objects as references (looked up in the client's
+    copy of the same state), numpy numbers and arrays as plain Python ones."""
+
+    def reducer_override(self, obj):
+        try:
+            import numpy as np
+        except ImportError:   # pragma: no cover
+            return NotImplemented
+        if isinstance(obj, np.generic):
+            value = obj.item()
+            return (type(value), (value,))
+        if isinstance(obj, np.ndarray):
+            return (list, (obj.tolist(),))
+        return NotImplemented
+
+
+class _ValueUnpickler(RestrictedUnpickler):
+    """Reads a server call's result (RestrictedUnpickler plus plain Python constructors)."""
+    _PLAIN = frozenset({'int', 'float', 'bool', 'str', 'list', 'tuple', 'dict'})
+
+    def find_class(self, module, name):
+        if module == 'builtins' and name in self._PLAIN:
+            return getattr(builtins, name)
+        return super().find_class(module, name)
+
+
+def encode_value(game, value) -> str | None:
+    """What a server-side call returned, for the client that asked (None when it cannot be sent)."""
+    try:
+        buf = io.BytesIO()
+        _ValuePickler(buf, game).dump(value)
+        return base64.b64encode(zlib.compress(buf.getvalue(), 1)).decode('ascii')
+    except Exception:
+        return None
+
+
+def decode_value(game, data):
+    """The value from ``encode_value``, with game objects found in the client's ``game``."""
+    raw = zlib.decompress(base64.b64decode(str(data).encode('ascii')))
+    return _ValueUnpickler(io.BytesIO(raw), game).load()
+
+
+class ServerCallError(RuntimeError):
+    """A calculation the server could not do (it raised something other than a refusal)."""
+
+
+def _raise_server_failure(answer: dict, name: str):
+    """Raise a server-side call's failure in the client as the call raised it there: a refusal
+    (ValueError and its kinds) as moves.MoveError, anything else as ServerCallError."""
+    message = str((answer or {}).get('message') or f"{name} failed on the server")
+    if (answer or {}).get('error_kind', 'ValueError') in ('ValueError', 'MoveError', 'KeyError', 'IndexError'):
+        from moves import MoveError
+        raise MoveError(message)
+    raise ServerCallError(message)
 
 
 @contextlib.contextmanager
@@ -480,15 +560,25 @@ def unpack_game_state(data: bytes):
     return game
 
 
-def install_network_operations(operations, send: Callable[[dict], None]) -> None:
+def install_network_operations(operations, send: Callable[[dict], None], ask: Callable = None,
+                               adopt_state: Callable = None) -> None:
     """Make ``operations`` forward every game-changing call to the server.
 
-    Each call still runs locally first, so the UI gets its usual result and error
-    messages at once; the server's next state broadcast replaces the local game.
-    Calls that fail locally (raise, or return ``{'success': False}``) are not sent.
-    Calls made from inside another forwarded call are part of it and are not sent.
-    Games replaced by later broadcasts are remembered briefly, so objects a dialog still
-    holds from them are sent as references to the matching server objects.
+    With ``ask`` (a connected client) the server does the work: each move (NETWORK_OPERATIONS)
+    and each calculation (QUERY_OPERATIONS) is sent with ``ask(action_type, message)``, which
+    waits for the server's answer; nothing is worked out on the client's copy. A move's answer
+    comes with the server's new state, adopted with ``adopt_state(game_state)`` before the move
+    returns, so the caller sees the move done; what the call returned on the server is returned
+    (game objects in it are the client's own), and what it raised is raised.
+
+    Without ``ask`` (no server connection, e.g. tests) each call runs locally first, so the UI
+    gets its usual result and error messages at once, and is then sent with ``send``; the
+    server's next state broadcast replaces the local game. Calls that fail locally (raise, or
+    return ``{'success': False}``) are not sent. Calls made from inside another forwarded call
+    are part of it and are not sent.
+
+    Games replaced by later broadcasts are remembered briefly, so objects a dialog still holds
+    from them are sent as references to the matching server objects.
     """
     nesting = threading.local()
     replaced_games = []  # the last two games the server's broadcasts replaced, newest first
@@ -506,6 +596,28 @@ def install_network_operations(operations, send: Callable[[dict], None]) -> None
         'game': property(lambda ops: ops.__dict__.get('game'), set_game),
     })
     apply_operations_state(operations, take_operations_state(operations.__dict__.get('game')))
+
+    def on_server(name, method, action_type):
+        def call(*args, **kwargs):
+            if getattr(nesting, 'depth', 0):
+                return method(*args, **kwargs)
+            message = encode_operations_call(operations.game, name, args, kwargs, replaced_games)
+            message['seed'] = random.SystemRandom().getrandbits(63)
+            answer = ask(action_type, message) or {}
+            state = answer.get('game_state')
+            if state is not None and adopt_state is not None:
+                adopt_state(state)   # (the move's own result: the client's game is the server's now)
+            if action_type == 'operations_call' and answer.get('success'):
+                # (the Finance tab's figures depend on the moves made: see its state key)
+                operations.__dict__.setdefault('move_log', []).append(('server', name))
+            if answer.get('value') is not None:
+                return decode_value(operations.game, answer['value'])
+            if not answer.get('success'):
+                _raise_server_failure(answer, name)
+            return None
+        call.__name__ = name
+        call.__wrapped__ = method
+        return call
 
     def forward(name, method):
         def call(*args, **kwargs):
@@ -533,4 +645,10 @@ def install_network_operations(operations, send: Callable[[dict], None]) -> None
     for name in NETWORK_OPERATIONS:
         method = getattr(operations, name, None)
         if callable(method):
-            setattr(operations, name, forward(name, method))
+            setattr(operations, name, on_server(name, method, 'operations_call') if ask is not None
+                    else forward(name, method))
+    if ask is not None:
+        for name in QUERY_OPERATIONS:
+            method = getattr(operations, name, None)
+            if callable(method):
+                setattr(operations, name, on_server(name, method, 'operations_query'))

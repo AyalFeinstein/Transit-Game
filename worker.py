@@ -88,10 +88,19 @@ class WorkerRental:
     def get_salary_multiplier(self) -> float:
         return float(getattr(self, 'salary_multiplier', 1.0))
 
-    def set_salary_multiplier(self, multiplier: float) -> None:
+    def set_salary_multiplier(self, multiplier: float, current_year: int = None) -> bool:
+        """Set the pay. Paid enough, any warning is withdrawn; cut below the least the workers
+        accept (with ``current_year``), they warn at once: a strike can then start no sooner
+        than the next year end (advance_turn). Returns True when this gave a new warning."""
         self.salary_multiplier = clamp_salary_multiplier(multiplier)
         if not self.is_underpaid():
             self.strike_warned_year = None   # paid enough: the warning is withdrawn
+            return False
+        if current_year is not None and self.strike_turns_remaining <= 0 \
+                and getattr(self, 'strike_warned_year', None) is None:
+            self.strike_warned_year = int(current_year)
+            return True
+        return False
 
     def get_yearly_cost(self, current_year: int) -> int:
         """Get the yearly cost for this rental"""
@@ -106,8 +115,10 @@ class WorkerRental:
         return pay_below_demand(self.get_salary_multiplier(), self.demanded_multiplier)
 
     def advance_turn(self, current_year: int):
-        """Year end: count down a strike, or start one when the workers are still underpaid a
-        year after they were warned (a warning always comes first, with a year to respond)."""
+        """Year end (``current_year`` is the year starting): count down a strike, or start one
+        when the workers are still underpaid and were warned in the turn before the one ending
+        (a warning always comes first, with a year to respond). A warning given in the turn
+        now ending, at a pay cut or at its year end, cannot start a strike until the next."""
         import random
         if self.strike_turns_remaining > 0:
             self.strike_turns_remaining -= 1

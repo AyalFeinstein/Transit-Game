@@ -111,6 +111,8 @@ class NetworkClient(QObject):
         self.last_state_version = 0   # (the newest server state received: older ones are ignored)
         self._resend_due = False   # (back in the game: the unanswered actions go before new ones)
         self._resend_lock = threading.Lock()
+        # Actions whose answer a caller is waiting for (ask): seq -> the state sent with it.
+        self._asked_states: dict = {}
         
     def connect_to_server(self):
         """Connect to the game server"""
@@ -213,6 +215,11 @@ class NetworkClient(QObject):
         
         @self.sio.on('game_state')
         def on_game_state(data):
+            answered = (data or {}).get('action_result') or {}
+            seq = answered.get('client_seq') if isinstance(answered, dict) else None
+            if seq in self._asked_states and answered.get('client_id') == self.client_id \
+                    and answered.get('client_run') in (None, self.client_run):
+                self._asked_states[seq] = (data or {}).get('game_state')   # (ask adopts it)
             if self._older_than_received((data or {}).get('game_state')):
                 # Sent before a state already received (it still answers an action).
                 self.note_action_answered((data or {}).get('action_result') or {})
@@ -229,6 +236,8 @@ class NetworkClient(QObject):
         
         @self.sio.on('action_failed')
         def on_action_failed(data):
+            if (data or {}).get('client_seq') in self._asked_states and data.get('client_id') == self.client_id:
+                return   # (the caller waiting for it reports the failure: see ask)
             self.error_received.emit(data.get('message', 'Action failed'))
         
         @self.sio.on('error')
@@ -303,6 +312,63 @@ class NetworkClient(QObject):
             self.resend_unanswered_actions()   # (older actions first, after a reconnect)
         self.unanswered_actions[seq] = (action_type, action_data)
         self._emit_action(seq, action_type, action_data)
+
+    # How long a caller waits for the server to answer (ask) before giving up.
+    ASK_TIMEOUT_SEC = 180.0
+
+    def can_ask(self) -> bool:
+        """True when calls can go to this client's server and wait for its answer (ask)."""
+        return isinstance(self.sio, socketio.Client)
+
+    def ask(self, action_type: str, action_data: Dict[str, Any], timeout_sec: float = None) -> dict:
+        """Send an action ('operations_call': a move, 'operations_query': a calculation) and wait,
+        in this thread, for the server's answer: {'success', 'value' (what the call returned),
+        'message', 'game_state' (a move's: the state just after it)}. The caller's window stays
+        as it is meanwhile (no events are handled), so nothing changes under it."""
+        import time as _time
+        if not self.connected_flag or not self.session_id or self.sio is None:
+            return {'success': False,
+                    'message': "Not connected to the server; try again when the connection is back."}
+        done = threading.Event()
+        box = {}
+
+        def answered(*args):
+            box['answer'] = args[0] if args else None
+            done.set()
+
+        seq = None
+        try:
+            if action_type == 'operations_query':
+                self.sio.emit('operations_query', {'session_id': self.session_id, 'action_data': action_data},
+                              callback=answered)
+            else:
+                self.next_action_seq += 1
+                seq = self.next_action_seq
+                self._asked_states[seq] = None
+                if not self.pending_action_seqs:
+                    self.pending_since = _time.monotonic()
+                self.pending_action_seqs.add(seq)
+                self.sio.emit('player_action', {
+                    'session_id': self.session_id,
+                    'action_type': action_type,
+                    'action_data': action_data,
+                    'client_seq': seq,
+                    'client_run': self.client_run,
+                }, callback=answered)
+            deadline = _time.monotonic() + float(timeout_sec or self.ASK_TIMEOUT_SEC)
+            while not done.wait(0.05):
+                if not self.connected_flag:
+                    return {'success': False, 'message': "The connection to the server was lost; "
+                                                         "the server may or may not have done this. Check once it is back."}
+                if _time.monotonic() > deadline:
+                    return {'success': False, 'message': "The server did not answer in time; it may still be working."}
+            answer = dict(box.get('answer') or {'success': False, 'message': 'The server gave no answer.'})
+            if seq is not None:
+                answer['game_state'] = self._asked_states.get(seq)
+            return answer
+        finally:
+            if seq is not None:
+                self._asked_states.pop(seq, None)
 
     def _emit_action(self, seq: int, action_type: str, action_data: Dict[str, Any]) -> None:
         self.sio.emit('player_action', {
