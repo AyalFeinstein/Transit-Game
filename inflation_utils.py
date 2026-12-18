@@ -55,7 +55,7 @@ def inflate_economic_value(
 # The base fare riders accept at the start of the timeline (1830), and the ceiling it rises to
 # evenly by the end. A line's own limit is this times its distance and quality multipliers
 # (game_presets.long_distance_fare_multiplier, game_presets.quality_fare_multiplier).
-FARE_AT_START = 0.03
+FARE_AT_START = 0.05
 FARE_CAP_AT_END = 3.50
 
 
@@ -68,7 +68,7 @@ def get_nominal_fare_cap(
     max_real_fare: float = FARE_CAP_AT_END,
     inflation_max_factor: float = 5.5,
 ) -> tuple[float, float]:
-    """Nominal min/max acceptable base fare (FARE_AT_START, 3 cents, floor; ceiling rises from it
+    """Nominal min/max acceptable base fare (FARE_AT_START, 5 cents, floor; ceiling rises from it
     to FARE_CAP_AT_END ($3.50) by end_year). A line's own limit multiplies the ceiling by its
     distance and quality multipliers (Operations.get_line_max_acceptable_fare).
 
@@ -94,7 +94,7 @@ def round_fare_to_quarter(dollars: float) -> float:
 
 
 def format_fare_display(dollars: float) -> str:
-    """Format a fare for UI labels ($0.03, $1.25, etc.)."""
+    """Format a fare for UI labels ($0.05, $1.25, etc.)."""
     fare = round_fare_to_quarter(dollars)
     if abs(fare - round(fare)) < 1e-9:
         return f"${fmt_money(int(fare))}"

@@ -748,6 +748,14 @@ class Game:
             if advance:
                 construction_rental.advance_turn(current_year)
             worker_costs += construction_rental.get_yearly_cost(current_year)
+        if advance:
+            # Maintenance workers and lawyers are warned too, and strike the same way (only
+            # their strikes advance here: no yearly pay is charged for them).
+            from worker import MAINTENANCE_WORKER, LAWYER
+            for worker_type in (MAINTENANCE_WORKER, LAWYER):
+                rental = player.get_worker_rental(worker_type.name)
+                if rental:
+                    rental.advance_turn(current_year)
         
         return worker_costs, is_on_strike
     

@@ -442,7 +442,7 @@ class Line(RightOfWay):
         except:
             pass
         
-        # Calculate max acceptable fare: 3-cent 1830 base, timeline cap up to $3.50 (not inflation-scaled).
+        # Calculate max acceptable fare: 5-cent 1830 base, timeline cap up to $3.50 (not inflation-scaled).
         from inflation_utils import get_nominal_fare_cap
         _, max_acceptable_fare = get_nominal_fare_cap(int(current_year))
         

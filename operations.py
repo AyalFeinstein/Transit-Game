@@ -6552,8 +6552,22 @@ class Operations:
         from worker import CONSTRUCTION_WORKER, ENGINEER, LAWYER, MAINTENANCE_WORKER
         if worker_type_name not in {wt.name for wt in (ENGINEER, CONSTRUCTION_WORKER, MAINTENANCE_WORKER, LAWYER)}:
             raise ValueError(f"Unknown worker type: {worker_type_name!r}")
+        warnings = []
         for p in ([player] if player is not None else self.get_players()):
             p.set_worker_salary_multiplier(worker_type_name, float(multiplier))
+            rental = p.worker_rentals.get(worker_type_name) if hasattr(p, 'worker_rentals') else None
+            # Pay cut below the least they accept: the workers warn at once (a strike can start
+            # no sooner than the next year end).
+            if rental is not None and rental.set_salary_multiplier(rental.get_salary_multiplier(), self.get_year()):
+                warnings.append(self.strike_warning_text(p, rental))
+        return {'strike_warnings': warnings} if warnings else None
+
+    def strike_warning_text(self, player, rental) -> str:
+        """The warning underpaid workers give (at a pay cut, or at a year end)."""
+        return (f"{player.get_name()}: {rental.quantity} {rental.worker_type.name}s are threatening to strike!\n"
+                f"Current salary: {rental.get_salary_multiplier():.2f}x; worker protection laws mean they now "
+                f"accept no less than {rental.demanded_multiplier:.2f}x.\n"
+                f"Raise their salary in the Workers tab within a year to prevent a strike.")
 
     def get_worker_salary_multiplier(self, player: Player, worker_type_name: str) -> float:
         return player.get_worker_salary_multiplier(worker_type_name)
@@ -6712,6 +6726,123 @@ class Operations:
             take = min(excess, int(job.get('assigned_workers') or 0))
             job['assigned_workers'] = int(job.get('assigned_workers') or 0) - take
             excess -= take
+
+    def release_striking_workers(self, player: Player) -> None:
+        """Year end: workers who have just gone on strike leave their jobs, which are remembered
+        (rental.strike_tasks) so they can go back to them when the strike ends
+        (return_workers_after_strike). Engineers' trains come off their lines (the lines'
+        timetables are remembered too), construction workers leave their building jobs and
+        maintenance workers their lines."""
+        from worker import ENGINEER, CONSTRUCTION_WORKER, MAINTENANCE_WORKER
+        lines = self.get_map_lines() or {}
+        own = set(player.get_line_names() or [])
+        for worker_type in (ENGINEER, CONSTRUCTION_WORKER, MAINTENANCE_WORKER):
+            rental = player.get_worker_rental(worker_type.name) if hasattr(player, 'get_worker_rental') else None
+            if rental is None or not rental.is_on_strike() or rental.__dict__.get('strike_tasks') is not None:
+                continue
+            tasks = {}
+            if worker_type is ENGINEER:
+                trains = []
+                for ts in list(player.get_trainsets() or []):
+                    name = ts.get_line_assignment() if hasattr(ts, 'get_line_assignment') else None
+                    if name and name in own:
+                        trains.append((ts, name))
+                tasks['trains'] = trains
+                tasks['schedules'] = {name: dict(getattr(lines.get(name), 'schedule', None) or {})
+                                      for _ts, name in trains if lines.get(name) is not None}
+                for ts, _name in trains:
+                    if ts in (getattr(lines.get(_name), 'vehicles', None) or []):
+                        self.game.detach_trainset_from_lines(ts)
+                    # (a train in the workshop keeps its line: it goes back on with the strike over)
+            elif worker_type is CONSTRUCTION_WORKER:
+                jobs = [b for b in (self.game.build_queue or [])
+                        if b.get('player') is player and int(b.get('assigned_workers') or 0) > 0]
+                tasks['jobs'] = [(b, int(b.get('assigned_workers') or 0)) for b in jobs]
+                for b in jobs:
+                    b['assigned_workers'] = 0
+            else:
+                tasks['lines'] = {n: int(getattr(lines[n], 'maintenance_workers', 0) or 0)
+                                  for n in own if n in lines and int(getattr(lines[n], 'maintenance_workers', 0) or 0) > 0}
+                for n in tasks['lines']:
+                    lines[n].maintenance_workers = 0
+            rental.strike_tasks = tasks
+
+    def return_workers_after_strike(self, player: Player) -> list:
+        """Year end: workers whose strike is over go back to the jobs they left
+        (release_striking_workers) where they still can: trains onto their lines (with the
+        lines' timetables), construction workers to building jobs still in the queue,
+        maintenance workers to lines the company still owns. Returns what was done, as text."""
+        from worker import ENGINEER, CONSTRUCTION_WORKER, MAINTENANCE_WORKER
+        done = []
+        lines = self.get_map_lines() or {}
+        own = set(player.get_line_names() or [])
+        for worker_type in (ENGINEER, CONSTRUCTION_WORKER, MAINTENANCE_WORKER):
+            rental = player.get_worker_rental(worker_type.name) if hasattr(player, 'get_worker_rental') else None
+            tasks = rental.__dict__.get('strike_tasks') if rental is not None else None
+            if tasks is None or rental.is_on_strike():
+                continue
+            rental.strike_tasks = None
+            if worker_type is ENGINEER:
+                back = 0
+                for ts, name in tasks.get('trains') or []:
+                    line = lines.get(name)
+                    if line is None or name not in own or ts not in (player.get_trainsets() or []):
+                        continue
+                    if ts in (getattr(line, 'vehicles', None) or []):
+                        continue
+                    if ts.get_line_assignment() and ts.get_line_assignment() != name:
+                        continue   # (put on another line meanwhile)
+                    try:
+                        if self.trainset_in_maintenance(ts):
+                            ts.assign_to_line(name)   # (back on with the workshop's return)
+                        else:
+                            ts.assign_to_line(None)
+                            self.assign_trainset_to_line(ts, name)
+                        back += 1
+                    except Exception:
+                        continue
+                for name, schedule in (tasks.get('schedules') or {}).items():
+                    line = lines.get(name)
+                    if line is None or not hasattr(line, 'set_schedule_frequency'):
+                        continue
+                    for period, freq in schedule.items():
+                        try:
+                            line.set_schedule_frequency(period, float(freq or 0))
+                        except Exception:
+                            pass
+                if back:
+                    done.append(f"{player.get_name()}: the engineers' strike is over: {back} train(s) back on their lines")
+            elif worker_type is CONSTRUCTION_WORKER:
+                free = int(self.get_player_construction_worker_count(player) or 0) - sum(
+                    int(b.get('assigned_workers') or 0) for b in (self.game.build_queue or []) if b.get('player') is player)
+                back = 0
+                for job, n in tasks.get('jobs') or []:
+                    if free <= 0:
+                        break
+                    if not any(b is job for b in (self.game.build_queue or [])):
+                        continue   # (finished or cancelled)
+                    take = min(int(n), free)
+                    job['assigned_workers'] = int(job.get('assigned_workers') or 0) + take
+                    free -= take
+                    back += take
+                if back:
+                    done.append(f"{player.get_name()}: the construction workers' strike is over: {back} back at their building jobs")
+            else:
+                free = self.player_maintenance_workers_rented(player) - self.player_maintenance_workers_assigned(player)
+                back = 0
+                for name, n in (tasks.get('lines') or {}).items():
+                    line = lines.get(name)
+                    if free <= 0:
+                        break
+                    if line is None or name not in own:
+                        continue
+                    take = min(int(n), free)
+                    line.maintenance_workers = int(getattr(line, 'maintenance_workers', 0) or 0) + take
+                    free -= take
+                    back += take
+                if back:
+                    done.append(f"{player.get_name()}: the maintenance workers' strike is over: {back} back on their lines")
+        return done
 
     def fit_maintenance_assignments_to_rentals(self, player: Player) -> None:
         """Release line assignments when the player has fewer maintenance workers than assigned."""
@@ -7581,6 +7712,7 @@ class Operations:
         # Process finances for all players (now uses cached profit values only - fast)
         player_finances = []
         strike_messages = []
+        strike_returns = []
         loan_reports = []
         for player in all_players:
             finances = self.process_player_finances(player, new_year)
@@ -7602,17 +7734,18 @@ class Operations:
                 'finances': finances
             })
             # Track strike messages (only for active players - no strikes for dead players)
-            if not self.is_player_eliminated(player) and finances['is_on_strike']:
-                from worker import ENGINEER
-                engineer_rental = self.get_player_worker_rental(player, ENGINEER.name)
-                if engineer_rental:
-                    strike_messages.append({
-                        'player_name': self.get_player_name(player),
-                        'quantity': engineer_rental.quantity,
-                        'worker_name': ENGINEER.name,
-                        'turns_remaining': engineer_rental.strike_turns_remaining,
-                        'demanded_multiplier': engineer_rental.demanded_multiplier
-                    })
+            if not self.is_player_eliminated(player):
+                from worker import ENGINEER, CONSTRUCTION_WORKER, MAINTENANCE_WORKER, LAWYER
+                for worker_type in (ENGINEER, CONSTRUCTION_WORKER, MAINTENANCE_WORKER, LAWYER):
+                    rental = self.get_player_worker_rental(player, worker_type.name)
+                    if rental and rental.is_on_strike():
+                        strike_messages.append({
+                            'player_name': self.get_player_name(player),
+                            'quantity': rental.quantity,
+                            'worker_name': worker_type.name,
+                            'turns_remaining': rental.strike_turns_remaining,
+                            'demanded_multiplier': rental.demanded_multiplier
+                        })
 
         # A natural disaster (storm, fire, earthquake, epidemic...) strikes once the year's fares
         # and finances are settled: its damage and its cut to line profits count from the coming
@@ -7680,7 +7813,11 @@ class Operations:
                 if was_eliminated:
                     eliminated_players.append(player)
                     continue
+                # Workers who just went on strike leave their jobs (remembered); those whose
+                # strike is over go back to them where they can.
+                self.release_striking_workers(player)
                 self.check_and_unassign_trainsets_for_engineers(player, new_year)
+                strike_returns.extend(self.return_workers_after_strike(player))
 
         self._replenish_lawyer_supply(new_year)
 
@@ -7725,6 +7862,7 @@ class Operations:
             'newly_available_vehicles': newly_available,
             'player_finances': player_finances,
             'strike_messages': strike_messages,
+            'strike_returns': strike_returns,
             'active_players': self.get_active_players(),
             'government_laws': self.game._government_laws,
             'new_government_laws': getattr(self.game, '_new_government_laws_this_year', []),

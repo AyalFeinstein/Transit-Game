@@ -2869,9 +2869,14 @@ class MainWindow(QMainWindow):
         self.operations.game = game
         if network_client:
             from network_rpc import install_network_operations
+            # Connected to a server: the server does all of the game's work (moves, costs,
+            # elevation, snapping, forecasts); this window only shows the server's game.
+            can_ask = callable(getattr(network_client, 'can_ask', None)) and network_client.can_ask()
             install_network_operations(
                 self.operations,
                 lambda message: network_client.send_action('operations_call', message),
+                ask=self._ask_server if can_ask else None,
+                adopt_state=self._adopt_answer_state if can_ask else None,
             )
             network_client.game_state_received.connect(self._on_network_game_state_received)
             network_client.error_received.connect(self._on_network_error)
@@ -2980,6 +2985,23 @@ class MainWindow(QMainWindow):
                 watch.append(f"{name}: problem - {reason}")
         if done:
             self.add_message(f"{done} has played its turn for {data.get('ai_year', '')}.".replace(' for .', '.'))
+
+    def _ask_server(self, action_type: str, message: dict) -> dict:
+        """Send a move or calculation to the server and wait for its answer (a wait cursor
+        meanwhile)."""
+        from PyQt6.QtGui import QCursor
+        QApplication.setOverrideCursor(QCursor(Qt.CursorShape.WaitCursor))
+        try:
+            return self.network_client.ask(action_type, message)
+        finally:
+            QApplication.restoreOverrideCursor()
+
+    def _adopt_answer_state(self, game_state) -> None:
+        """The state the server sent with its answer to this window's move: the game now (the
+        displays are refreshed when the same state arrives as a broadcast, after the move)."""
+        game = self.network_client.deserialize_game_state(game_state)
+        if game is not None and self.operations is not None:
+            self._adopt_network_game(game)
 
     def _adopt_network_game(self, game):
         """Make the server's latest game (and the Operations state sent with it) this client's game."""
@@ -6475,6 +6497,11 @@ class MainWindow(QMainWindow):
             for sm in result['strike_messages']:
                 strike_lines.append(f"{sm['player_name']}: {sm['quantity']} {sm['worker_name']}s on strike for {sm['turns_remaining']} more turn(s)! (Demanding {sm['demanded_multiplier']:.2f}x salary)")
             strike_info = "\n---Strikes---\n" + "\n".join(strike_lines) + "\n"
+        strike_returns = result.get('strike_returns') or []
+        if strike_returns:
+            strike_info += ("\n---Strikes Over---\n" if not strike_info else "") + "\n".join(strike_returns) + "\n"
+            for line_text in strike_returns:
+                self.add_message(line_text)
         
         
         info = "\n".join([f"{self.operations.get_player_name(p)}: Money: ${fmt_money(self.operations.get_player_money(p))}" for p in result['active_players']])
@@ -12649,7 +12676,7 @@ Static map (PyQt6-WebEngine not available). Run: poetry install && poetry run py
             self.ai_watch_finances_up_text.setPlainText("\n".join(up_lines))
 
     def _fare_slider_quarter_bounds(self) -> tuple[int, int]:
-        """Slider range in 1-cent steps: the 1830 base fare (3 cents) to $15.00 times the
+        """Slider range in 1-cent steps: the 1830 base fare (5 cents) to $15.00 times the
         long-distance multiplier (long lines may charge up to 5x the year's cap)."""
         from game_presets import LONG_DISTANCE_FARE_MAX_MULTIPLIER
         from inflation_utils import FARE_QUARTER_DOLLARS, get_nominal_fare_cap
@@ -13297,10 +13324,16 @@ Static map (PyQt6-WebEngine not available). Run: poetry install && poetry run py
 
                 def apply_salary():
                     was_warned = rental_obj is not None and rental_obj.is_underpaid()
-                    self.operations.submit_move(p, 'set_worker_pay', worker_type_name=worker_type_obj.name, multiplier=slider.value() / 10.0)
-                    if rental_obj:
-                        cost_label.setText(f"Yearly cost: ${fmt_money(rental_obj.get_yearly_cost(current_year))}")
-                    if was_warned and rental_obj is not None and not rental_obj.is_underpaid():
+                    result = self.operations.submit_move(p, 'set_worker_pay', worker_type_name=worker_type_obj.name, multiplier=slider.value() / 10.0)
+                    # Cut below the least they accept: the workers warn at once.
+                    for warning in (result or {}).get('strike_warnings') or [] if isinstance(result, dict) else []:
+                        self.add_message("Strike warning: " + warning, level='urgent')
+                    # (the company's rental now: a networked game's move replaces it with the server's)
+                    rental_now = (p.get_worker_rental(worker_type_obj.name) if hasattr(p, 'get_worker_rental')
+                                  else None) or rental_obj
+                    if rental_now:
+                        cost_label.setText(f"Yearly cost: ${fmt_money(rental_now.get_yearly_cost(current_year))}")
+                    if was_warned and rental_now is not None and not rental_now.is_underpaid():
                         # The warning is no longer needed: refresh the tab (after this callback,
                         # since the refresh replaces this slider).
                         QTimer.singleShot(0, lambda: self.DisplayWorkersControls(player))
