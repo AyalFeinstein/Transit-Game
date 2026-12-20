@@ -53,12 +53,12 @@ def clamp_salary_multiplier(multiplier: float) -> float:
 # (Raised by half on 4 December 2026, construction workers back to their old pay; then all cut 15%
 # on 6 December 2026, then raised 20% and halved: pay now starts low and rises with inflation and
 # with the worker protection laws, which raise the least pay workers accept; see game_presets.
-# Cut 10% on 7 December 2026.)
+# Cut 10% on 7 December 2026; raised 30% with the other recurring costs on 18 December 2026.)
 BASE_SALARIES = {
-    "Engineer": 691.98046875 * 0.85 * 1.2 * 0.5 * 0.9,
-    "Construction Worker": 922.640625 * 0.85 * 1.2 * 0.5 * 0.9,
-    "Maintenance Worker": 345.990234375 * 0.85 * 1.2 * 0.5 * 0.9,
-    "Lawyer": 2767.921875 * 0.85 * 1.2 * 0.5 * 0.9,
+    "Engineer": 691.98046875 * 0.85 * 1.2 * 0.5 * 0.9 * 1.3,
+    "Construction Worker": 922.640625 * 0.85 * 1.2 * 0.5 * 0.9 * 1.3,
+    "Maintenance Worker": 345.990234375 * 0.85 * 1.2 * 0.5 * 0.9 * 1.3,
+    "Lawyer": 2767.921875 * 0.85 * 1.2 * 0.5 * 0.9 * 1.3,
 }
 
 ENGINEER = WorkerType("Engineer", base_salary=BASE_SALARIES["Engineer"], description="Required to operate trainsets")
