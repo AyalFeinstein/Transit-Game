@@ -20,14 +20,14 @@ _LINE_NIMBY_EXCUSE_CAUSES = frozenset({
 })
 
 # AI difficulty bonuses: easy AIs play by exactly the humans' rules (no bonus, no penalty);
-# medium AIs lobby a little better and pay 90% of their yearly running costs; hard AIs lobby
-# much better, pay 75% for building and vehicles and 80% of their yearly running costs;
-# challenge AIs have hard's bonuses, larger (65% for building and vehicles, 70% of running
-# costs, +30 points lobbying), and their favourable seats in the National Congress count 1.5x
+# medium AIs lobby a little better and pay 90% of their yearly expenses; hard AIs lobby
+# much better, pay 75% for building and vehicles and 80% of their yearly expenses;
+# challenge AIs have hard's bonuses, larger (65% for building and vehicles, 70% of yearly
+# expenses, +30 points lobbying), and their favourable seats in the National Congress count 1.5x
 # when the government decides whom it favours (game_presets.ai_government_favor_multiplier).
 # Medium and harder AIs are saved from bankruptcy at the year end (a rescue loan or takeover,
 # ai_gets_rescue_rules) and get easier loans after a losing year (losing_ai_aid_boost).
-# Yearly running costs: vehicle upkeep, running costs, line upkeep and worker pay (not taxes).
+# Yearly expenses: vehicle upkeep, running costs, line upkeep, worker pay and taxes.
 AI_DIFFICULTY_COST_MULTIPLIER = {'easy': 1.0, 'medium': 1.0, 'hard': 0.75, 'challenge': 0.65}
 AI_DIFFICULTY_MARKETPLACE_MULTIPLIER = {'easy': 1.0, 'medium': 1.0, 'hard': 0.75, 'challenge': 0.65}
 AI_DIFFICULTY_LOBBY_BONUS = {'easy': 0.0, 'medium': 0.05, 'hard': 0.20, 'challenge': 0.30}
@@ -36,7 +36,7 @@ AI_RESCUE_DIFFICULTIES = frozenset({'medium', 'hard', 'challenge'})
 
 
 def ai_expense_multiplier(player) -> float:
-    """Share of its yearly running costs an AI company pays (AI_DIFFICULTY_EXPENSE_MULTIPLIER);
+    """Share of its yearly expenses (running costs and taxes) an AI company pays (AI_DIFFICULTY_EXPENSE_MULTIPLIER);
     1.0 for people."""
     if not getattr(player, 'is_ai', False):
         return 1.0
@@ -5718,9 +5718,11 @@ class Operations:
             line_maintenance = int(line_maintenance * factor)
         
         worker_costs, is_on_strike = self.game.calc_worker_costs(player, current_year)
-        trainset_maintenance, resource_charge, line_maintenance, worker_costs = self._ai_reduced_expenses(
-            player, trainset_maintenance, resource_charge, line_maintenance, worker_costs)
         wealth_tax, property_tax, income_tax = self.game.calc_taxes(player, current_year, player_profit)
+        (trainset_maintenance, resource_charge, line_maintenance, worker_costs,
+         wealth_tax, property_tax, income_tax) = self._ai_reduced_expenses(
+            player, trainset_maintenance, resource_charge, line_maintenance, worker_costs,
+            wealth_tax, property_tax, income_tax)
 
         grants = laws.get('grants', {})
         is_favored = grants.get(player_id, 0) > 0
@@ -5917,14 +5919,14 @@ class Operations:
                 worker_costs += rental.get_yearly_cost(next_year)
         worker_costs += extra_workers_estimate * 600
         wealth_tax, property_tax, income_tax = self._calc_taxes_read_only(player, next_year, player_profit)
-        taxes = wealth_tax + property_tax + income_tax
-        running = sum(self._ai_reduced_expenses(player, line_maint, trainset_maint, resource, worker_costs))
-        return taxes + running
+        return sum(self._ai_reduced_expenses(player, line_maint, trainset_maint, resource, worker_costs,
+                                             wealth_tax, property_tax, income_tax))
 
     @staticmethod
     def _ai_reduced_expenses(player, *costs) -> tuple:
-        """The yearly running costs given, as the company pays them: medium, hard and challenge
-        AIs pay a share of them (ai_expense_multiplier); people and easy AIs all of them."""
+        """The yearly expenses given (running costs and taxes), as the company pays them: medium,
+        hard and challenge AIs pay a share of them (ai_expense_multiplier); people and easy AIs
+        all of them."""
         mult = ai_expense_multiplier(player)
         if mult == 1.0:
             return tuple(costs)
@@ -5953,9 +5955,11 @@ class Operations:
         # A summary only reads costs: advancing workers here re-rolled their demands and could
         # start strikes mid-year, without the warning a strike always gets first.
         worker_costs, is_on_strike = self.game.calc_worker_costs(player, cy, advance=False)
-        trainset_maintenance, resource_charge, line_maintenance, worker_costs = self._ai_reduced_expenses(
-            player, trainset_maintenance, resource_charge, line_maintenance, worker_costs)
         wealth_tax, property_tax, income_tax = self._calc_taxes_read_only(player, cy, player_profit)
+        (trainset_maintenance, resource_charge, line_maintenance, worker_costs,
+         wealth_tax, property_tax, income_tax) = self._ai_reduced_expenses(
+            player, trainset_maintenance, resource_charge, line_maintenance, worker_costs,
+            wealth_tax, property_tax, income_tax)
 
         total_deductions = (trainset_maintenance + resource_charge + line_maintenance + wealth_tax + property_tax
                             + income_tax + worker_costs)
