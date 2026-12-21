@@ -11,8 +11,10 @@ class Station:
         self.maintenance_workers = 0
     
     def update_quality(self):
-        """Update quality based on maintenance workers (1.0 base + 0.1 per worker, max 3.0)"""
-        self.quality = min(3.0, 1.0 + (self.maintenance_workers * 0.1))
+        """Update quality based on maintenance workers (1.0 base plus maintenance_quality_gain: diminishing
+        returns, approaching 3.0)"""
+        from game_presets import maintenance_quality_gain
+        self.quality = min(3.0, 1.0 + maintenance_quality_gain(self.maintenance_workers))
     
     def add_line(self, line_name: str):
         """Add a line to this station's service"""

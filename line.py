@@ -133,7 +133,8 @@ class Line(RightOfWay):
     
     def update_quality(self):
         """Update quality based on maintenance workers, locomotive quality, and railcar quality.
-        Line quality = base (1.0 + 0.1 per maintenance worker) + locomotive quality contribution + railcar quality contribution.
+        Line quality = base (1.0 + maintenance_quality_gain(workers): diminishing returns, approaching +2.0)
+        + locomotive quality contribution + railcar quality contribution.
         Locomotive quality contributes up to 0.3 to line quality (average of all locomotives on line).
         Railcar quality contributes up to 0.5 to line quality (average of all railcars on line).
         Quality range is now 1.0-15.0, with 10.0-15.0 reserved for first class cars.
@@ -147,7 +148,8 @@ class Line(RightOfWay):
                 working = 0
         except Exception:
             pass
-        base_quality = min(3.0, 1.0 + (working * 0.1))
+        from game_presets import maintenance_quality_gain
+        base_quality = min(3.0, 1.0 + maintenance_quality_gain(working))
         
         locomotive_quality_sum = 0.0
         locomotive_count = 0

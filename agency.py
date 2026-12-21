@@ -43,7 +43,8 @@ class Agency:
 
     def get_lawyers(self) -> int:
         if self.lawyers == 0:
-            self.lawyers = random.randint(1, 5)
+            from game_presets import AGENCY_MAX_LAWYERS, AGENCY_MIN_LAWYERS
+            self.lawyers = random.randint(int(AGENCY_MIN_LAWYERS), int(AGENCY_MAX_LAWYERS))
         return self.lawyers
 
     def reset_lawyers(self):
