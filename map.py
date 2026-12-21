@@ -15,6 +15,12 @@ STATION_AREA_REACH_SCALES = 2.5
 # have without stations: neighbourhoods fill up around a station, they do not grow forever.
 STATION_AREA_GROWTH = 0.05
 STATION_AREA_MAX_LIFT = 2.0
+# Railroad stations draw people to the blocks right around them most of all: on top of the above,
+# a place gets STATION_NEAR_GROWTH more a year at a railroad station, falling off much faster
+# (scale STATION_NEAR_SCALE_MILES: about 80% of it an eighth of a mile away, a third a quarter
+# mile away, almost none past half a mile). It counts toward the same 1 + STATION_AREA_MAX_LIFT limit. (Added 20 December 2026.)
+STATION_NEAR_GROWTH = 0.05
+STATION_NEAR_SCALE_MILES = 0.25
 # Neighbourhoods grow at different rates: the yearly random growth of each cell comes from a
 # field drawn on blocks of this many cells and blended between them (no lone cell races ahead).
 GROWTH_FIELD_BLOCK = 4
@@ -26,11 +32,14 @@ GROWTH_SWING_PERSISTENCE = 0.9
 GROWTH_SWING_SPREAD = 0.02
 
 
-def station_area_weights(points, population: dict, miles_per_grid_unit: float) -> dict:
+def station_area_weights(points, population: dict, miles_per_grid_unit: float,
+                         scale_miles: float = None) -> dict:
     """{cell: pull} for populated cells near any of ``points`` (grid x, y): the strongest of
-    exp(-(d / scale)^2) over the points, d and scale in grid units (see STATION_AREA_*)."""
+    exp(-(d / scale)^2) over the points, d and scale in grid units (see STATION_AREA_*;
+    ``scale_miles`` instead of STATION_AREA_SCALE_MILES when given)."""
     import math
-    scale = STATION_AREA_SCALE_MILES / max(1e-9, float(miles_per_grid_unit or 1.0))
+    scale_miles = STATION_AREA_SCALE_MILES if scale_miles is None else float(scale_miles)
+    scale = scale_miles / max(1e-9, float(miles_per_grid_unit or 1.0))
     reach = STATION_AREA_REACH_SCALES * scale
     r = int(math.ceil(reach))
     weights: dict = {}
@@ -595,6 +604,14 @@ class Map:
                     if hasattr(station, 'get_x') and hasattr(station, 'get_y'):
                         station_points.add((round(float(station.get_x()), 3), round(float(station.get_y()), 3)))
         station_pull = station_area_weights(station_points, self.population, self.miles_per_grid_unit())
+        # Railroad stations only (not bus stops or ferry terminals): the strong pull close by.
+        from line import Bus as _BusLine, Ferry as _FerryLine
+        rail_points = {(round(float(st.get_x()), 3), round(float(st.get_y()), 3))
+                       for line in self.lines.values() if not isinstance(line, (_BusLine, _FerryLine))
+                       for st in (getattr(line, 'stations', None) or [])
+                       if hasattr(st, 'get_x') and hasattr(st, 'get_y')}
+        near_pull = station_area_weights(rail_points, self.population, self.miles_per_grid_unit(),
+                                         scale_miles=STATION_NEAR_SCALE_MILES) if rail_points else {}
         station_lifts = self._station_lift_record()
         
         import math
@@ -696,7 +713,9 @@ class Map:
             
             pull = station_pull.get((x, y))
             if pull:   # (people settle near stations, until the neighbourhood fills up)
-                location_growth *= station_lift_step(station_lifts, (x, y), pull, 1.0 + STATION_AREA_GROWTH * pull)
+                near = near_pull.get((x, y), 0.0)
+                location_growth *= station_lift_step(
+                    station_lifts, (x, y), pull, 1.0 + STATION_AREA_GROWTH * pull + STATION_NEAR_GROWTH * near)
 
             new_pop = int(current_pop * location_growth)
             new_pop = max(min_pop, new_pop)

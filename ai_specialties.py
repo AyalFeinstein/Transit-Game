@@ -92,8 +92,10 @@ PROFILES = {
         'extensions_before_new_line': 0,
     },
     ALL_BUS: {
+        # (No longest line until 20 December 2026: cheap bus routes then ran 50 miles, decades
+        # of construction for one crew.)
         'mode': 'bus', 'service': None, 'rail_fallback_service': 'light', 'vehicle': 'light',
-        'min_route': None, 'max_route': None, 'top_population_fraction': None,
+        'min_route': None, 'max_route': 10.0, 'top_population_fraction': None,
         'extensions_before_new_line': None,
     },
     FERRY: {

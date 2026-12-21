@@ -10,8 +10,8 @@ This file is generated from the vehicle registry using each vehicle's `__repr__(
 - Vehicle(name='SHNOZ_01', year_introduced=1830, base_price=490, maitnance_costs=55)
   - Year introduced: 1830
 
-- Vehicle(name='John Stephenson Horsecar', year_introduced=1832, base_price=180, maitnance_costs=20)
-  - Year introduced: 1832
+- Vehicle(name='John Stephenson Horsecar', year_introduced=1830, base_price=180, maitnance_costs=20)
+  - Year introduced: 1830
 
 - Vehicle(name='Stephenson 2-2-2 Patentee', year_introduced=1835, base_price=275, maitnance_costs=45)
   - Year introduced: 1835

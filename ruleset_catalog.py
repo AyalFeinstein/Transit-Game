@@ -50,6 +50,8 @@ def _locomotive_to_dict(loco: Locomotive) -> dict:
         "base_price": loco.base_price,
         "obsolete_by": loco.obselete_by,
         **({"category": loco.category} if getattr(loco, "category", None) else {}),
+        **({"marketplace_start_stock": loco.marketplace_start_stock}
+           if getattr(loco, "marketplace_start_stock", 0) else {}),
     }
 
 
@@ -118,6 +120,13 @@ from vehicle_names import canonical_vehicle_name, renamed_vehicle_name
 
 
 def _dict_to_locomotive(d: dict) -> Locomotive:
+    loco = _new_locomotive(d)
+    # Copies the marketplace has of it when it first goes on sale (0: the usual number).
+    loco.marketplace_start_stock = int(d.get("marketplace_start_stock", 0) or 0)
+    return loco
+
+
+def _new_locomotive(d: dict) -> Locomotive:
     return Locomotive(
         name=renamed_vehicle_name(d["name"], d.get("associated_railcar_name")),
         fuel=_fuel_from_name(d.get("fuel", "Coal")),

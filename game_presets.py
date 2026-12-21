@@ -1,7 +1,7 @@
 """Game Presets
 All game configuration values should be defined here."""
 
-STARTING_MONEY = 50000   # (50,000, doubled, cut to 70,000 on 13 December 2026, back to 50,000 the same day; 35,000 on 15 December 2026; 50,000 on 16 December 2026)
+STARTING_MONEY = 100000   # (100,000 on 20 December 2026) (50,000, doubled, cut to 70,000 on 13 December 2026, back to 50,000 the same day; 35,000 on 15 December 2026; 50,000 on 16 December 2026)
 # A game set to have no end (the New Game setting) plays on past the timeline's end year; from
 # then on the map's population falls by this share every year (and riders with it).
 POST_END_POPULATION_DECLINE_PER_YEAR = 0.01
@@ -60,24 +60,28 @@ MARKETPLACE_STARTING_WORKER_SUPPLY_FACTOR = 2.0
 # Replenishment target scales with year (e.g. 1.0 at 1830, MARKETPLACE_TARGET_MAX_MULTIPLIER at 2050)
 MARKETPLACE_REPLENISHMENT_START_YEAR = 1830
 MARKETPLACE_REPLENISHMENT_END_YEAR = 2050
-MARKETPLACE_TARGET_MAX_MULTIPLIER = 2.0
+MARKETPLACE_TARGET_MAX_MULTIPLIER = 2.5
 # Locomotive replenishment starts slow and increases over time (like railcars)
 # At 1830: LOCOMOTIVE_REPLENISHMENT_START, at 2050: 1.0
 # Early-game locomotive restock probability scales from this (1830) to 1.0 (2050).
-MARKETPLACE_LOCOMOTIVE_REPLENISHMENT_START = 0.05
+MARKETPLACE_LOCOMOTIVE_REPLENISHMENT_START = 0.15
 # Guaranteed standalone copies when a vehicle type is first invented
 MARKETPLACE_NEW_LOCOMOTIVE_COPIES = 1  # legacy floor for locomotives (halved from 3)
 MARKETPLACE_NEW_VEHICLE_COPIES_PER_PLAYER = 2  # min copies = num_players * this (doubled from 1)
 # Through this calendar year, only this fraction of replenishment shortfall is filled per turn.
 MARKETPLACE_EARLY_REPLENISHMENT_END_YEAR = 1845
-MARKETPLACE_EARLY_REPLENISHMENT_FACTOR = 0.35
+MARKETPLACE_EARLY_REPLENISHMENT_FACTOR = 0.6
 # Railcars restock faster than other vehicles: the standalone railcar stock the marketplace keeps
 # is this much larger, and each turn fills this much more of the early-game shortfall (capped at all of it).
 MARKETPLACE_RAILCAR_REPLENISHMENT_MULTIPLIER = 2.0
 # Boats restock on their own each year: every boat model on sale gets this many more copies,
 # up to MARKETPLACE_BOAT_MAX_STOCK of it in stock.
-MARKETPLACE_BOAT_REPLENISHMENT_PER_YEAR = 2
+MARKETPLACE_BOAT_REPLENISHMENT_PER_YEAR = 3
 MARKETPLACE_BOAT_MAX_STOCK = 4
+# Locomotives restock on their own too: each model on sale gets this many more copies a year
+# while it has fewer than MARKETPLACE_LOCOMOTIVE_RESTOCK_MAX_STOCK in stock.
+MARKETPLACE_LOCOMOTIVE_RESTOCK_PER_YEAR = 2
+MARKETPLACE_LOCOMOTIVE_RESTOCK_MAX_STOCK = 12
 # Line construction speed: 2.0 = lines build in half the time (expedited)
 LINE_BUILD_SPEED_MULTIPLIER = 2.0
 # Batch consecutive segments into one build-queue job (fewer turns, same progressive map display).
@@ -150,9 +154,9 @@ WEALTH_TAX_BRACKETS = (
 # slice ever pays more than WEALTH_TAX_MAX_MARGINAL_RATE. A company can also draft a law cutting
 # its own (reduce_wealth_tax).
 WEALTH_TAX_LAW_STEP = 0.001
-WEALTH_TAX_MAX_MARGINAL_RATE = 0.12
+WEALTH_TAX_MAX_MARGINAL_RATE = 0.15   # (12% until 20 December 2026)
 # The lowest tier's rate runs from WEALTH_TAX_MIN_RATE (its base) to WEALTH_TAX_MAX_RATE (when every
-# tier is at the 12% most).
+# tier is at the 15% most).
 WEALTH_TAX_MIN_RATE = WEALTH_TAX_BASE_RATE
 WEALTH_TAX_MAX_RATE = WEALTH_TAX_MAX_MARGINAL_RATE
 # Yearly chances of a raise, by year (in a straight line between the listed years, flat outside):
@@ -216,6 +220,10 @@ def ai_government_favor_multiplier(player) -> float:
     return float(AI_DIFFICULTY_GOVERNMENT_FAVOR_MULTIPLIER.get(diff, 1.0))
 # First N year-end settlements may run negative annual net while bootstrapping; after that every year must net positive.
 AI_BOOTSTRAP_TURNS = 5
+# An AI's first line (its first-turn opener) may cost at most this share of its money, keeping the
+# rest for workers, vehicles and the years before the line earns. (It could spend all of it before
+# 20 December 2026: cheaper building then just meant a bigger line and an empty purse.)
+AI_FIRST_LINE_MAX_MONEY_SHARE = 0.5
 # Calendar years from map/timeline start: looser payback / reserve heuristics so AIs can bootstrap like humans.
 AI_EARLY_GROWTH_YEARS = 25
 # During early growth, require est. annual profit * this >= build cost (vs 10 years after).
@@ -312,7 +320,7 @@ STATION_LINE_EXPANSION_RANGE_GRID = 0.5
 AI_LINE_END_SEPARATION_MIN_SHARE = 0.3
 AI_LINE_RETURN_CHECK_MIN_LENGTH_GRID = 1.0
 # Annual line-maintenance savings per multi-line merged station hub (nominal; inflation applied in ops).
-STATION_MERGE_MAINTENANCE_SAVINGS = 50 * 1.3   # (x1.3 with the recurring costs on 18 December 2026)
+STATION_MERGE_MAINTENANCE_SAVINGS = 50 * 1.3 * 1.2 * 1.5   # (recurring costs x1.2, then x1.5, on 20 December 2026) (x1.3 with the recurring costs on 18 December 2026)
 AI_LINE_NAME_MAX_DISTANCE_M = 10.0
 # A line is named after a street only when that street's polyline covers at least this fraction of route length.
 AI_LINE_NAME_MIN_ROUTE_FRACTION = 0.5
@@ -603,7 +611,7 @@ LOAN_BASE_CREDIT = 40000
 LOAN_NET_YEARS = 8
 LOAN_SEIZURE_DEBT_YEARS = 3
 # Yearly line maintenance (upkeep) is this share of the line's base cost.
-LINE_MAINTENANCE_COST_MULTIPLIER = 3.5 * 0.85 * 1.2 * 0.9 * 1.05 * 0.9 * 1.1 * 0.9 * 1.1 * 1.4 * 1.2 * 1.5 * 1.3   # 10.83 (recurring costs x1.3 on 18 December 2026) (recurring costs x1.5 on 16 December 2026; recurring costs raised 20% on 13 December 2026, after 40% earlier that day; raised 10% on 13 December 2026; recurring costs cut 10% on 12 December 2026; raised 10% on 11 December 2026; cut 10% on 7 December 2026, night; raised 5% later on 7 December 2026; cut 10% on 7 December 2026; raised 20% on 6 December 2026; was 2.975x, 5x, 3x, 2x, 4.56x, 2.28x, 4.5x and 3.5x)
+LINE_MAINTENANCE_COST_MULTIPLIER = 3.5 * 0.85 * 1.2 * 0.9 * 1.05 * 0.9 * 1.1 * 0.9 * 1.1 * 1.4 * 1.2 * 1.5 * 1.3 * 1.2 * 1.5   # 19.5 (recurring costs x1.2, then x1.5, on 20 December 2026; was 10.83) (recurring costs x1.3 on 18 December 2026) (recurring costs x1.5 on 16 December 2026; recurring costs raised 20% on 13 December 2026, after 40% earlier that day; raised 10% on 13 December 2026; recurring costs cut 10% on 12 December 2026; raised 10% on 11 December 2026; cut 10% on 7 December 2026, night; raised 5% later on 7 December 2026; cut 10% on 7 December 2026; raised 20% on 6 December 2026; was 2.975x, 5x, 3x, 2x, 4.56x, 2.28x, 4.5x and 3.5x)
 # Building a line or extension costs this many times the base construction cost.
 LINE_CONSTRUCTION_COST_MULTIPLIER = 1.575  # +40%, x1.5, then 3/4
 # On top of that, by kind of line: train lines (and their extensions) cost three times as much,
@@ -619,7 +627,7 @@ def line_construction_cost_factor(is_bus_or_ferry: bool) -> float:
 VEHICLE_PRICE_MULTIPLIER = 1.125  # x1.5, then 3/4
 # Yearly trainset maintenance is the vehicles' own maintenance cost times this (tripled, halved,
 # doubled, 3/4 twice, halved, doubled, x1.5, x0.9, doubled, halved, doubled, then set to 2x).
-VEHICLE_MAINTENANCE_COST_MULTIPLIER = 2.75 * 0.85 * 1.2 * 0.9 * 1.05 * 0.9 * 1.1 * 0.9 * 1.4 * 1.2 * 1.5 * 1.3   # 7.738 (recurring costs x1.3 on 18 December 2026) (recurring costs x1.5 on 16 December 2026; recurring costs raised 40%, then 20%, on 13 December 2026; cut 10% on 12 December 2026; raised 10% on 11 December 2026; cut 10% on 7 December 2026, night; raised 5% later on 7 December 2026; cut 10% on 7 December 2026; raised 20% on 6 December 2026; was 2.3375x, 3x, before that 2x, then 2.75x)
+VEHICLE_MAINTENANCE_COST_MULTIPLIER = 2.75 * 0.85 * 1.2 * 0.9 * 1.05 * 0.9 * 1.1 * 0.9 * 1.4 * 1.2 * 1.5 * 1.3 * 1.2 * 1.5   # 13.93 (recurring costs x1.2, then x1.5, on 20 December 2026; was 7.738) (recurring costs x1.3 on 18 December 2026) (recurring costs x1.5 on 16 December 2026; recurring costs raised 40%, then 20%, on 13 December 2026; cut 10% on 12 December 2026; raised 10% on 11 December 2026; cut 10% on 7 December 2026, night; raised 5% later on 7 December 2026; cut 10% on 7 December 2026; raised 20% on 6 December 2026; was 2.3375x, 3x, before that 2x, then 2.75x)
 # Train operating cost = fuel (resources) plus the flat crew and upkeep rates per train-hour
 # (TRAIN_HOUR_FLAT_RATES, below). Every vehicle in service pays its fuel's price for
 # every hour it runs on its line's timetable (train-hours: the vehicles a period's schedule keeps
@@ -638,7 +646,7 @@ RESOURCE_BASE_PRICES = {
 # Per train-hour: was 2.0 per vehicle per year; charged per train-hour that would be thousands
 # of times more, so cut to fit the game's fares (0.0025: coal about $0.10 a train-hour in 1830),
 # then cut to a third (coal about $0.033), doubled (coal about $0.067), then cut 15% (coal about $0.057).
-RESOURCE_COST_MULTIPLIER = 0.0025 / 3 * 2 * 0.85 / 2 * 1.05 * 0.8 * 0.9 * 1.1 * 1.4 * 1.2 * 1.5 * 1.3   # (recurring costs x1.3 on 18 December 2026) (recurring costs x1.5 on 16 December 2026) (recurring costs raised 40%, then 20%, later on 13 December 2026; operating costs raised 10% on 13 December 2026; recurring costs cut 10% on 12 December 2026; cut 20% on 7 December 2026, night; raised 5% on 7 December 2026; halved on 6 December 2026, rising faster: below)
+RESOURCE_COST_MULTIPLIER = 0.0025 / 3 * 2 * 0.85 / 2 * 1.05 * 0.8 * 0.9 * 1.1 * 1.4 * 1.2 * 1.5 * 1.3 * 1.2 * 1.5   # (recurring costs x1.2, then x1.5, on 20 December 2026) (recurring costs x1.3 on 18 December 2026) (recurring costs x1.5 on 16 December 2026) (recurring costs raised 40%, then 20%, later on 13 December 2026; operating costs raised 10% on 13 December 2026; recurring costs cut 10% on 12 December 2026; cut 20% on 7 December 2026, night; raised 5% on 7 December 2026; halved on 6 December 2026, rising faster: below)
 # Fuel, crew and upkeep prices rise with inflation up to this factor by the end of the timeline
 # (was 5.5, like the other running costs; raised so running trains keeps getting dearer as fares
 # rise: x2.7 by 1850, x7 by 1900, x20 by 2050).
@@ -681,9 +689,9 @@ def resource_prices_per_train_hour(year: int) -> dict:
 # then cut 15%, then raised 5% on 7 December 2026, then cut 20% that night; all cut 10% on
 # 12 December 2026 with the other recurring costs.)
 TRAIN_HOUR_FLAT_RATES = {
-    'Crew': 0.10 / 3 * 2 * 0.85 * 1.05 * 0.8 * 0.9 * 1.1 * 1.4 * 1.2 * 1.5 * 1.3,   # (recurring costs x1.3 on 18 December 2026) (recurring costs x1.5 on 16 December 2026) (operating costs raised 10% on 13 December 2026, then all recurring costs 40% and 20%)
-    'Vehicle upkeep': 0.05 / 3 * 2 * 0.85 * 1.05 * 0.8 * 1.1 * 0.9 * 1.1 * 1.4 * 1.2 * 1.5 * 1.3,   # (recurring costs x1.3 on 18 December 2026) (recurring costs x1.5 on 16 December 2026) (upkeep raised 10% on 11 December 2026; recurring costs 40% and 20% on 13 December 2026)
-    'Track upkeep': 0.05 / 3 * 2 * 0.85 * 1.05 * 0.8 * 1.1 * 0.9 * 1.1 * 1.4 * 1.2 * 1.5 * 1.3,   # (recurring costs x1.3 on 18 December 2026) (recurring costs x1.5 on 16 December 2026)
+    'Crew': 0.10 / 3 * 2 * 0.85 * 1.05 * 0.8 * 0.9 * 1.1 * 1.4 * 1.2 * 1.5 * 1.3 * 1.2 * 1.5,   # (recurring costs x1.2, then x1.5, on 20 December 2026) (recurring costs x1.3 on 18 December 2026) (recurring costs x1.5 on 16 December 2026) (operating costs raised 10% on 13 December 2026, then all recurring costs 40% and 20%)
+    'Vehicle upkeep': 0.05 / 3 * 2 * 0.85 * 1.05 * 0.8 * 1.1 * 0.9 * 1.1 * 1.4 * 1.2 * 1.5 * 1.3 * 1.2 * 1.5,   # (recurring costs x1.2, then x1.5, on 20 December 2026) (recurring costs x1.3 on 18 December 2026) (recurring costs x1.5 on 16 December 2026) (upkeep raised 10% on 11 December 2026; recurring costs 40% and 20% on 13 December 2026)
+    'Track upkeep': 0.05 / 3 * 2 * 0.85 * 1.05 * 0.8 * 1.1 * 0.9 * 1.1 * 1.4 * 1.2 * 1.5 * 1.3 * 1.2 * 1.5,   # (recurring costs x1.2, then x1.5, on 20 December 2026) (recurring costs x1.3 on 18 December 2026) (recurring costs x1.5 on 16 December 2026)
 }
 
 
@@ -757,7 +765,7 @@ INCOME_TAX_BRACKETS = (
     (100000, 1.5),     # $100,000-$500,000 at 1.5x the rate
     (500000, 2.0),     # over $500,000 at twice the rate
 )
-INCOME_TAX_MAX_MARGINAL_RATE = 0.75
+INCOME_TAX_MAX_MARGINAL_RATE = 0.50   # (75% until 20 December 2026)
 # Early years pay only part of the income tax and the property tax: every income tax tier's rate,
 # and the property tax, is INCOME_TAX_EARLY_SHARE of itself in INCOME_TAX_RAMP_START_YEAR, rising
 # evenly to the full amount in INCOME_TAX_FULL_YEAR.
@@ -1068,8 +1076,15 @@ OFF_STREET_MAINTENANCE_COST_BONUS_PER_FRACTION = 0.5  # (was 1.0: where a line r
 # inflation): bus stops are cheap, ferry terminals (piers) expensive.
 # A stop that serves only bus lines costs this share of a station to build.
 BUS_STOP_COST_FRACTION = 0.25
-BUS_STOP_MAINTENANCE_PER_YEAR = 10 * 0.85 * 1.2 * 0.9 * 1.1 * 0.9 * 1.1 * 1.4 * 1.2 * 1.5 * 1.3   # (recurring costs x1.3 on 18 December 2026) (recurring costs x1.5 on 16 December 2026) (then 20% more on 13 December 2026) (cut 15% from 10, raised 20%, cut 10%, raised 10%, cut 10% on 12 December 2026, raised 10% on 13 December 2026, then 40%)
-FERRY_TERMINAL_MAINTENANCE_PER_YEAR = 400 * 0.85 * 1.2 * 0.9 * 1.1 * 0.9 * 1.1 * 1.4 * 1.2 * 1.5 * 1.3   # (recurring costs x1.3 on 18 December 2026) (recurring costs x1.5 on 16 December 2026) (then 20% more on 13 December 2026) (cut 15% from 400, raised 20%, cut 10%, raised 10%, cut 10% on 12 December 2026, raised 10% on 13 December 2026, then 40%)
+BUS_STOP_MAINTENANCE_PER_YEAR = 10 * 0.85 * 1.2 * 0.9 * 1.1 * 0.9 * 1.1 * 1.4 * 1.2 * 1.5 * 1.3 * 1.5 * 1.2 * 1.5   # (recurring costs x1.2, then x1.5, on 20 December 2026) (station upkeep x1.5 on 20 December 2026) (recurring costs x1.3 on 18 December 2026) (recurring costs x1.5 on 16 December 2026) (then 20% more on 13 December 2026) (cut 15% from 10, raised 20%, cut 10%, raised 10%, cut 10% on 12 December 2026, raised 10% on 13 December 2026, then 40%)
+FERRY_TERMINAL_MAINTENANCE_PER_YEAR = 400 * 0.85 * 1.2 * 0.9 * 1.1 * 0.9 * 1.1 * 1.4 * 1.2 * 1.5 * 1.3 * 1.5 * 1.2 * 1.5   # (recurring costs x1.2, then x1.5, on 20 December 2026) (station upkeep x1.5 on 20 December 2026) (recurring costs x1.3 on 18 December 2026) (recurring costs x1.5 on 16 December 2026) (then 20% more on 13 December 2026) (cut 15% from 400, raised 20%, cut 10%, raised 10%, cut 10% on 12 December 2026, raised 10% on 13 December 2026, then 40%)
+# Yearly upkeep of each station of a railroad line (1830 money, rising with inflation like bus stops
+# and ferry terminals). Until 20 December 2026 railroad stations had no upkeep of their own.
+RAIL_STATION_MAINTENANCE_PER_YEAR = 200 * 1.2 * 1.5   # (recurring costs x1.2, then x1.5, on 20 December 2026)
+# Heavier trains wear the track a little more: a railroad line's yearly upkeep also has this many
+# dollars (1830 money, rising with inflation) per ton of its trains' average weight, per grid unit
+# of its route. Weights are estimated in vehicle.estimated_weight_tons (added 20 December 2026).
+RAIL_TRACK_WEAR_PER_TON_PER_UNIT = 0.03 * 1.2 * 1.5   # (recurring costs x1.2, then x1.5, on 20 December 2026)
 
 # --- War (random world events; configurable in Game settings) ---
 # Per-year probabilities after advancing the calendar (each End Year).
@@ -1458,8 +1473,9 @@ AI_FERRY_MAIN_TERMINAL_RADIUS_GRID = 1.5
 AI_FERRY_EXPECTED_SERVICE_HOURS = 4500
 
 
-# Lobbying an anti-transit party seat takes this share of the money a seat held by another company
-# needs for the same chance of success.
+# Lobbying an unaffiliated seat (a bankrupt company's, until the next election) takes this share of
+# the money a seat held by a company or the anti-transit party needs for the same chance of success.
+# (Anti-transit party seats were this cheap too until 20 December 2026.)
 LOBBY_UNAFFILIATED_SEAT_POWER_FACTOR = 0.5
 
 # Lobby cost (1830 dollars, times inflation): paying this for a seat lobby gives the high chance

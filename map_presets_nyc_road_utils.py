@@ -3,6 +3,7 @@ Used by the NYC and NY Metro maps; city data comes from nyc_city_data.
 Uses spatial index to expedite street detection without sacrificing accuracy."""
 
 import heapq
+import json
 import logging
 import math
 import numpy as np
@@ -55,8 +56,83 @@ def _get_nyc_roads():
     _OSM_ROADS_CACHE = NYC_HISTORICAL_ROADS
     return NYC_HISTORICAL_ROADS
 
-# Generic name used by code that works with any map's road data
-get_all_roads = _get_nyc_roads
+# Streets from the map preset's EXTRA_ROAD_DATA_FILES (map_preset_loader.get_preset_extra_road_data_files),
+# loaded once per file, and those of the map the spatial index was last built for.
+_EXTRA_ROADS_BY_FILE: dict = {}
+_ACTIVE_EXTRA_ROADS: dict = {}
+
+
+def _extra_roads_for_map(game_map) -> dict:
+    """Streets the map's preset adds beyond the main street data (gzip JSON files, same format)."""
+    if game_map is None:
+        return {}
+    try:
+        from map_preset_loader import get_preset_extra_road_data_files
+        files = get_preset_extra_road_data_files(game_map)
+    except Exception:
+        return {}
+    import os
+    roads = {}
+    for name in files:
+        if name not in _EXTRA_ROADS_BY_FILE:
+            path = os.path.join(os.path.dirname(os.path.abspath(__file__)), name)
+            loaded = {}
+            try:
+                import gzip
+                with gzip.open(path, 'rb') as f:
+                    raw = f.read()
+                try:
+                    import orjson
+                    loaded = orjson.loads(raw)
+                except ImportError:
+                    loaded = json.loads(raw)
+            except Exception as e:
+                logger.warning("Street data %s could not be loaded (%s: %s)", path, type(e).__name__, e)
+            _EXTRA_ROADS_BY_FILE[name] = loaded
+        roads.update(_EXTRA_ROADS_BY_FILE[name])
+    return roads
+
+
+def get_all_roads() -> dict:
+    """All streets of the current map: the main street data plus the preset's extra streets."""
+    if not _ACTIVE_EXTRA_ROADS:
+        return _get_nyc_roads()
+    merged = dict(_get_nyc_roads())
+    merged.update(_ACTIVE_EXTRA_ROADS)
+    return merged
+
+
+def _index_extra_roads(road_idx, bridge_idx, extra: dict) -> None:
+    """Add the extra streets to the spatial index, in every cell each segment passes through
+    (their simplified segments can be longer than a cell)."""
+    cs = _CELL_SIZE
+    half = cs * 0.5
+    for road_name, road in extra.items():
+        route = road.get('route') or []
+        low = road_name.lower()
+        is_bridge = ('bridge' in low) or ('tunnel' in low)
+        cell_of = [(int(p[0] / cs), int(p[1] / cs)) for p in route]
+        for i in range(len(route) - 1):
+            c0, c1 = cell_of[i], cell_of[i + 1]
+            if c0 == c1:
+                cells = (c0,)
+            else:
+                a_lat, a_lon = route[i][0], route[i][1]
+                b_lat, b_lon = route[i + 1][0], route[i + 1][1]
+                steps = int(max(abs(b_lat - a_lat), abs(b_lon - a_lon)) / half)
+                if steps <= 1:
+                    cells = (c0, c1)
+                else:
+                    cells = {(int((a_lat + (b_lat - a_lat) * t / steps) / cs),
+                              int((a_lon + (b_lon - a_lon) * t / steps) / cs)) for t in range(steps + 1)}
+            entry = (road_name, road, i)
+            for key in cells:
+                bucket = road_idx.get(key)
+                if bucket is None:
+                    bucket = road_idx[key] = []
+                bucket.append(entry)
+                if is_bridge:
+                    bridge_idx.setdefault(key, []).append(entry)
 
 
 def road_data_files_status() -> list:
@@ -136,8 +212,10 @@ def _build_road_spatial_index(game_map=None):
                 data = pickle.load(f)
             idx = data.get('road', {})
             if idx:
+                bridge = data.get("bridge", {})
+                _add_extra_roads_to_index(game_map, idx, bridge)
                 globals()["_ROAD_SPATIAL_INDEX"] = idx
-                globals()["_BRIDGE_SPATIAL_INDEX"] = data.get("bridge", {})
+                globals()["_BRIDGE_SPATIAL_INDEX"] = bridge
                 globals()["_SPATIAL_INDEX_BOUNDS_SIG"] = sig if sig is not None else "__pkl__"
                 return
             logger.warning("Pre-built road index %s is empty; building at runtime. Run: python build_road_spatial_index.py", pkl_path)
@@ -188,12 +266,23 @@ def _build_road_spatial_index(game_map=None):
                 road_idx[key].append((road_name, road, i))
                 if is_bridge:
                     bridge_idx[key].append((road_name, road, i))
+    road_idx, bridge_idx = dict(road_idx), dict(bridge_idx)
+    _add_extra_roads_to_index(game_map, road_idx, bridge_idx)
     _ROAD_SPATIAL_INDEX = road_idx
     _BRIDGE_SPATIAL_INDEX = bridge_idx
     if sig is not None:
         _SPATIAL_INDEX_BOUNDS_SIG = sig
     else:
         _SPATIAL_INDEX_BOUNDS_SIG = "__built_no_map__"
+
+
+def _add_extra_roads_to_index(game_map, road_idx, bridge_idx) -> None:
+    """Index the map preset's extra streets (all of them: no cap) and make them the active ones."""
+    global _ACTIVE_EXTRA_ROADS
+    extra = _extra_roads_for_map(game_map)
+    _ACTIVE_EXTRA_ROADS = extra
+    if extra:
+        _index_extra_roads(road_idx, bridge_idx, extra)
 
 
 def _get_bounds(game_map, bounds=None):
@@ -237,16 +326,27 @@ _GRID_COLS = 6
 _GRID_ROWS = 6
 
 
-def _ai_road_passes_static_filters(road_name: str, route: list) -> bool:
-    """Cheap name/geography filters shared by feature prefilter and full feature build."""
+def _ai_road_passes_static_filters(road_name: str, route: list, road_bounds: dict = None) -> bool:
+    """Cheap name/geography filters shared by feature prefilter and full feature build.
+    ``road_bounds`` (the road's 'bounds', the box around its route) answers the geography
+    checks without reading the whole route when the road is clear of them."""
     if len(route) < 2:
         return False
-    if all(p[1] < -74.05 for p in route):
-        return False
-    cent_lat = sum(p[0] for p in route) / len(route)
-    cent_lon = sum(p[1] for p in route) / len(route)
-    if 40.686 <= cent_lat <= 40.698 and -74.022 <= cent_lon <= -74.002:
-        return False
+    rb = road_bounds if isinstance(road_bounds, dict) and 'max_lon' in road_bounds else None
+    if rb is not None:
+        if rb['max_lon'] < -74.05:
+            return False
+        far = (rb['max_lat'] < 40.686 or rb['min_lat'] > 40.698
+               or rb['max_lon'] < -74.022 or rb['min_lon'] > -74.002)
+    else:
+        if all(p[1] < -74.05 for p in route):
+            return False
+        far = False
+    if not far:
+        cent_lat = sum(p[0] for p in route) / len(route)
+        cent_lon = sum(p[1] for p in route) / len(route)
+        if 40.686 <= cent_lat <= 40.698 and -74.022 <= cent_lon <= -74.002:
+            return False
     name_lower = (road_name or "").lower()
     if any(
         x in name_lower
@@ -277,7 +377,7 @@ def _prefilter_roads_for_ai_features(roads_items, game_map, bounds, population_6
     heap = []
     for road_name, road in roads_items:
         route = road.get("route", [])
-        if not _ai_road_passes_static_filters(road_name, route):
+        if not _ai_road_passes_static_filters(road_name, route, road.get('bounds')):
             continue
         samples = (route[0], route[len(route) // 2], route[-1])
         max_cell = 0
@@ -325,7 +425,7 @@ def _get_ai_road_features(game_map, bounds=None, max_points: int = 8) -> list:
 
     for road_name, road in roads_items:
         route = road.get("route", [])
-        if not _ai_road_passes_static_filters(road_name, route):
+        if not _ai_road_passes_static_filters(road_name, route, road.get('bounds')):
             continue
         name_lower = (road_name or "").lower()
 
@@ -528,7 +628,7 @@ def count_available_line_corridors(game_map, current_year: int, bounds=None) -> 
     named: set = set()
     for road_name, road in roads_items:
         route = road.get('route', [])
-        if not _ai_road_passes_static_filters(road_name, route):
+        if not _ai_road_passes_static_filters(road_name, route, road.get('bounds')):
             continue
         year_built = road.get('year', 1800)
         removed_year = road.get('removed_year')
@@ -1421,7 +1521,10 @@ def get_streets_route_runs_along(
 
 def format_osm_road_name_for_display(road_key: str) -> str:
     """Readable street label from an OSM road key (underscores, borough suffixes, ordinals)."""
-    s = (road_key or "").replace("_", " ").strip()
+    s = (road_key or "")
+    if "~" in s and s.rsplit("~", 1)[1].isdigit():
+        s = s.rsplit("~", 1)[0]   # (a separate piece of a street with the same name)
+    s = s.replace("_", " ").strip()
     if not s:
         return ""
     for suf in (

@@ -914,12 +914,12 @@ class Game:
             engineer_count = player.get_engineer_count()
             
             if assigned_count > engineer_count:
-                # Unassign excess trainsets (keep the most recently assigned ones)
-                assigned_trainsets = player.get_assigned_trainsets()
+                # Trains picked at random come off their lines until each left has an engineer.
+                import random
+                assigned_trainsets = list(player.get_assigned_trainsets())
                 excess = assigned_count - engineer_count
-                for i in range(excess):
-                    if i < len(assigned_trainsets):
-                        self.detach_trainset_from_lines(assigned_trainsets[i])
+                for ts in random.sample(assigned_trainsets, min(excess, len(assigned_trainsets))):
+                    self.detach_trainset_from_lines(ts)
         elif engineer_rental and engineer_rental.is_on_strike():
             # Unassign all trainsets if workers are on strike
             assigned_trainsets = player.get_assigned_trainsets()

@@ -305,12 +305,12 @@ Early era vehicles powered by food (horses). The Hackney Carriage and the Abbot-
 - Quality: 1.0
 - Early public transit (a bus: runs on bus lines)
 
-### John Stephenson Horsecar (1832)
+### John Stephenson Horsecar (1830)
 - Fuel: Food
 - Top Speed: 10 mph, Average: 6 mph
 - Capacity: 30 passengers
 - Quality: 1.2
-- Horse-drawn rail transit
+- Horse-drawn rail transit (a horse-drawn streetcar on rails, no cars; a starting vehicle choice)
 
 ## Ferries
 
