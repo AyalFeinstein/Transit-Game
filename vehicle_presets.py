@@ -17,9 +17,11 @@ n_0_6_0 = Locomotive(name="0-6-0", object_id=3, fuel=Coal(), miles_per_unit=0.04
 asc = Locomotive(name="4-4-0 American Coal", object_id=4, fuel=Coal(), miles_per_unit=0.03, top_speed=60, average_speed=30, maitnance_costs=55, year_introduced=1870, quality=2.0, max_cars=6, base_price=309)
 asw = Locomotive(name="4-4-0 American Wood", object_id=4, fuel=Wood(), miles_per_unit=0.03, top_speed=60, average_speed=30, maitnance_costs=55, year_introduced=1870, quality=2.0, max_cars=6, base_price=299)
 
-mast = Locomotive(name="4-8-0 Mastodon", object_id=4, fuel=Coal(), miles_per_unit=0.03, top_speed=60, average_speed=30, maitnance_costs=55, year_introduced=1870, quality=2.0, max_cars=6, base_price=309)
+mast = Locomotive(name="4-8-0 Mastodon", object_id=4, fuel=Coal(), miles_per_unit=0.05, top_speed=80, average_speed=40, maitnance_costs=65, year_introduced=1885, quality=2.2, max_cars=7, base_price=315)
 
-g5 = Locomotive(name="PRR G5", object_id=4, fuel=Coal(), miles_per_unit=0.03, top_speed=85, average_speed=50, maitnance_costs=75, year_introduced=1900, quality=2.0, max_cars=12, base_price=339)
+g5 = Locomotive(name="PRR G5", object_id=4, fuel=Coal(), miles_per_unit=0.08, top_speed=85, average_speed=50, maitnance_costs=75, year_introduced=1900, quality=2.4, max_cars=10, base_price=339)
+
+pacific = Locomotive(name="4-6-2 Pacific", object_id=4, fuel=Oil(), miles_per_unit=0.1, top_speed=85, average_speed=60, maitnance_costs=80, year_introduced=1912, quality=2.6, max_cars=12, base_price=352)
 
 """ Diesel Locomotives """
 
