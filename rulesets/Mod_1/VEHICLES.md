@@ -28,6 +28,9 @@ This file is generated from the vehicle registry using each vehicle's `__repr__(
 - Vehicle(name='Rogers 4-4-0 American', year_introduced=1870, base_price=299, maitnance_costs=55)
   - Year introduced: 1870
 
+- Vehicle(name='4-8-0 Mastodon', year_introduced=1885, base_price=315, maitnance_costs=65)
+  - Year introduced: 1885
+
 - Vehicle(name='Brill Birney Safety Car', year_introduced=1890, base_price=200, maitnance_costs=25)
   - Year introduced: 1890
 
@@ -42,6 +45,9 @@ This file is generated from the vehicle registry using each vehicle's `__repr__(
 
 - Vehicle(name='ACF Gibbs Hi-V', year_introduced=1904, base_price=230, maitnance_costs=50)
   - Year introduced: 1904
+
+- Vehicle(name='4-6-2 Pacific', year_introduced=1912, base_price=352, maitnance_costs=80)
+  - Year introduced: 1912
 
 - Vehicle(name='EMC Doodlebug', year_introduced=1925, base_price=270, maitnance_costs=55)
   - Year introduced: 1925
