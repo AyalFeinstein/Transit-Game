@@ -1406,7 +1406,9 @@ def _weighted_sample(items: list, k: int, weight) -> list:
 def calc_line_maintenance_with_off_street_surcharge(
     game_map: Map, line, current_year: int,
 ) -> int:
-    """Line maintenance including off-street segment surcharge (short connectors exempt).
+    """Line maintenance including off-street segment surcharge (short connectors exempt), plus
+    each station's upkeep (RAIL_STATION_MAINTENANCE_PER_YEAR, inflated) and a little track wear
+    from the weight of its trains (rail_track_wear_cost).
 
     Bus and ferry lines: see _bus_or_ferry_line_maintenance (no track upkeep except a bus
     line's off-street stretches)."""
@@ -1422,8 +1424,32 @@ def calc_line_maintenance_with_off_street_surcharge(
         frac = _route_off_street_length_fraction(game_map, route, current_year)
         if frac > 0:
             base = int(round(base * (1.0 + float(OFF_STREET_MAINTENANCE_COST_BONUS_PER_FRACTION) * frac)))
-    from game_presets import LINE_MAINTENANCE_COST_MULTIPLIER
-    return int(round(base * float(LINE_MAINTENANCE_COST_MULTIPLIER)))
+    from game_presets import LINE_MAINTENANCE_COST_MULTIPLIER, RAIL_STATION_MAINTENANCE_PER_YEAR
+    from inflation_utils import get_inflation_factor
+    stations = len(line.get_stations() or []) if hasattr(line, 'get_stations') else 0
+    station_upkeep = stations * float(RAIL_STATION_MAINTENANCE_PER_YEAR) * get_inflation_factor(
+        int(current_year), max_factor=5.5)
+    return int(round(base * float(LINE_MAINTENANCE_COST_MULTIPLIER) + station_upkeep
+                     + rail_track_wear_cost(line, current_year)))
+
+
+def rail_track_wear_cost(line, current_year: int) -> float:
+    """Yearly track wear of a railroad line from the weight of its trains:
+    RAIL_TRACK_WEAR_PER_TON_PER_UNIT (inflated) per ton of their average weight, per grid unit of
+    route. No trains, no wear."""
+    import math
+    from game_presets import RAIL_TRACK_WEAR_PER_TON_PER_UNIT
+    from inflation_utils import get_inflation_factor
+    from vehicle import estimated_weight_tons
+    trains = list(getattr(line, 'vehicles', None) or [])
+    route = line.get_route() if hasattr(line, 'get_route') else (getattr(line, 'route', None) or [])
+    if not trains or not route or len(route) < 2:
+        return 0.0
+    length = sum(math.hypot(float(b[0]) - float(a[0]), float(b[1]) - float(a[1]))
+                 for a, b in zip(route, route[1:]))
+    avg_tons = sum(estimated_weight_tons(t) for t in trains) / len(trains)
+    return (avg_tons * length * float(RAIL_TRACK_WEAR_PER_TON_PER_UNIT)
+            * get_inflation_factor(int(current_year), max_factor=5.5))
 
 
 def _bus_or_ferry_line_maintenance(game_map, line, current_year: int) -> int:
@@ -4125,9 +4151,9 @@ class Operations:
         return max(1, int(base_price * mult))
 
     def get_seat_lobby_success_chance(self, player: Player, amount: int, seat_index: int = None) -> float:
-        """Chance that lobbying a National Congress seat succeeds. An anti-transit party seat or
-        an unaffiliated one (a bankrupt company's, until the next election) is much easier to win
-        than one held by another company: the same money buys about double the chance
+        """Chance that lobbying a National Congress seat succeeds. An unaffiliated seat (a
+        bankrupt company's, until the next election) is much easier to win than one held by a
+        company or the anti-transit party: the same money buys about double the chance
         (LOBBY_UNAFFILIATED_SEAT_POWER_FACTOR). With no seat chosen, the lobby goes after such a
         seat when there is one."""
         from game_presets import LOBBY_UNAFFILIATED_SEAT_POWER_FACTOR
@@ -5995,19 +6021,33 @@ class Operations:
         vehicles and lines) scaled by the map's population growth to that year, and each line's
         fare counts up to what riders will accept that year (longer lines more). Capacity,
         quality and events apply as at the real year end."""
+        return int(sum(ln['fares'] for ln in self._forecast_lines(player, years_ahead, costs=False)))
+
+    def forecast_player_lines(self, player, years_ahead: int = 1) -> dict:
+        """Finance tab, by line: each line's expected riders, fares, running costs, upkeep and net
+        for the year ``years_ahead`` - 1 from now (1: this year, 2: next year), from today's
+        network, best earner first, like the earnings report's lines. {'year', 'lines'}."""
+        return {'year': int(self.get_year()) + int(years_ahead) - 1,
+                'lines': sorted(self._forecast_lines(player, years_ahead), key=lambda d: -d['net'])}
+
+    def _forecast_lines(self, player, years_ahead: int, costs: bool = True) -> list:
+        """[{name, riders, fares, running, upkeep, net}] of the company's lines as the year end
+        ``years_ahead`` from now would settle them (forecast_player_line_profit); nothing changes."""
         year_now = int(self.get_year())
         settle_year = year_now + int(years_ahead)
         scaled = self._forecast_ridership(int(years_ahead))
-        lines = self.game.get_map().get_lines_by_name()
-        total = 0
+        game_map = self.game.get_map()
+        lines = game_map.get_lines_by_name()
+        out = []
         for line_name in player.get_line_names():
             line = lines.get(line_name)
             if line is None:
                 continue
             saved = {k: line.__dict__[k] for k in ('profit', '_cached_ridership', '_cached_ridership_year')
                      if k in line.__dict__}
+            fares = running = upkeep = 0
             try:
-                total += int(self.calculate_line_profit_with_ridership(line, settle_year, scaled) or 0)
+                fares = int(self.calculate_line_profit_with_ridership(line, settle_year, scaled) or 0)
             except Exception:
                 pass
             finally:
@@ -6016,7 +6056,18 @@ class Operations:
                         line.__dict__[k] = saved[k]
                     else:
                         line.__dict__.pop(k, None)
-        return int(total)
+            if costs:
+                try:
+                    running = int(self.get_line_operating_cost(line, year=settle_year) or 0)
+                except Exception:
+                    running = 0
+                try:
+                    upkeep = int(calc_line_maintenance_with_off_street_surcharge(game_map, line, settle_year) or 0)
+                except Exception:
+                    upkeep = 0
+            out.append({'name': line_name, 'riders': int(scaled.get(line_name, 0) or 0), 'fares': fares,
+                        'running': running, 'upkeep': upkeep, 'net': fares - running - upkeep})
+        return out
 
     def _line_service_signature(self) -> tuple:
         """What riders see of every line: its schedule, fare, vehicles, stations, maintenance
@@ -6263,8 +6314,7 @@ class Operations:
         """Fire workers for a player (remove from worker_rentals)"""
         if worker_type_name in player.worker_rentals:
             del player.worker_rentals[worker_type_name]
-        self.fit_maintenance_assignments_to_rentals(player)
-        self.fit_construction_assignments_to_rentals(player)
+        self.fit_all_assignments_to_rentals(player)
     
     def get_max_fireable_workers(self, player: Player, worker_type_name: str) -> int:
         """Max number of workers of this type the player can fire this turn.
@@ -6294,7 +6344,6 @@ class Operations:
 
     def _war_remove_one_random_worker(self, player: Player) -> bool:
         """Remove one hired worker of a random type; return True if a worker was removed."""
-        from worker import ENGINEER
         rentals = getattr(player, 'worker_rentals', None) or {}
         names = [wn for wn, rental in list(rentals.items()) if rental and rental.quantity > 0]
         if not names:
@@ -6309,10 +6358,7 @@ class Operations:
             drafted = player._war_drafted_workers = {}
         drafted[wn] = drafted.get(wn, 0) + 1
         self.marketplace_add_worker_supply(wn, 1)
-        if wn == ENGINEER.name:
-            self.check_and_unassign_trainsets_for_engineers(player, self.get_year())
-        self.fit_maintenance_assignments_to_rentals(player)
-        self.fit_construction_assignments_to_rentals(player)
+        self.fit_all_assignments_to_rentals(player)   # the drafted worker's job is left at random
         return True
 
     def _rehire_drafted_workers_after_war(self, year: int) -> list:
@@ -6400,10 +6446,7 @@ class Operations:
         if rental.quantity == 0:
             self.fire_workers_for_player(player, worker_type_name)
         self.marketplace_add_worker_supply(worker_type_name, quantity)
-        if worker_type_name == ENGINEER.name and unassign_count > 0:
-            self.check_and_unassign_trainsets_for_engineers(player, self.get_year())
-        self.fit_maintenance_assignments_to_rentals(player)
-        self.fit_construction_assignments_to_rentals(player)
+        self.fit_all_assignments_to_rentals(player)
         return {'success': True, 'message': f'Fired {quantity} {worker_type_name}(s).', 'quantity_fired': quantity, 'unassign_count': unassign_count}
 
     def ai_minimum_turn_action(self, player: Player, year: int) -> dict:
@@ -6483,9 +6526,11 @@ class Operations:
                 continue
             capacity = int(getattr(coach, 'capacity', 0) or 0) if pulls else int(getattr(loco, 'capacity', 0) or 0)
             what = f"{loco.name} with a {coach.name}" if pulls else loco.name
+            horse_drawn = type(getattr(loco, 'fuel', None)).__name__ == 'Food'
+            label = "Horse-drawn streetcar" if horse_drawn and not pulls else "Train"
             options.append({'key': f"trainset:{loco.name}", 'kind': 'trainset', 'name': what,
                             'capacity': capacity, 'pulls_cars': pulls,
-                            'text': f"Train: {what} ({capacity} seats, rail lines)"})
+                            'text': f"{label}: {what} ({capacity} seats, rail lines)"})
         from game_presets import STARTING_BUSES_PER_PICK
         per_pick = max(1, int(STARTING_BUSES_PER_PICK))
         for bus, _y in registry.get_buses_by_year(year) or []:
@@ -6747,19 +6792,104 @@ class Operations:
         return {'success': True, 'line_name': line_name, 'maintenance_workers': count,
                 'free': self.player_maintenance_workers_free(player)}
 
-    def fit_construction_assignments_to_rentals(self, player: Player) -> None:
-        """Take workers off the player's construction jobs (most-staffed first) when it has fewer
-        construction workers than are assigned (after firing them, or losing them to a war)."""
+    @staticmethod
+    def _take_random_workers(slots: list, excess: int) -> int:
+        """Take ``excess`` workers off ``slots`` ([(get, set)] of assigned-worker counts), one at a
+        time, each from a worker picked at random among all those assigned (so a busier job is
+        likelier to lose one). Returns how many were taken."""
+        taken = 0
+        while excess > 0:
+            counts = [max(0, int(get() or 0)) for get, _set in slots]
+            total = sum(counts)
+            if total <= 0:
+                break
+            pick = random.randrange(total)
+            for (get, put), n in zip(slots, counts):
+                if pick < n:
+                    put(n - 1)
+                    break
+                pick -= n
+            excess -= 1
+            taken += 1
+        return taken
+
+    def fit_construction_assignments_to_rentals(self, player: Player) -> int:
+        """When the company has fewer construction workers than it has on jobs (after firing
+        them, a draft, or any other loss), workers picked at random leave their jobs until no
+        more are assigned than it has. Returns how many left."""
         jobs = [b for b in (self.game.build_queue or [])
                 if b.get('player') is player and self.build_needs_construction_workers(b)]
         excess = sum(int(b.get('assigned_workers') or 0) for b in jobs) - int(
             self.get_player_construction_worker_count(player) or 0)
-        for job in sorted(jobs, key=lambda b: -int(b.get('assigned_workers') or 0)):
-            if excess <= 0:
+        if excess <= 0:
+            return 0
+        slots = [(lambda b=b: b.get('assigned_workers'),
+                  lambda n, b=b: b.__setitem__('assigned_workers', int(n))) for b in jobs]
+        return self._take_random_workers(slots, excess)
+
+    def fit_engineer_assignments_to_rentals(self, player: Player) -> int:
+        """When more of the company's vehicles run on lines than it has engineers (after firing
+        them, a draft, or any other loss), vehicles picked at random come off their lines until
+        every one left has an engineer. Returns how many came off. (A strike takes every train
+        off: see Game.check_and_unassign_trainsets_for_engineers.)"""
+        from worker import ENGINEER
+        rental = player.get_worker_rental(ENGINEER.name) if hasattr(player, 'get_worker_rental') else None
+        if rental is not None and rental.is_on_strike():
+            return 0
+        engineers = int(player.get_engineer_count() or 0)
+        removed = 0
+        while self.player_vehicles_on_lines(player) > engineers:
+            lines = self.game.get_map().get_lines_by_name() or {}
+            running = [v for name in (player.get_line_names() or []) if lines.get(name) is not None
+                       for v in (getattr(lines.get(name), 'vehicles', None) or [])]
+            on_lines = {id(v) for line in lines.values() for v in (getattr(line, 'vehicles', None) or [])}
+            running += [ts for ts in (player.get_trainsets() or [])
+                        if ts.get_line_assignment() is not None and id(ts) not in on_lines]
+            if not running:
                 break
-            take = min(excess, int(job.get('assigned_workers') or 0))
-            job['assigned_workers'] = int(job.get('assigned_workers') or 0) - take
-            excess -= take
+            vehicle = random.choice(running)
+            if isinstance(vehicle, Trainset):
+                self.game.detach_trainset_from_lines(vehicle)
+            else:
+                self.unassign_vehicle_from_line(vehicle)
+            removed += 1
+        return removed
+
+    def fit_lawyer_assignments_to_rentals(self, player: Player) -> int:
+        """When more of the company's lawyers are drafting laws than it has lawyers, lawyers
+        picked at random leave their drafts until no more are drafting than it has; a draft left
+        with no lawyer is dropped. Returns how many left."""
+        pid = player.get_player_id()
+        drafts = list(getattr(self.game, '_law_drafts', []) or [])
+        mine = [i for i, d in enumerate(drafts) if d[0] == pid]
+        lawyers = int(player.get_lawyer_count() or 0)
+        excess = sum((drafts[i][3] if len(drafts[i]) > 3 else 1) for i in mine) - lawyers
+        if excess <= 0:
+            return 0
+
+        def put(i, n):
+            d = list(drafts[i]) + [None] * max(0, 5 - len(drafts[i]))
+            d[3] = int(n)
+            drafts[i] = tuple(d)
+        slots = [(lambda i=i: drafts[i][3] if len(drafts[i]) > 3 else 1,
+                  lambda n, i=i: put(i, n)) for i in mine]
+        taken = self._take_random_workers(slots, excess)
+        self.game._law_drafts = [d for i, d in enumerate(drafts)
+                                 if not (i in mine and (d[3] if len(d) > 3 else 1) <= 0)]
+        return taken
+
+    def fit_all_assignments_to_rentals(self, player: Player) -> dict:
+        """No worker type may have fewer workers than are assigned (fewer than none free): for
+        each type, workers picked at random leave their jobs until it is put right. Runs whenever
+        workers are lost (fired, drafted) and at every year end. Returns {type: how many left}."""
+        from worker import CONSTRUCTION_WORKER, ENGINEER, LAWYER, MAINTENANCE_WORKER
+        out = {
+            ENGINEER.name: self.fit_engineer_assignments_to_rentals(player),
+            CONSTRUCTION_WORKER.name: self.fit_construction_assignments_to_rentals(player),
+            MAINTENANCE_WORKER.name: self.fit_maintenance_assignments_to_rentals(player),
+            LAWYER.name: self.fit_lawyer_assignments_to_rentals(player),
+        }
+        return {k: v for k, v in out.items() if v}
 
     def release_striking_workers(self, player: Player) -> None:
         """Year end: workers who have just gone on strike leave their jobs, which are remembered
@@ -6878,20 +7008,17 @@ class Operations:
                     done.append(f"{player.get_name()}: the maintenance workers' strike is over: {back} back on their lines")
         return done
 
-    def fit_maintenance_assignments_to_rentals(self, player: Player) -> None:
-        """Release line assignments when the player has fewer maintenance workers than assigned."""
+    def fit_maintenance_assignments_to_rentals(self, player: Player) -> int:
+        """When the company has fewer maintenance workers than it has on lines, workers picked at
+        random leave their lines until no more are assigned than it has. Returns how many left."""
         excess = self.player_maintenance_workers_assigned(player) - self.player_maintenance_workers_rented(player)
         if excess <= 0:
-            return
+            return 0
         lines = self.get_map_lines() or {}
-        for name in sorted(player.get_line_names() or [],
-                           key=lambda n: -int(getattr(lines.get(n), 'maintenance_workers', 0) or 0)):
-            line = lines.get(name)
-            if line is None or excess <= 0:
-                continue
-            take = min(excess, int(getattr(line, 'maintenance_workers', 0) or 0))
-            line.maintenance_workers -= take
-            excess -= take
+        own = [lines[n] for n in (player.get_line_names() or []) if n in lines]
+        slots = [(lambda ln=ln: getattr(ln, 'maintenance_workers', 0),
+                  lambda n, ln=ln: setattr(ln, 'maintenance_workers', int(n))) for ln in own]
+        return self._take_random_workers(slots, excess)
 
     def auto_assign_maintenance_workers(self, player: Player) -> None:
         """Spread the player's rented maintenance workers evenly over its built lines (AI)."""
@@ -7474,7 +7601,7 @@ class Operations:
     def run_anti_transit_party_turn(self, year: int) -> dict:
         """The anti-transit party's year: it receives its income, then spends up to
         ANTI_TRANSIT_PARTY_LOBBY_SHARE of its funds lobbying seats away from the most influential
-        company (hidden until the next election) and up to ANTI_TRANSIT_PARTY_LAWSUIT_SHARE suing
+        company (a seat won goes to it at the next election) and up to ANTI_TRANSIT_PARTY_LAWSUIT_SHARE suing
         the richest companies the government does not protect (only when that budget also covers
         what losing would cost: court costs and reparations, 60% of the damages). Returns a report."""
         from game_presets import (
@@ -7603,8 +7730,7 @@ class Operations:
                         continue  # the money was spent; the seat (or leader) did not move
                 if action == 'tiebreaker':
                     prev_tb = gov._tiebreaker
-                    gov.lobby_flip_tiebreaker(player_id)
-                    if prev_tb != player_id:
+                    if gov.lobby_flip_tiebreaker(player_id):
                         lobby_seat_notifications.append({
                             'type': 'tiebreaker',
                             'lobbyist_name': self.get_player_name(next((p for p in self.get_players() if self.get_player_id(p) == player_id), None)),
@@ -7614,8 +7740,8 @@ class Operations:
                 elif action == 'seat':
                     if seat_idx >= 0:
                         prev_owner = gov._seats[seat_idx] if seat_idx < len(gov._seats) else None
-                        gov.lobby_flip_seat_at_index(seat_idx, player_id)
-                        if prev_owner != player_id:
+                        # (won: the seat goes to the lobbyist at the next election)
+                        if gov.lobby_flip_seat_at_index(seat_idx, player_id):
                             lobby_seat_notifications.append({
                                 'type': 'seat',
                                 'seat_index': seat_idx,
@@ -7852,6 +7978,8 @@ class Operations:
                 self.release_striking_workers(player)
                 self.check_and_unassign_trainsets_for_engineers(player, new_year)
                 strike_returns.extend(self.return_workers_after_strike(player))
+                # Never more workers on jobs than the company has, whatever the reason.
+                self.fit_all_assignments_to_rentals(player)
 
         self._replenish_lawyer_supply(new_year)
 
@@ -8522,8 +8650,8 @@ class Operations:
         return float(self.get_lobby_cost_setting()) * self.get_lobby_inflation_factor() * power
 
     def get_lobby_default_amount(self, option_id: str = None, seat_index: int = None) -> int:
-        """The amount the lobby dialogs start at: the cost of the high chance (for an anti-transit
-        party or unaffiliated seat, the smaller cost of the same chance there)."""
+        """The amount the lobby dialogs start at: the cost of the high chance (for an unaffiliated
+        seat, the smaller cost of the same chance there)."""
         from game_presets import LOBBY_UNAFFILIATED_SEAT_POWER_FACTOR
         ref = self.get_lobby_reference_cost(option_id)
         gov = self.game.get_government()
@@ -8668,12 +8796,17 @@ class Operations:
         # A seat (or the tiebreaker) already favorable to the company costs nothing to lobby.
         if option_id == 'influence_seat' and gov:
             player_id = self.get_player_id(player)
-            if seat_index is not None and gov._seats[seat_index] == player_id:
-                return {'success': True, 'charged': 0, 'message': 'That seat was already favorable to you (no charge).'}
-            if seat_index is None and all(s == player_id for s in gov._seats):
+            won = gov.lobbied_seats()
+            if seat_index is not None and won.get(seat_index, gov._seats[seat_index]) == player_id:
+                return {'success': True, 'charged': 0, 'message': (
+                    'That seat is already yours, or already won by your lobbying (no charge).')}
+            if seat_index is None and gov.pick_seat_to_lobby(player_id) is None:
                 return {'success': True, 'charged': 0, 'message': 'All seats already favorable to you (no charge).'}
-        if option_id == 'influence_tiebreaker' and gov and gov._tiebreaker == self.get_player_id(player):
-            return {'success': True, 'charged': 0, 'message': 'The tiebreaker was already favorable to you (no charge).'}
+        if option_id == 'influence_tiebreaker' and gov:
+            from government import LEADER_SEAT_INDEX
+            if gov.lobbied_seats().get(LEADER_SEAT_INDEX, gov._tiebreaker) == self.get_player_id(player):
+                return {'success': True, 'charged': 0, 'message': (
+                    'The tiebreaker is already yours, or already won by your lobbying (no charge).')}
         self.deduct_player_money(player, amount, reason='Lobby')
         if option_id == 'influence_seat' and gov:
             player_id = self.get_player_id(player)
@@ -8684,7 +8817,7 @@ class Operations:
                 chance = self.get_seat_lobby_success_chance(player, amount, seat_index)
                 return {'success': True, 'chance': chance, 'message': (
                     f'Lobby submitted ({chance * 100:.0f}% chance). Decided at the end of the turn; '
-                    'results revealed at the next election.')}
+                    'a seat won changes hands at the next election.')}
             # Random seat - check if any unfavorable
             pending = getattr(self.game, '_pending_seat_lobbies', [])
             pending.append(('seat', -1, player_id, int(amount)))
@@ -8692,7 +8825,7 @@ class Operations:
             chance = self.get_seat_lobby_success_chance(player, amount, None)
             return {'success': True, 'chance': chance, 'message': (
                 f'Lobby submitted ({chance * 100:.0f}% chance). Decided at the end of the turn; '
-                'results revealed at the next election.')}
+                'a seat won changes hands at the next election.')}
 
         if option_id == 'influence_tiebreaker' and gov:
             player_id = self.get_player_id(player)
@@ -8701,7 +8834,7 @@ class Operations:
             self.game._pending_seat_lobbies = pending
             return {'success': True, 'chance': chance, 'message': (
                 f'Lobby submitted ({chance * 100:.0f}% chance). Decided at the end of the turn; '
-                'results revealed at the next election.')}
+                'a seat won changes hands at the next election.')}
 
         if random.random() >= chance:
             return {'success': False, 'message': f'Lobbying failed. Your ${fmt_money(amount)} did not sway the government.'}
@@ -9071,7 +9204,7 @@ class Operations:
 
     def get_anti_transit_party_summary(self) -> dict:
         """{'name', 'money', 'income', 'seats'} for the anti-transit party (empty without a
-        government); seats it won by lobbying stay hidden until the next election."""
+        government); seats it won by lobbying go to it at the next election."""
         from government import ANTI_TRANSIT_PARTY_ID
         gov = self.game.get_government()
         if not gov:

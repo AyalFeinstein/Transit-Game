@@ -6,17 +6,20 @@ from game_resource import Coal, Wood, Oil, Electricity, Food, Gasoline
 """ Steam Locomotives """
 
 # Early steam tank locomotives (1820s-1840s) - small local passenger service
-rocket_coal = Locomotive(name="Stephenson's Rocket", object_id=0, fuel=Coal(), miles_per_unit=0.08, top_speed=25, average_speed=12, maitnance_costs=30, year_introduced=1829, quality=1, max_cars=3, base_price=250, obselete_by="Stephenson 2-2-2 Patentee")
+rocket_coal = Locomotive(name="Rocket", object_id=0, fuel=Coal(), miles_per_unit=0.08, top_speed=25, average_speed=12, maitnance_costs=30, year_introduced=1829, quality=1, max_cars=3, base_price=250, obselete_by="Stephenson 2-2-2 Patentee")
 
-c_2_2_2 = Locomotive(name="Stephenson 2-2-2 Patentee", object_id=1, fuel=Coal(), miles_per_unit=0.05, top_speed=45, average_speed=25, maitnance_costs=45, year_introduced=1835, quality=1.5, max_cars=4, base_price=275)
-w_2_2_2 = Locomotive(name="Norris 4-2-0 Lafayette", object_id=2, fuel=Wood(), miles_per_unit=0.05, top_speed=45, average_speed=25, maitnance_costs=45, year_introduced=1835, quality=1.5, max_cars=4, base_price=265)
+c_2_2_2 = Locomotive(name="2-2-2 Coal", object_id=1, fuel=Coal(), miles_per_unit=0.05, top_speed=45, average_speed=25, maitnance_costs=45, year_introduced=1835, quality=1.5, max_cars=4, base_price=275)
+w_2_2_2 = Locomotive(name="2-2-2 Wood", object_id=2, fuel=Wood(), miles_per_unit=0.05, top_speed=45, average_speed=25, maitnance_costs=45, year_introduced=1835, quality=1.5, max_cars=4, base_price=265)
+w_2_2_2.marketplace_start_stock = 8   # copies on sale when it first appears
 
-n_0_6_0 = Locomotive(name="Baldwin 0-6-0 Switcher", object_id=3, fuel=Coal(), miles_per_unit=0.04, top_speed=35, average_speed=20, maitnance_costs=40, year_introduced=1850, quality=1.5, max_cars=4, base_price=287)
+n_0_6_0 = Locomotive(name="0-6-0", object_id=3, fuel=Coal(), miles_per_unit=0.04, top_speed=35, average_speed=20, maitnance_costs=40, year_introduced=1850, quality=1.5, max_cars=4, base_price=287)
 
-asc = Locomotive(name="Baldwin 4-4-0 American", object_id=4, fuel=Coal(), miles_per_unit=0.03, top_speed=60, average_speed=30, maitnance_costs=55, year_introduced=1870, quality=2.0, max_cars=6, base_price=309)
-asw = Locomotive(name="Rogers 4-4-0 American", object_id=4, fuel=Wood(), miles_per_unit=0.03, top_speed=60, average_speed=30, maitnance_costs=55, year_introduced=1870, quality=2.0, max_cars=6, base_price=299)
+asc = Locomotive(name="4-4-0 American Coal", object_id=4, fuel=Coal(), miles_per_unit=0.03, top_speed=60, average_speed=30, maitnance_costs=55, year_introduced=1870, quality=2.0, max_cars=6, base_price=309)
+asw = Locomotive(name="4-4-0 American Wood", object_id=4, fuel=Wood(), miles_per_unit=0.03, top_speed=60, average_speed=30, maitnance_costs=55, year_introduced=1870, quality=2.0, max_cars=6, base_price=299)
 
-g5 = Locomotive(name="PRR G5s", object_id=4, fuel=Coal(), miles_per_unit=0.03, top_speed=85, average_speed=50, maitnance_costs=75, year_introduced=1900, quality=2.0, max_cars=12, base_price=339)
+mast = Locomotive(name="4-8-0 Mastodon", object_id=4, fuel=Coal(), miles_per_unit=0.03, top_speed=60, average_speed=30, maitnance_costs=55, year_introduced=1870, quality=2.0, max_cars=6, base_price=309)
+
+g5 = Locomotive(name="PRR G5", object_id=4, fuel=Coal(), miles_per_unit=0.03, top_speed=85, average_speed=50, maitnance_costs=75, year_introduced=1900, quality=2.0, max_cars=12, base_price=339)
 
 """ Diesel Locomotives """
 
@@ -153,6 +156,7 @@ horse_omnibus = Bus(name="Abbot-Downing Omnibus", object_id=14, fuel=Food(), mil
 horse_omnibus.year_introduced = 1827
 
 horse_streetcar = Locomotive(name="John Stephenson Horsecar", object_id=15, fuel=Food(), miles_per_unit=0.03, top_speed=10, average_speed=6, capacity=30, maitnance_costs=20, year_introduced=1830, can_have_railcars=False, quality=1.2, base_price=180)
+horse_streetcar.marketplace_start_stock = 8   # copies on sale when it first appears
 horse_streetcar.year_introduced = 1830  # available from the start of the game
 
 # Horse-drawn carriage (pre-rail era) - early passenger transport on streets, runs on Food resource

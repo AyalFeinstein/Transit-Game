@@ -75,6 +75,23 @@ from game_presets import STARTING_MONEY
 from qt_auxilliary import APP_LOGO_PATH, APP_SPLASH_PATH, LINE_EXTENSION_MAX_MS_PER_SEGMENT, MAP_DISPLAY_MAX_ROADS, MAP_JS_CLEAR_PENDING_ADD_STATION, MAP_JS_CLEAR_PENDING_EXTEND_LINE, MAP_JS_FINISH_LINE_CREATION, MAP_JS_READ_AND_CLEAR_PENDING_ADD_STATION, MAP_JS_READ_AND_CLEAR_PENDING_SEGMENT_SELL, MAP_JS_READ_PENDING_EXTEND_LINE, MAP_REFRESH_MAX_MS, SAVEGAMES_DIR, _MAP_ENSURE_VISIBLE_JS, _get_embedded_leaflet, _locomotive_is_self_contained, _parse_rules_markdown_sections, _write_map_html_for_osm, build_map_overview_text, build_osm_map_html, build_roads_overlay_data, compute_map_view_config, filter_population_within_bounds, grid_point_to_map_latlon, grid_route_to_map_line_points, group_marketplace_listings, marketplace_sale_html_suffix, osm_map_html_timeout_placeholder, parse_map_latlon_points_json, player_owned_line_combo_entries
 
 
+def use_xwayland_on_wayland(environ=None) -> bool:
+    """On a Wayland desktop, run Qt through XWayland (QT_QPA_PLATFORM=xcb) unless the player
+    chose a platform. Qt 6's Wayland backend can crash when starting a game: building the first
+    map view turns the window into an OpenGL one, and a resize from the desktop that arrives
+    while that happens is applied to the half-rebuilt window (a segmentation fault in
+    QWaylandWindow::applyConfigure). Call before the QApplication is created. True when it
+    switched."""
+    env = os.environ if environ is None else environ
+    if not sys.platform.startswith('linux') or env.get('QT_QPA_PLATFORM'):
+        return False
+    on_wayland = bool(env.get('WAYLAND_DISPLAY')) or env.get('XDG_SESSION_TYPE', '').lower() == 'wayland'
+    if not on_wayland or not env.get('DISPLAY'):
+        return False   # no XWayland to fall back on
+    env['QT_QPA_PLATFORM'] = 'xcb'
+    return True
+
+
 def application_window_icon():
     """Application logo as QIcon (empty if assets/locologo.png is missing)."""
     from PyQt6.QtGui import QIcon
@@ -3910,11 +3927,30 @@ class MainWindow(QMainWindow):
         rolling_stock_tab.setLayout(rolling_stock_main_layout)
         rolling_stock_tabs = None  # (kept for older references; there are no sub-tabs now)
         rolling_stock_body_scroll, rolling_stock_body_layout = _make_tab_body_scroll()
-        rolling_stock_main_layout.addWidget(rolling_stock_body_scroll, 1)
+        # A contents bar on the left, like the Lines tab's: a button per section and per model
+        # that scrolls to it (filled by _rebuild_rolling_stock_toc).
+        rolling_stock_body_row = QHBoxLayout()
+        rolling_stock_toc_scroll = QScrollArea()
+        rolling_stock_toc_scroll.setWidgetResizable(True)
+        rolling_stock_toc_scroll.setFixedWidth(190)
+        rolling_stock_toc_scroll.setFrameShape(QFrame.Shape.StyledPanel)
+        rolling_stock_toc_widget = QWidget()
+        rolling_stock_toc_layout = QVBoxLayout(rolling_stock_toc_widget)
+        rolling_stock_toc_layout.setContentsMargins(4, 4, 4, 4)
+        rolling_stock_toc_layout.setSpacing(1)
+        rolling_stock_toc_scroll.setWidget(rolling_stock_toc_widget)
+        rolling_stock_toc_scroll.setVisible(not for_other_player)
+        rolling_stock_body_row.addWidget(rolling_stock_toc_scroll)
+        rolling_stock_body_row.addWidget(rolling_stock_body_scroll, 1)
+        rolling_stock_main_layout.addLayout(rolling_stock_body_row, 1)
+        player_tabs_dict['rolling_stock_toc_layout'] = rolling_stock_toc_layout
+        player_tabs_dict['rolling_stock_scroll'] = rolling_stock_body_scroll
+        rolling_stock_section_headers = {}
 
         def _rolling_stock_section(title):
             header = QLabel(title)
             header.setStyleSheet("font-weight: bold; font-size: 13px; margin-top: 6px;")
+            rolling_stock_section_headers[title] = header
             rolling_stock_body_layout.addWidget(header)
             section = QWidget()
             section_layout = QVBoxLayout()
@@ -3931,6 +3967,8 @@ class MainWindow(QMainWindow):
         trainsets_header = QLabel("Trainsets")
         trainsets_header.setStyleSheet("font-weight: bold; font-size: 13px;")
         rolling_stock_trainsets_layout.addWidget(trainsets_header)
+        rolling_stock_section_headers["Trainsets"] = trainsets_header
+        player_tabs_dict['rolling_stock_section_headers'] = rolling_stock_section_headers
         rolling_stock_trainsets_content_layout = QVBoxLayout()
         rolling_stock_trainsets_layout.addLayout(rolling_stock_trainsets_content_layout)
         rolling_stock_locomotives_tab, rolling_stock_locomotives_layout = _rolling_stock_section(
@@ -5137,7 +5175,7 @@ class MainWindow(QMainWindow):
         ranking_label.setWordWrap(True)
         right_layout.addWidget(ranking_label)
         help_label = QLabel("Click or right-click a seat to lobby. Right-click for allegiance/influence. "
-                            "Grey = unaffiliated, or hidden until the election. L = leader.")
+                            "Grey = unaffiliated. A seat won by lobbying changes hands at the next election. L = leader.")
         help_label.setWordWrap(True)
         right_layout.addWidget(help_label)
         lobby_btn = QPushButton("Lobby seats (pay government)")
@@ -6401,10 +6439,12 @@ class MainWindow(QMainWindow):
             else:
                 prev_owner_name = self.operations.get_player_name(next((p for p in self.operations.get_players() if self.operations.get_player_id(p) == prev_owner_id), None))
             if notif.get('type') == 'tiebreaker':
-                msg = f"{lobbyist_name} lobbied the tiebreaker (was favorable to {prev_owner_name}). They succeeded."
+                msg = (f"{lobbyist_name} lobbied the tiebreaker (favorable to {prev_owner_name}). "
+                       "They succeeded: it goes to them at the next election.")
             else:
                 seat_idx = notif.get('seat_index', '?')
-                msg = f"{lobbyist_name} lobbied seat {seat_idx} (was favorable to {prev_owner_name}). They succeeded."
+                msg = (f"{lobbyist_name} lobbied seat {seat_idx} (favorable to {prev_owner_name}). "
+                       "They succeeded: it goes to them at the next election.")
             self.add_message(msg)
 
         for ai_player, human_player in result.get('merge_proposals', []):
@@ -12401,8 +12441,8 @@ Static map (PyQt6-WebEngine not available). Run: poetry install && poetry run py
 
     def _refresh_earnings_report(self, player, player_tabs_dict) -> None:
         """Finance tab: one table with the year just settled (the earnings report) next to this
-        year's expectation, item by item, then each line's riders, fares, running costs, upkeep
-        and net for the settled year, best first."""
+        year's expectation, item by item, then each line's expected riders, fares, running costs,
+        upkeep and net for next year (Operations.forecast_player_lines), best first."""
         layout = player_tabs_dict.get('earnings_layout')
         if layout is None:
             return
@@ -12467,10 +12507,16 @@ Static map (PyQt6-WebEngine not available). Run: poetry install && poetry run py
         layout.addWidget(holder)
         if not t:
             layout.addWidget(QLabel("There is no previous year yet."))
-        lines = report.get('lines') or []
+        try:
+            by_line = self.operations.forecast_player_lines(player, 2) or {}
+        except Exception as e:
+            logger.debug("Line forecast failed: %s", e)
+            by_line = {}
+        lines = by_line.get('lines') or []
         if not lines:
             return
-        layout.addWidget(QLabel(f"<b>By line, {settled}</b> (fares - running - upkeep)"))
+        layout.addWidget(QLabel(f"<b>By line, {by_line.get('year', year + 1)} (predicted)</b> "
+                                "(fares - running - upkeep)"))
         table = QGridLayout()
         table.setHorizontalSpacing(6)
         table.setVerticalSpacing(1)
@@ -12676,7 +12722,7 @@ Static map (PyQt6-WebEngine not available). Run: poetry install && poetry run py
             self.ai_watch_finances_up_text.setPlainText("\n".join(up_lines))
 
     def _fare_slider_quarter_bounds(self) -> tuple[int, int]:
-        """Slider range in 1-cent steps: the 1830 base fare (5 cents) to $15.00 times the
+        """Slider range in 1-cent steps: the 1830 base fare (4 cents) to $15.00 times the
         long-distance multiplier (long lines may charge up to 5x the year's cap)."""
         from game_presets import LONG_DISTANCE_FARE_MAX_MULTIPLIER
         from inflation_utils import FARE_QUARTER_DOLLARS, get_nominal_fare_cap
@@ -12962,8 +13008,62 @@ Static map (PyQt6-WebEngine not available). Run: poetry install && poetry run py
             return
         try:
             self._populate_railcars_layout(inner_layout, data_player)
+            self._rebuild_rolling_stock_toc(player_id)
         except RuntimeError:
             return
+
+    @staticmethod
+    def _rolling_stock_model_header(text: str) -> QLabel:
+        """A model's subsection heading in the Rolling Stock tab."""
+        header = QLabel(text)
+        header.setStyleSheet("font-weight: bold; color: #444; margin-top: 4px;")
+        return header
+
+    def _rebuild_rolling_stock_toc(self, player_id) -> None:
+        """The Rolling Stock tab's contents bar: a button per section and, indented under it, per
+        model, each scrolling to its heading."""
+        d = self.player_tabs_dict.get(player_id) or {}
+        toc = d.get('rolling_stock_toc_layout')
+        if toc is None:
+            return
+        try:
+            self._clear_layout_widgets(toc)
+            while toc.count():
+                toc.takeAt(0)
+        except RuntimeError:
+            return
+        title = QLabel("Rolling Stock")
+        title.setStyleSheet("font-weight: bold;")
+        toc.addWidget(title)
+        entries = list(d.get('rolling_stock_toc_entries') or [])
+        cars, car_entries = d.get('rolling_stock_railcar_toc') or (0, [])
+        headers = d.get('rolling_stock_section_headers') or {}
+        entries.append((f"Spare railcars ({cars})", 0, headers.get("Spare railcars (not in a trainset)")))
+        entries += list(car_entries)
+        for text, level, widget in entries:
+            if widget is None:
+                continue
+            try:
+                widget.isVisible()
+            except RuntimeError:
+                continue   # (its section was rebuilt)
+            btn = QPushButton(("    " if level else "") + text)
+            btn.setFlat(True)
+            btn.setStyleSheet("text-align: left; padding: 1px 4px;" + ("" if level else " font-weight: bold;"))
+            btn.setToolTip(f"Scroll to {text}")
+            btn.clicked.connect(lambda _=False, w=widget, pid=player_id: self._scroll_to_rolling_stock(pid, w))
+            toc.addWidget(btn)
+        toc.addStretch()
+
+    def _scroll_to_rolling_stock(self, player_id, widget) -> None:
+        scroll = (self.player_tabs_dict.get(player_id) or {}).get('rolling_stock_scroll')
+        if scroll is None:
+            return
+        try:
+            top = widget.mapTo(scroll.widget(), widget.rect().topLeft()).y()
+            scroll.verticalScrollBar().setValue(max(0, top - 4))
+        except RuntimeError:
+            pass
 
     def _clear_layout_widgets(self, layout):
         while layout.count():
@@ -12976,11 +13076,24 @@ Static map (PyQt6-WebEngine not available). Run: poetry install && poetry run py
                 widget.deleteLater()
 
     def _populate_railcars_layout(self, railcars_layout, player):
+        """The spare railcars, one subsection per model. Their contents bar entries are kept in
+        the player's tab dict ('rolling_stock_railcar_toc') for _rebuild_rolling_stock_toc."""
         self._clear_layout_widgets(railcars_layout)
-        railcars = getattr(player, 'railcars', []) or []
+        railcars = sorted(getattr(player, 'railcars', []) or [], key=lambda c: str(getattr(c, 'name', '')))
+        toc = []
+        try:
+            pid = self.operations.get_player_id(player)
+        except Exception:
+            pid = None
+        d = self.player_tabs_dict.get(pid) if isinstance(getattr(self, 'player_tabs_dict', None), dict) else None
         if railcars:
             for i, car in enumerate(railcars):
                 car_name = getattr(car, 'name', f'Railcar {i+1}')
+                if i == 0 or getattr(railcars[i - 1], 'name', None) != getattr(car, 'name', None):
+                    count = sum(1 for c in railcars if getattr(c, 'name', None) == getattr(car, 'name', None))
+                    header = self._rolling_stock_model_header(f"{car_name}: {count}")
+                    railcars_layout.addWidget(header)
+                    toc.append((f"{car_name} ({count})", 1, header))
                 cap = getattr(car, 'capacity', 0)
                 railcar_layout = QHBoxLayout()
                 railcar_layout.addWidget(QLabel(f"  {car_name} (Capacity: {cap})"))
@@ -13000,6 +13113,8 @@ Static map (PyQt6-WebEngine not available). Run: poetry install && poetry run py
                 railcars_layout.addWidget(railcar_widget)
         else:
             railcars_layout.addWidget(QLabel("  No spare railcars"))
+        if isinstance(d, dict):
+            d['rolling_stock_railcar_toc'] = (len(railcars), toc)
 
     def _display_rolling_stock_impl(self, player, rolling_stock_trainsets_layout, rolling_stock_locomotives_layout, rolling_stock_railcars_layout, player_id=None):
         """Implementation of DisplayRollingStockInfo - separated for try/except scope."""
@@ -13036,14 +13151,36 @@ Static map (PyQt6-WebEngine not available). Run: poetry install && poetry run py
             )
         trainsets_section = QVBoxLayout()
         trainsets = self.operations.get_player_trainsets(player)
+        # Contents bar entries: (text, level, widget to scroll to); level 0 a section, 1 a model.
+        headers = player_tabs_dict.get('rolling_stock_section_headers') or {}
+        toc = [("Trainsets", 0, headers.get("Trainsets"))]
         if trainsets:
-            # Unassigned trainsets first, then those on a line (each keeps its number).
+            # One subsection per model (by name); in each, unassigned trainsets first, then those
+            # on a line (each keeps its number).
             def _on_a_line(item):
                 try:
                     return bool(self.operations.get_trainset_line_assignment(item[1]))
                 except Exception:
                     return True
-            for i, ts in sorted(enumerate(trainsets), key=lambda item: (_on_a_line(item), item[0])):
+
+            def _model(ts):
+                try:
+                    return str(self.operations.get_trainset_locomotive_name(ts) or "Trainset")
+                except Exception:
+                    return "Trainset"
+            by_model = {}
+            for i, ts in enumerate(trainsets):
+                by_model.setdefault(_model(ts), []).append((i, ts))
+            ordered = []
+            for model in sorted(by_model):
+                items = sorted(by_model[model], key=lambda item: (_on_a_line(item), item[0]))
+                running = sum(1 for item in items if _on_a_line(item))
+                header = self._rolling_stock_model_header(
+                    f"{model}: {len(items)} ({running} on lines, {len(items) - running} spare)")
+                trainsets_section.addWidget(header)
+                toc.append((f"{model} ({len(items)})", 1, header))
+                ordered += items
+            for i, ts in ordered:
                 try:
                     loco_name = self.operations.get_trainset_locomotive_name(ts)
                     cars = len(self.operations.get_trainset_cars(ts))
@@ -13106,9 +13243,19 @@ Static map (PyQt6-WebEngine not available). Run: poetry install && poetry run py
         workshop_header = QLabel(f"Workshop: {len(in_workshop_list)} trainset(s)")
         workshop_header.setStyleSheet("font-weight: bold; font-size: 13px; margin-top: 6px;")
         trainsets_section.addWidget(workshop_header)
+        toc.append((f"Workshop ({len(in_workshop_list)})", 0, workshop_header))
         if in_workshop_list:
             numbers = {id(t): n + 1 for n, t in enumerate(trainsets or [])}
-            for ts in in_workshop_list:
+            shown_models = set()
+            for ts in sorted(in_workshop_list, key=lambda t: str(self.operations.get_trainset_locomotive_name(t) or "")):
+                model = str(self.operations.get_trainset_locomotive_name(ts) or "Trainset")
+                if model not in shown_models:
+                    shown_models.add(model)
+                    count = sum(1 for t in in_workshop_list
+                                if str(self.operations.get_trainset_locomotive_name(t) or "Trainset") == model)
+                    header = self._rolling_stock_model_header(f"{model}: {count}")
+                    trainsets_section.addWidget(header)
+                    toc.append((f"{model} ({count})", 1, header))
                 loco_name = self.operations.get_trainset_locomotive_name(ts)
                 line_assignment = self.operations.get_trainset_line_assignment(ts)
                 after = (f"back on {line_assignment} at the year end (no spare could replace it)" if line_assignment
@@ -13127,6 +13274,7 @@ Static map (PyQt6-WebEngine not available). Run: poetry install && poetry run py
             header = QLabel(f"Buses and ferries: {len(fleet)} ({len(spare)} spare)")
             header.setStyleSheet("font-weight: bold; font-size: 13px; margin-top: 6px;")
             trainsets_section.addWidget(header)
+            toc.append((f"Buses and ferries ({len(fleet)})", 0, header))
             # One row per kind of vehicle and the line it runs on (identical buses grouped),
             # the ones on lines first.
             from vehicle import Bus as _BusVehicle
@@ -13139,7 +13287,17 @@ Static map (PyQt6-WebEngine not available). Run: poetry install && poetry run py
                 kind = "Bus" if isinstance(v, _BusVehicle) else "Ferry"
                 key = (kind, getattr(v, 'name', kind), where.get(id(v)))
                 groups.setdefault(key, []).append(v)
-            for (kind, name, line_name), vehicles in sorted(groups.items(), key=lambda kv: (kv[0][2] is None, kv[0][2] or '', kv[0][0], kv[0][1])):
+            model_count = {}
+            for (kind, name, _line_name), vehicles in groups.items():
+                model_count[(kind, name)] = model_count.get((kind, name), 0) + len(vehicles)
+            shown_models = set()
+            # By model (buses, then ferries), and in each the ones on lines first.
+            for (kind, name, line_name), vehicles in sorted(groups.items(), key=lambda kv: (kv[0][0], kv[0][1], kv[0][2] is None, kv[0][2] or '')):
+                if (kind, name) not in shown_models:
+                    shown_models.add((kind, name))
+                    model_header = self._rolling_stock_model_header(f"{kind}: {name}: {model_count[(kind, name)]}")
+                    trainsets_section.addWidget(model_header)
+                    toc.append((f"{name} ({model_count[(kind, name)]})", 1, model_header))
                 cap = int(getattr(vehicles[0], 'capacity', 0) or 0)
                 count = f" × {len(vehicles)}" if len(vehicles) > 1 else ""
                 state = f"on {line_name}" if line_name else "spare"
@@ -13202,9 +13360,17 @@ Static map (PyQt6-WebEngine not available). Run: poetry install && poetry run py
                 loco_widget = QWidget()
                 loco_widget.setLayout(loco_layout)
                 trainsets_section.addWidget(loco_widget)
+        toc.append((f"Spare locomotives ({len(locomotives)})", 0,
+                    headers.get("Spare locomotives (not in a trainset)")))
         if regular_locomotives:
+            regular_locomotives = sorted(regular_locomotives, key=lambda l: str(getattr(l, 'name', '')))
             for i, loco in enumerate(regular_locomotives):
                 loco_name = getattr(loco, 'name', f'Locomotive {i+1}')
+                if i == 0 or getattr(regular_locomotives[i - 1], 'name', None) != getattr(loco, 'name', None):
+                    count = sum(1 for l in regular_locomotives if getattr(l, 'name', None) == getattr(loco, 'name', None))
+                    header = self._rolling_stock_model_header(f"{loco_name}: {count}")
+                    locomotives_section.addWidget(header)
+                    toc.append((f"{loco_name} ({count})", 1, header))
                 loco_layout = QHBoxLayout()
                 loco_label = QLabel(f"  {loco_name}")
                 loco_layout.addWidget(loco_label)
@@ -13230,6 +13396,9 @@ Static map (PyQt6-WebEngine not available). Run: poetry install && poetry run py
         locomotives_layout.addWidget(locomotives_w)
         
         self._populate_railcars_layout(railcars_layout, player)
+        if player_id is not None:
+            self.player_tabs_dict[player_id]['rolling_stock_toc_entries'] = toc
+            self._rebuild_rolling_stock_toc(player_id)
     
     def DisplayWorkersControls(self, player=None):
         if player is None:
@@ -15574,6 +15743,7 @@ del _name
 if __name__ == "__main__":
     from PyQt6.QtWidgets import QApplication
     
+    use_xwayland_on_wayland()
     app = QApplication(sys.argv)
     
     dialog = GameModeDialog()

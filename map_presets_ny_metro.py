@@ -5,6 +5,10 @@ Follows standardized preset format for easy customization."""
 
 # Map identification
 MAP_NAME = "New York Metropolitan Zone"
+# The NYC street data covers only the five boroughs: the streets of the rest of the map (Long
+# Island, Westchester, New Jersey, Connecticut) come from this file, made by
+# generate_ny_metro_outer_roads_from_osm.py from OpenStreetMap.
+EXTRA_ROAD_DATA_FILES = ('ny_metro_outer_roads_osm.json.gz',)
 MAP_ID = "ny_metro"
 # Preselected in the new-game dialog
 NEW_GAME_DEFAULT = True

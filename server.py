@@ -972,7 +972,7 @@ def _add_human_company(session: dict, name: str) -> str:
             return f"A company called {name} already exists."
         playing = [p for p in players if not getattr(p, 'is_eliminated', False)
                    and not getattr(p, 'is_public_ta', False)]
-        money = max(5000, int(sum(int(ui.get_player_money(p)) for p in playing) / len(playing))) if playing else 50000
+        money = max(5000, int(sum(int(ui.get_player_money(p)) for p in playing) / len(playing))) if playing else _STARTING_MONEY
         player_id = max((p.get_player_id() for p in players), default=-1) + 1
         new_player = create_single_ai_player(player_id, name, money)
         new_player.is_ai = False

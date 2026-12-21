@@ -178,6 +178,23 @@ def multiple_unit_max_size(locomotive) -> int:
     return 1 + int(extra if extra is not None else Trainset.DEFAULT_MAX_RAILCARS)
 
 
+def estimated_weight_tons(vehicle) -> float:
+    """Rough weight in tons of a train or vehicle, for track wear. A car weighs 5 t plus 0.3 t a
+    seat; a locomotive that pulls cars 5 t plus 6 t for each car it can pull (its power) plus its
+    seats; one that pulls none (a horsecar) 2 t plus its seats; a train its locomotive and cars."""
+    if vehicle is None:
+        return 0.0
+    if isinstance(vehicle, Trainset):
+        return estimated_weight_tons(vehicle.locomotive) + sum(estimated_weight_tons(c) for c in vehicle.cars)
+    seats = float(getattr(vehicle, 'capacity', 0) or 0)
+    if isinstance(vehicle, Locomotive):
+        if getattr(vehicle, 'can_have_railcars', True):
+            max_cars = vehicle.max_cars if vehicle.max_cars is not None else Trainset.DEFAULT_MAX_RAILCARS
+            return 5.0 + 6.0 * float(max_cars) + 0.3 * seats
+        return 2.0 + 0.3 * seats
+    return 5.0 + 0.3 * seats
+
+
 class Trainset:
     DEFAULT_MAX_RAILCARS = 5  # Default maximum number of railcars per trainset (used if locomotive doesn't specify)
 

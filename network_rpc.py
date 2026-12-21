@@ -58,6 +58,7 @@ QUERY_OPERATIONS = frozenset({
     'snap_route_points_to_streets',
     'check_build_plan',
     'get_player_financial_forecast',
+    'forecast_player_lines',
     'get_loan_offer',
     'estimate_line_scrap_refund',
 })

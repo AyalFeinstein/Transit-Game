@@ -17,6 +17,8 @@ ANTI_TRANSIT_PARTY_ID = 'anti_transit_party'
 # A bankrupt company's seats (and the leader, if it held it) become unaffiliated until the next
 # election: they favour no one, have no influence and do not vote. Easy to win by lobbying.
 UNAFFILIATED_SEAT = 'unaffiliated'
+# The leader's index among the lobbied seats (the 50 seats are 0-49).
+LEADER_SEAT_INDEX = 50
 
 
 class AntiTransitParty:
@@ -68,7 +70,11 @@ class Government:
         self._num_players = num_players
         self._seats: list[Optional[int]] = []
         self._tiebreaker: Optional[int] = None
-        self._lobbied_hidden: set[int] = set()
+        self._lobbied_hidden: set[int] = set()   # (no longer used: lobbied seats stay as they were)
+        # Seats won by lobbying: {seat index (LEADER_SEAT_INDEX for the leader): the company id, or
+        # None for the anti-transit party}. A won seat keeps its holder until the next election,
+        # where it goes to the lobbyist (see _apply_lobbied_seats).
+        self._lobbied_seats: dict = {}
         self._last_override_year: Optional[int] = None  # Override only lasts one turn; next year normal
         self._has_held_election = False
         # Per-seat influence: (elected_year, years_held) - new seats have less influence, grows over time
@@ -193,19 +199,52 @@ class Government:
                     self._tiebreaker = random.choice(options) if options else None
                 if self._tiebreaker_elected_year is None:
                     self._tiebreaker_elected_year = current_year
+                self._apply_lobbied_seats(eliminated)
                 return True
             return False
         if current_year >= self._election_year + self.ELECTION_INTERVAL:
             self._lobbied_hidden.clear()  # Reveal all lobby results before re-election
+            # Seats nobody won by lobbying are re-elected by each company's chances; the lobbied
+            # ones then go to whoever won them.
             self._randomize_seats_with_retention(player_retention_bonuses or {}, eliminated, seat_weights)
+            self._apply_lobbied_seats(eliminated)
             self._election_year = current_year
             return True
         return False
+
+    def lobbied_seats(self) -> dict:
+        """{seat index (LEADER_SEAT_INDEX for the leader): who won it by lobbying (company id, or
+        None for the anti-transit party)}: they change hands at the next election."""
+        seats = getattr(self, '_lobbied_seats', None)
+        if seats is None:
+            seats = self._lobbied_seats = {}
+        return seats
+
+    def _lobbied_seat_owner(self, seat_index: int, default=UNAFFILIATED_SEAT):
+        return self.lobbied_seats().get(seat_index, default)
+
+    def _apply_lobbied_seats(self, eliminated: set = None) -> None:
+        """At an election, every seat won by lobbying goes to the company (or party) that won it,
+        newly elected; a company that has gone bankrupt since gets none."""
+        eliminated = eliminated or set()
+        for idx, owner in sorted(self.lobbied_seats().items()):
+            if owner is not None and owner in eliminated:
+                continue
+            if idx == LEADER_SEAT_INDEX:
+                self._tiebreaker = owner
+                self._tiebreaker_elected_year = self._current_year
+            elif 0 <= idx < self.NUM_SEATS:
+                self._seats[idx] = owner
+                self._seat_elected_year[idx] = self._current_year
+        self.lobbied_seats().clear()
 
     def release_player_seats(self, player_id: int) -> int:
         """A bankrupt company loses all its influence: its seats (and the leader, if it held it)
         become unaffiliated until the next election. Returns how many seats it held."""
         released = 0
+        lobbied = self.lobbied_seats()
+        for idx in [i for i, owner in lobbied.items() if owner == player_id]:
+            del lobbied[idx]   # its lobbying wins lapse
         for i, s in enumerate(self._seats):
             if s == player_id:
                 self._seats[i] = UNAFFILIATED_SEAT
@@ -215,9 +254,10 @@ class Government:
         return released
 
     def seat_is_easy_to_lobby(self, seat_index: int) -> bool:
-        """An anti-transit party seat or an unaffiliated one (cheaper to win than a company's)."""
+        """An unaffiliated seat (a bankrupt company's, until the next election): cheaper to win
+        than any other. Anti-transit party seats cost the same as a company's."""
         if 0 <= seat_index < len(self._seats):
-            return self._seats[seat_index] in (None, UNAFFILIATED_SEAT)
+            return self._seats[seat_index] == UNAFFILIATED_SEAT
         return False
 
     def _get_seat_influence(self, seat_index: int) -> float:
@@ -332,7 +372,8 @@ class Government:
         """Return list of (allegiance_player_id, influence, is_tiebreaker) for UI. 50 seats + tiebreaker.
         allegiance_player_id is ANTI_TRANSIT_PARTY_ID for the anti-transit party's seats,
         UNAFFILIATED_SEAT for a bankrupt company's seats until the next election, and None for
-        hidden/lobbied seats (gray)."""
+        hidden seats (gray: before the first election, and lobbied seats in games saved before
+        20 December 2026). A seat won by lobbying shows its holder until the next election."""
         if not self._has_held_election and current_year < FIRST_ELECTION_YEAR:
             inf = self._get_seat_influence(0)
             return [(None, inf, False)] * self.NUM_SEATS + [(None, LEADER_INFLUENCE_WEIGHT, True)]
@@ -359,56 +400,57 @@ class Government:
         return next_elec
 
     def pick_seat_to_lobby(self, player_id: int):
-        """A seat not yet favorable to ``player_id`` for an any-seat lobby: an unaffiliated seat,
-        else an anti-transit party seat (both easier to win), else one held by another company.
+        """A seat not yet favorable to ``player_id`` for an any-seat lobby: an unaffiliated seat
+        (easier to win), else an anti-transit party seat, else one held by another company.
         None if all are already favorable."""
-        unaffiliated = [i for i, s in enumerate(self._seats) if s == UNAFFILIATED_SEAT]
+        def coming_to(i):
+            return self._lobbied_seat_owner(i, self._seats[i])   # who holds it after the election
+        open_seats = [i for i in range(len(self._seats)) if coming_to(i) != player_id]
+        unaffiliated = [i for i in open_seats if self._seats[i] == UNAFFILIATED_SEAT]
         if unaffiliated:
             return random.choice(unaffiliated)
-        party = [i for i, s in enumerate(self._seats) if s is None]
+        party = [i for i in open_seats if self._seats[i] is None]
         if party:
             return random.choice(party)
-        held = [i for i, s in enumerate(self._seats) if s != player_id]
-        return random.choice(held) if held else None
+        return random.choice(open_seats) if open_seats else None
 
     def lobby_flip_seat(self, player_id: int) -> tuple[bool, int | None, int | None]:
-        """Lobby to flip one unfavorable seat to favorable (an anti-transit party one first). Returns
-        (success, seat_index, previous_owner_id). Result is hidden until next election."""
+        """Win one seat not yet coming to the company by lobbying (pick_seat_to_lobby). Returns
+        (success, seat_index, previous_owner_id). The seat keeps its holder until the next
+        election, then goes to the company."""
         idx = self.pick_seat_to_lobby(player_id)
         if idx is None:
             return False, None, None
         prev_owner = self._seats[idx]
-        self._seats[idx] = player_id
-        self._lobbied_hidden.add(idx)
+        self.lobbied_seats()[idx] = player_id
         return True, idx, prev_owner
 
     def lobby_flip_seat_at_index(self, seat_index: int, player_id: int) -> bool:
-        """Lobby to flip a specific seat to favorable. Returns True if it was unfavorable.
-        Result is hidden until next election (seat added to _lobbied_hidden)."""
+        """Win a specific seat by lobbying: it keeps its holder until the next election, then goes
+        to the company. False if it is already coming to (or staying with) the company."""
         if seat_index < 0 or seat_index >= self.NUM_SEATS:
             return False
-        if self._seats[seat_index] == player_id:
+        if self._lobbied_seat_owner(seat_index, self._seats[seat_index]) == player_id:
             return False
-        self._seats[seat_index] = player_id
-        self._lobbied_hidden.add(seat_index)
+        self.lobbied_seats()[seat_index] = player_id
         return True
 
     def party_lobby_flip_seat(self, seat_index: int) -> bool:
-        """The anti-transit party wins a seat (hidden until the next election). False if it
-        already held it."""
-        if seat_index < 0 or seat_index >= self.NUM_SEATS or self._seats[seat_index] is None:
+        """The anti-transit party wins a seat by lobbying: it goes to the party at the next
+        election. False if the seat is already coming to (or staying with) the party."""
+        if seat_index < 0 or seat_index >= self.NUM_SEATS:
             return False
-        self._seats[seat_index] = None
-        self._lobbied_hidden.add(seat_index)
+        if self._lobbied_seat_owner(seat_index, self._seats[seat_index]) is None:
+            return False
+        self.lobbied_seats()[seat_index] = None
         return True
 
     def lobby_flip_tiebreaker(self, player_id: int) -> bool:
-        """Lobby to make tiebreaker favorable. Returns True if tiebreaker was unfavorable.
-        Result is hidden until next election."""
-        if self._tiebreaker == player_id:
+        """Win the leader by lobbying: the leader stays until the next election, then goes to
+        the company. False if it is already coming to (or staying with) the company."""
+        if self._lobbied_seat_owner(LEADER_SEAT_INDEX, self._tiebreaker) == player_id:
             return False
-        self._tiebreaker = player_id
-        self._lobbied_hidden.add(50)
+        self.lobbied_seats()[LEADER_SEAT_INDEX] = player_id
         return True
 
     def pass_annual_laws(self, year: int, eliminated_player_ids: set = None) -> dict:
