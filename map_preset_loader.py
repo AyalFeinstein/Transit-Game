@@ -254,6 +254,12 @@ def get_preset_road_utils(preset_or_map):
     return _preset_hook(_preset_name_of(preset_or_map), 'get_road_utils')
 
 
+def get_preset_extra_road_data_files(preset_or_map) -> tuple:
+    """Street data files (gzip JSON, beside the game modules) the preset adds to its road utils'
+    main street data: streets the main data does not cover. Empty when it has none."""
+    return tuple(_preset_hook(_preset_name_of(preset_or_map), 'EXTRA_ROAD_DATA_FILES', ()) or ())
+
+
 def get_preset_transit_company_names(preset_or_map) -> list:
     """AI company names specific to the preset (empty when it has none)."""
     return list(_preset_hook(_preset_name_of(preset_or_map), 'TRANSIT_COMPANY_NAMES', []) or [])

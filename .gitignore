@@ -95,3 +95,5 @@ nyc_historical_roads_osm_generated.py
 
 # Simulation reports
 nov_26_simulations.md
+/generate_ny_metro_outer_roads_from_osm.py
+/.osm_road_tiles/

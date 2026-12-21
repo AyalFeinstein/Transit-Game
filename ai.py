@@ -1743,7 +1743,9 @@ def _run_ai_turn(ops, player, progress_callback=None, deadline_sec=None, *, _str
         osm_opener_map = _ai_map_uses_street_build(game_map, preset)
         if not my_line_builds_early and osm_opener_map:
             try:
-                budget = min(max(_inf(500), int(ops.get_player_money(player))), _inf(120000))
+                from game_presets import AI_FIRST_LINE_MAX_MONEY_SHARE
+                budget = min(max(_inf(500), int(ops.get_player_money(player) * AI_FIRST_LINE_MAX_MONEY_SHARE)),
+                             _inf(120000))
                 direct = _try_ai_two_point_line_build(
                     ops, player, game_map, budget, current_year, rng, preset,
                     existing_routes=opener_overlap_routes, relaxed=True,
@@ -7170,7 +7172,8 @@ def _try_force_first_turn_line_build(
         ai_join_first_line_pending=_ai_join_year_pending_first_line(ops, player, current_year),
     ):
         return None
-    money = max(0, int(ops.get_player_money(player)))
+    from game_presets import AI_FIRST_LINE_MAX_MONEY_SHARE
+    money = max(0, int(ops.get_player_money(player) * AI_FIRST_LINE_MAX_MONEY_SHARE))
     force_cap = _ai_budget_bounds(
         ops, current_year, money,
         ceiling=(120000 if _ai_map_uses_street_build(game_map, preset) else 20000),
@@ -7436,8 +7439,16 @@ def _try_create_line_from_endpoint_pair(
     """Queue a line between two endpoints using street polylines (not long land chords)."""
     if _ai_turn_build_mode(ops, current_year) == 'ferry':
         return None  # ferry companies build ferries only
-    from ai_specialties import route_length_bounds
+    from ai_specialties import first_line_length_bounds, route_length_bounds
     spec_min, spec_max = route_length_bounds(_AI_TURN_SPECIALTY, game_map)
+    if not (player.get_line_names() or []):
+        # A company's first line keeps to its specialty's first-line lengths (commuter rail: a
+        # short line that opens soon), as on the street maps.
+        first_min, first_max = first_line_length_bounds(_AI_TURN_SPECIALTY, game_map)
+        if first_max is not None:
+            spec_max = float(first_max) if spec_max is None else min(float(spec_max), float(first_max))
+        if first_min is not None:
+            spec_min = float(first_min) if spec_min is None else min(float(spec_min), float(first_min))
     if spec_min is not None:
         min_line_length = max(min_line_length, float(spec_min))  # the line must fit the specialty
     dist_chord = _ai_chord_length_grid(p1, p2)
@@ -7452,7 +7463,14 @@ def _try_create_line_from_endpoint_pair(
         return None
     dist = _route_polyline_length(points)
     use_bus = _ai_turn_build_mode(ops, current_year) == 'bus'
-    cost = max(15, int(150 * dist * (0.5 if use_bus else 1.0)))
+    elev = _get_safe_elevation_levels(points, game_map, preset_name or '', base='street')
+    # The price the game will charge (its own quote, less the company's difficulty discount):
+    # a flat per-mile guess here once let a line cost twice the budget.
+    try:
+        quote = int(ops.calculate_line_cost(points, elev, is_bus_line=use_bus)['cost'])
+        cost = max(15, int(ops.get_effective_cost_for_player(player, quote)))
+    except Exception:
+        return None
     if cost > spendable:
         return None
     if not _ai_planned_route_endpoints_have_station_sites(
@@ -7461,7 +7479,6 @@ def _try_create_line_from_endpoint_pair(
         return None
     if not _ai_can_afford_line_with_two_stations(ops, player, cost):
         return None
-    elev = _get_safe_elevation_levels(points, game_map, preset_name or '', base='street')
     cost_info = {'cost': cost, 'length': dist, 'points_count': len(points), 'elevation_levels': elev}
     line_name = _generate_ai_line_name(
         player, rng, ops=ops, route_points=points, current_year=current_year,
@@ -11092,16 +11109,16 @@ def _try_build_line_search(ops, player, game_map, spendable: int, current_year: 
             cost = max(15, int(FERRY_LENGTH_COST_PER_UNIT * dist * line_construction_cost_factor(True)))  # ferry cost formula
             elev = ['water'] * (len(points) - 1)
         else:
-            cost = max(15, int(150 * dist * (0.5 if use_bus else 1.0)))
             elev = _get_safe_elevation_levels(points, game_map, preset_name or '', base='street')
-            if preset_name:
-                from map_preset_loader import preset_has_road_support
-                if preset_has_road_support(preset_name) and not _ai_turn_time_low(ops, 20.0):
-                    from operations import _ai_route_off_street_cost_multiplier
-                    street_mult = _ai_route_off_street_cost_multiplier(
-                        game_map, points, current_year, skip_osm=True,
-                    )
-                    cost = max(15, int(round(cost * street_mult)))
+            # The game's own price, less the company's difficulty discount (a flat per-mile guess
+            # here was many times too low).
+            try:
+                quote = int(ops.calculate_line_cost(points, elev, is_bus_line=use_bus)['cost'])
+            except Exception:
+                continue
+            cost = max(15, int(ops.get_effective_cost_for_player(player, quote)))
+            if cost > spendable:
+                continue
         cost_info = {'cost': cost, 'length': dist, 'points_count': len(points), 'elevation_levels': elev}
         if not _ai_can_afford_line_with_two_stations(ops, player, cost):
             continue

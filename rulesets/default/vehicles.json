@@ -380,8 +380,9 @@
       "associated_railcar_name": null,
       "quality": 1.2,
       "maitnance_costs": 20,
-      "year_introduced": 1832,
+      "year_introduced": 1830,
       "base_price": 180,
+      "marketplace_start_stock": 8,
       "obsolete_by": null
     },
     {
@@ -663,6 +664,7 @@
       "maitnance_costs": 45,
       "year_introduced": 1835,
       "base_price": 265,
+      "marketplace_start_stock": 8,
       "obsolete_by": null
     }
   ],
