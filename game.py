@@ -972,6 +972,15 @@ class Game:
                 return skip_player.get_player_id()
         return None
 
+    def agency_suit_damages(self, player, current_year: int) -> int:
+        """What a company pays when it loses an agency lawsuit over an excuse:
+        AGENCY_SUIT_DAMAGES_BASE (inflated) plus AGENCY_SUIT_WEALTH_SHARE of its wealth, at most its cash."""
+        from game_presets import AGENCY_SUIT_DAMAGES_BASE, AGENCY_SUIT_WEALTH_SHARE
+        from inflation_utils import get_inflation_factor
+        base = float(AGENCY_SUIT_DAMAGES_BASE) * get_inflation_factor(int(current_year), max_factor=5.5)
+        share = max(0.0, float(self.company_wealth(player))) * float(AGENCY_SUIT_WEALTH_SHARE)
+        return int(min(base + share, max(0, int(player.get_money()))))
+
     def prosecute_excuse_with_agency(self, agency, player, excuse, current_year: int):
         """Resolve one agency lawsuit for a specific excuse. Returns result dict."""
         player_id = player.get_player_id()
@@ -982,7 +991,7 @@ class Game:
         if player_id in lawsuit_target:
             agency_lawyers += 2
         if agency_lawyers > player_lawyers:
-            penalty = 1000 * (current_year - 1830) // 100
+            penalty = self.agency_suit_damages(player, current_year)
             player.deduct_money(penalty)
             player.remove_lawsuit_excuse(excuse)
             agency.reset_lawyers()

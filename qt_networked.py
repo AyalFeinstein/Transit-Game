@@ -2782,8 +2782,8 @@ class MainWindow(QMainWindow):
                               f"${fmt_money(self.operations.game.company_wealth(p))}"
                               for i, p in enumerate(standings))
             self.add_message(f"The last year is over. {name} wins with the most wealth.")
-            QMessageBox.information(
-                self, "The Game Is Over",
+            self._show_end_of_game_popup(
+                "The Game Is Over",
                 f"The game's last year ({self.operations.get_timeline_end_year()}) is over.\n\n"
                 f"{name} wins with the most wealth (cash less loans owed):\n\n{lines}\n\n"
                 f"(To play on past the last year, start a game with \"No end year\" ticked.)",
@@ -2791,8 +2791,8 @@ class MainWindow(QMainWindow):
             self._update_end_year_button_state()
             return
         self.add_message(f"{name} wins: the last company standing.")
-        QMessageBox.information(
-            self, "We Have a Winner",
+        self._show_end_of_game_popup(
+            "We Have a Winner",
             f"{name} is the last company still in business and wins the game.\n\n"
             f"Every rival has gone bankrupt. The game is over.",
         )
@@ -5617,6 +5617,23 @@ class MainWindow(QMainWindow):
         if was_eliminated:
             self._announce_player_eliminated(player)
 
+    SNARKY_MESSAGE_TITLE = "Snarky AI-generated message"
+
+    def _show_end_of_game_popup(self, title: str, text: str) -> None:
+        """An end-of-game message as a real pop-up window (OK-only QMessageBox calls go to the
+        Messages list instead: install_ok_only_popups_as_messages)."""
+        box = QMessageBox(self)
+        box.setIcon(QMessageBox.Icon.Information)
+        box.setWindowTitle(title)
+        box.setText(text)
+        box.setStandardButtons(QMessageBox.StandardButton.Ok)
+        box.exec()
+
+    def _show_snarky_message(self, text: str) -> None:
+        """The snarky end-of-game messages (a company going bankrupt, everyone going bankrupt):
+        a pop-up window titled SNARKY_MESSAGE_TITLE."""
+        self._show_end_of_game_popup(self.SNARKY_MESSAGE_TITLE, text)
+
     def _announce_player_eliminated(self, player):
         """Message, popup and player-list update for a player who went bankrupt."""
         player_name = self.operations.get_player_name(player)
@@ -5632,7 +5649,7 @@ class MainWindow(QMainWindow):
             "All of this player's lines and trainsets have been removed. Try not to blow it again."
         )
         if not getattr(player, 'is_ai', False):
-            QMessageBox.warning(self, "Player Eliminated", loss_message)
+            self._show_snarky_message(loss_message)
 
         self.update_player_combo()
         self._remove_eliminated_competitor_tabs()
@@ -5655,7 +5672,7 @@ class MainWindow(QMainWindow):
                 "how not to run a railroad.\n\n"
                 "No one wins. The board is reset. Maybe next time try not to burn through the cash so fast."
             )
-            QMessageBox.information(self, "Game Over", game_over_message)
+            self._show_snarky_message(game_over_message)
         elif not self.is_network_mode:  # a networked client keeps its own seat
             current_player = self.operations.get_current_player(self.current_player_index)
             if current_player is None or current_player == player:
@@ -6427,6 +6444,17 @@ class MainWindow(QMainWindow):
             else:
                 self.add_message(f"The {ANTI_TRANSIT_PARTY_NAME} sued {suit.get('player')} and lost "
                                  f"(it pays ${int(suit.get('reparations', 0)):,} in reparations).")
+        party_report = result.get('anti_transit_party') or {}
+        for law in party_report.get('laws', []) or []:
+            if law.get('passed'):
+                self.add_message(f"The {ANTI_TRANSIT_PARTY_NAME}'s bill for {law.get('label')} against "
+                                 f"{law.get('player')} passed. {law.get('message', '')}".strip())
+            else:
+                self.add_message(f"The {ANTI_TRANSIT_PARTY_NAME}'s bill for {law.get('label')} against "
+                                 f"{law.get('player')} failed in Congress.")
+        for law in party_report.get('laws_drafted', []) or []:
+            self.add_message(f"The {ANTI_TRANSIT_PARTY_NAME} is drafting {law.get('label')} against "
+                             f"{law.get('player')} (it goes to Congress next year).")
         for notif in result.get('lobby_seat_notifications', []):
             prev_owner_id = notif.get('previous_owner_id')
             lobbyist_name = notif.get('lobbyist_name', 'Unknown')
@@ -12941,8 +12969,8 @@ Static map (PyQt6-WebEngine not available). Run: poetry install && poetry run py
                 maint_spin.setRange(0, assigned_here + self.operations.player_maintenance_workers_free(data_player))
                 maint_spin.setValue(assigned_here)
                 maint_spin.setToolTip(
-                    "Maintenance workers on this line. Each raises line quality by 0.1 (max 3.0), "
-                    "which draws more riders. Rent maintenance workers in the Workers tab."
+                    "Maintenance workers on this line. They raise line quality, each a little less than the last "
+                    "(about +0.27 for the first, +1.0 for 5, +1.5 for 10, +1.9 for 20, never past 3.0), which draws more riders. Rent maintenance workers in the Workers tab."
                 )
 
                 def make_maint_handler(name, p, spin):

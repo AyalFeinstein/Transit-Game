@@ -3930,6 +3930,17 @@ class Operations:
                     body = (f"The {ANTI_TRANSIT_PARTY_NAME} lost its suit against {suit.get('player')} and "
                             f"owes ${int(suit.get('reparations', 0)):,} in reparations.")
                 _add(f"Courts: {ANTI_TRANSIT_PARTY_NAME} Sues {suit.get('player')}", body, category="Politics")
+        if party_report.get('laws'):
+            from game_presets import ANTI_TRANSIT_PARTY_NAME
+            for law in party_report['laws']:
+                if law.get('passed'):
+                    _add(f"Congress Passes {ANTI_TRANSIT_PARTY_NAME} Bill Against {law.get('player')}",
+                         f"The {ANTI_TRANSIT_PARTY_NAME}'s bill for {law.get('label')} against {law.get('player')} "
+                         f"passed. {law.get('message', '')}".strip(), category="Politics")
+                else:
+                    _add(f"{ANTI_TRANSIT_PARTY_NAME} Bill Fails",
+                         f"Congress voted down the {ANTI_TRANSIT_PARTY_NAME}'s bill for {law.get('label')} "
+                         f"against {law.get('player')}.", category="Politics")
 
         players_by_id = {self.get_player_id(p): p for p in self.get_players()}
 
@@ -6771,7 +6782,8 @@ class Operations:
     def set_line_maintenance_workers(self, player: Player, line_name: str, count: int) -> dict:
         """Assign ``count`` of the player's rented maintenance workers to one of its lines.
 
-        Each worker raises the line's quality by 0.1 (up to 3.0), which draws more riders.
+        Each worker raises the line's quality, with diminishing returns toward 3.0
+        (game_presets.maintenance_quality_gain), which draws more riders.
         """
         lines = self.get_map_lines() or {}
         line = lines.get(line_name)
@@ -7671,13 +7683,92 @@ class Operations:
                 'party_lawyers': lawyers,
                 'defendant_lawyers': defence,
             })
+        report['laws'], report['laws_drafted'], report['draft_spent'] = self._anti_transit_party_laws(
+            gov, party, year, players_by_id)
         history = list(getattr(party, 'history', []) or [])
         history.append({'year': int(year), 'income': income, 'lobby_spent': report['lobby_spent'],
                         'seats_won': len(report['seats_won']), 'lawsuits': len(report['lawsuits']),
+                        'laws_passed': sum(1 for law in report['laws'] if law.get('passed')),
                         'money': party.get_money()})
         party.history = history[-50:]
         report['money'] = party.get_money()
         return report
+
+    ANTI_TRANSIT_LAW_LABELS = {
+        'audit_target': 'a tax audit',
+        'increase_property_tax_5': 'a permanent 5% property tax increase',
+        'add_lawsuit_excuse': 'a lawsuit excuse',
+        'worker_protection': 'a worker protection law',
+    }
+
+    def _anti_transit_party_law_would_act(self, law_type: str, target) -> bool:
+        """False when the law would do nothing to ``target`` (already audited, already has the
+        property tax increase, workers' least pay already at the most)."""
+        pid = self.get_player_id(target)
+        if law_type == 'audit_target':
+            until = getattr(target, 'tax_audit_until', None)
+            return until is None or int(until) < int(self.get_year()) + 1
+        if law_type == 'increase_property_tax_5':
+            return pid not in (getattr(self.game, '_permanent_property_tax_increase', set()) or set())
+        if law_type == 'worker_protection':
+            from game_presets import WORKER_PAY_FLOOR_MAX
+            return float(getattr(target, 'worker_pay_floor', 1.0) or 1.0) < float(WORKER_PAY_FLOOR_MAX)
+        return True
+
+    def _anti_transit_party_laws(self, gov, party, year: int, players_by_id: dict) -> tuple:
+        """The anti-transit party's own laws (ANTI_TRANSIT_PARTY_DRAFT_* in game_presets): first
+        last year's drafts go to the government (its seats for, the target's seats against, the
+        other companies abstaining; the usual committee pass chance), then it drafts new ones
+        against the richest companies. Returns (submitted laws [{'law_type', 'label', 'player',
+        'passed', 'chance', 'message'}], new drafts [{'law_type', 'label', 'player'}], money spent)."""
+        from game_presets import (
+            ANTI_TRANSIT_PARTY_DRAFT_COST_PER_LAWYER, ANTI_TRANSIT_PARTY_DRAFT_LAWS,
+            ANTI_TRANSIT_PARTY_DRAFT_SHARE, ANTI_TRANSIT_PARTY_MAX_DRAFTS,
+        )
+        from inflation_utils import get_inflation_factor
+        submitted = []
+        for draft in list(getattr(party, 'law_drafts', []) or []):
+            target = players_by_id.get(draft.get('target_id'))
+            law_type = draft.get('law_type')
+            if target is None or not self._anti_transit_party_law_would_act(law_type, target):
+                continue
+            tid = self.get_player_id(target)
+            favorable = gov.get_party_influence()   # (its seats, and the leader if it holds it)
+            unfavorable = gov.get_favorable_influence_for_players({tid})
+            tiebreaker = gov._tiebreaker is None
+            chance = self._compute_law_committee_pass_chance(
+                law_type, favorable, unfavorable, tiebreaker, int(draft.get('lawyers', 1)), num_targets=1)
+            passed = random.random() < chance
+            entry = {'law_type': law_type, 'label': self.ANTI_TRANSIT_LAW_LABELS.get(law_type, law_type),
+                     'player': self.get_player_name(target), 'passed': passed, 'chance': round(chance, 2),
+                     'message': ''}
+            if passed:
+                entry['message'] = str(self._apply_law_effect(None, law_type, None, [target]).get('message', ''))
+            submitted.append(entry)
+        party.law_drafts = []
+
+        drafted, spent = [], 0
+        budget = int(party.get_money() * float(ANTI_TRANSIT_PARTY_DRAFT_SHARE))
+        per_lawyer = max(1, int(ANTI_TRANSIT_PARTY_DRAFT_COST_PER_LAWYER
+                                * get_inflation_factor(int(year), max_factor=10.0)))
+        richest = sorted(players_by_id.values(), key=lambda p: -int(self.game.company_wealth(p)))
+        for target in richest[:int(ANTI_TRANSIT_PARTY_MAX_DRAFTS)]:
+            lawyers = min(self.anti_transit_party_lawyers(year), budget // per_lawyer)
+            if lawyers <= 0:
+                break
+            choices = [t for t in ANTI_TRANSIT_PARTY_DRAFT_LAWS if self._anti_transit_party_law_would_act(t, target)]
+            if not choices:
+                continue
+            law_type = random.choice(choices)
+            cost = lawyers * per_lawyer
+            budget -= cost
+            spent += cost
+            party.deduct_money(cost)
+            party.law_drafts.append({'law_type': law_type, 'target_id': self.get_player_id(target),
+                                     'lawyers': lawyers, 'year': int(year)})
+            drafted.append({'law_type': law_type, 'label': self.ANTI_TRANSIT_LAW_LABELS.get(law_type, law_type),
+                            'player': self.get_player_name(target)})
+        return submitted, drafted, spent
 
     def get_player_government_retention_bonus(self, player, prior_year: int) -> float:
         """Return 0.0-1.0: higher = government less likely to change in election year.

@@ -66,6 +66,27 @@ Early era locomotives powered by coal or wood.
 - Quality: 2.0
 - Wood-burning variant
 
+### 4-8-0 Mastodon (1885)
+- Fuel: Coal
+- Top Speed: 80 mph, Average: 40 mph
+- Max Cars: 7
+- Quality: 2.2
+- Heavy eight-coupled locomotive for longer trains
+
+### PRR G5s (1900)
+- Fuel: Coal
+- Top Speed: 85 mph, Average: 50 mph
+- Max Cars: 10
+- Quality: 2.4
+- Pennsylvania Railroad commuter locomotive
+
+### 4-6-2 Pacific (1912)
+- Fuel: Oil
+- Top Speed: 85 mph, Average: 60 mph
+- Max Cars: 12
+- Quality: 2.6
+- Fast, oil-fired passenger locomotive
+
 ## Diesel Locomotives
 
 Mid to modern era locomotives powered by oil/diesel.

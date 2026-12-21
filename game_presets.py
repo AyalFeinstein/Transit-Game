@@ -192,11 +192,20 @@ PROPERTY_TAX_VEHICLE_TIERS = ((1, 1.0), (21, 1.5), (61, 2.0))
 # NEIGHBORHOOD_ASSOCIATION_MIN_LEAD times the wealth of the next richest. Its 1-5 lawyers face the
 # company's free lawyers (as other agency suits); if it has more, the company pays
 # NEIGHBORHOOD_ASSOCIATION_DAMAGES_SHARE of its wealth (at least the inflated minimum).
+# (Damages share raised from 3% to 5% on 20 December 2026.)
 NEIGHBORHOOD_ASSOCIATION_NAME = "Neighborhood Association"
 NEIGHBORHOOD_ASSOCIATION_START_YEAR = 1835
 NEIGHBORHOOD_ASSOCIATION_SUE_CHANCE = 0.40
 NEIGHBORHOOD_ASSOCIATION_MIN_LEAD = 1.25
-NEIGHBORHOOD_ASSOCIATION_DAMAGES_SHARE = 0.03
+NEIGHBORHOOD_ASSOCIATION_DAMAGES_SHARE = 0.05
+# Agency lawsuits (NIMBYs, EPA, government prosecutions over an excuse; 20 December 2026): an agency
+# brings AGENCY_MIN_LAWYERS-AGENCY_MAX_LAWYERS lawyers (was 1-5). A company that loses pays
+# AGENCY_SUIT_DAMAGES_BASE (1830 dollars, inflated, max x5.5) plus AGENCY_SUIT_WEALTH_SHARE of its
+# wealth (cash less loans owed), never more than its cash (was $10 a year since 1830: $700 in 1900).
+AGENCY_MIN_LAWYERS = 2
+AGENCY_MAX_LAWYERS = 6
+AGENCY_SUIT_DAMAGES_BASE = 2000
+AGENCY_SUIT_WEALTH_SHARE = 0.02
 NEIGHBORHOOD_ASSOCIATION_MIN_DAMAGES = 500
 NEWS_LOG_MAX_ENTRIES = 120
 
@@ -434,6 +443,21 @@ DISASTER_TOP_HALF_TARGET_WEIGHT = 1.25
 # per worker), never below DISASTER_MAINTENANCE_MIN_FACTOR of the usual chance.
 DISASTER_MAINTENANCE_WORKER_REDUCTION = 0.15
 DISASTER_MAINTENANCE_MIN_FACTOR = 0.25
+# Line (and station) quality from maintenance workers has diminishing returns: n workers add
+# MAINTENANCE_QUALITY_MAX_GAIN * (1 - e^(-n / MAINTENANCE_QUALITY_WORKER_SCALE)), which approaches
+# the gain but never reaches it (1 worker about +0.27, 5 about +1.02, 10 about +1.52, 20 about
+# +1.89). Was +0.1 a worker up to a hard cap of +2.0 (20 December 2026; scale 15, then 7 the same day).
+MAINTENANCE_QUALITY_MAX_GAIN = 2.0
+MAINTENANCE_QUALITY_WORKER_SCALE = 7.0
+
+
+def maintenance_quality_gain(workers) -> float:
+    """Quality that this many working maintenance workers add (approaches MAINTENANCE_QUALITY_MAX_GAIN)."""
+    import math
+    n = max(0.0, float(workers or 0))
+    return MAINTENANCE_QUALITY_MAX_GAIN * (1.0 - math.exp(-n / MAINTENANCE_QUALITY_WORKER_SCALE))
+
+
 # No natural disaster in a game's first this many years (the first comes at random after that).
 FIRST_DISASTER_EARLIEST_YEARS = 10
 # After DISASTER_MORE_LIKELY_AFTER_YEAR natural disasters come this many times as often (about
@@ -567,6 +591,18 @@ ANTI_TRANSIT_PARTY_LAWSUIT_COST_PER_LAWYER = 500
 ANTI_TRANSIT_PARTY_YEARS_PER_LAWYER = 10
 ANTI_TRANSIT_PARTY_MAX_LAWYERS = 10
 ANTI_TRANSIT_PARTY_MAX_LAWSUITS = 3
+# Laws of its own (20 December 2026): each year it spends up to ANTI_TRANSIT_PARTY_DRAFT_SHARE of
+# its funds drafting at most ANTI_TRANSIT_PARTY_MAX_DRAFTS laws, one against each of the richest
+# companies (by wealth), each picked at random from ANTI_TRANSIT_PARTY_DRAFT_LAWS (those that would
+# still do something to that company). A draft needs ANTI_TRANSIT_PARTY_DRAFT_COST_PER_LAWYER per
+# lawyer (inflated; as many lawyers as it brings to a lawsuit). Like a company's draft it takes a
+# year, then goes to the government: its seats (and the leader, if it holds it) vote for it, the
+# target's seats against, the other companies' seats abstain; the usual law committee pass chance
+# (lawyers help as for a company's draft).
+ANTI_TRANSIT_PARTY_DRAFT_SHARE = 0.2
+ANTI_TRANSIT_PARTY_MAX_DRAFTS = 2
+ANTI_TRANSIT_PARTY_DRAFT_COST_PER_LAWYER = 500
+ANTI_TRANSIT_PARTY_DRAFT_LAWS = ('audit_target', 'increase_property_tax_5', 'add_lawsuit_excuse', 'worker_protection')
 # Bills its seats always vote for: raising taxes on transit companies (a permanent property tax
 # increase, a tax audit) and adding a lawsuit excuse against them. They vote against every
 # other bill, tax cuts included.
@@ -611,7 +647,7 @@ LOAN_BASE_CREDIT = 40000
 LOAN_NET_YEARS = 8
 LOAN_SEIZURE_DEBT_YEARS = 3
 # Yearly line maintenance (upkeep) is this share of the line's base cost.
-LINE_MAINTENANCE_COST_MULTIPLIER = 3.5 * 0.85 * 1.2 * 0.9 * 1.05 * 0.9 * 1.1 * 0.9 * 1.1 * 1.4 * 1.2 * 1.5 * 1.3 * 1.2 * 1.5   # 19.5 (recurring costs x1.2, then x1.5, on 20 December 2026; was 10.83) (recurring costs x1.3 on 18 December 2026) (recurring costs x1.5 on 16 December 2026; recurring costs raised 20% on 13 December 2026, after 40% earlier that day; raised 10% on 13 December 2026; recurring costs cut 10% on 12 December 2026; raised 10% on 11 December 2026; cut 10% on 7 December 2026, night; raised 5% later on 7 December 2026; cut 10% on 7 December 2026; raised 20% on 6 December 2026; was 2.975x, 5x, 3x, 2x, 4.56x, 2.28x, 4.5x and 3.5x)
+LINE_MAINTENANCE_COST_MULTIPLIER = 3.5 * 0.85 * 1.2 * 0.9 * 1.05 * 0.9 * 1.1 * 0.9 * 1.1 * 1.4 * 1.2 * 1.5 * 1.3 * 1.2 * 1.5 * 0.5   # 9.75 (halved later on 20 December 2026) (19.5 after recurring costs x1.2, then x1.5, on 20 December 2026; was 10.83) (recurring costs x1.3 on 18 December 2026) (recurring costs x1.5 on 16 December 2026; recurring costs raised 20% on 13 December 2026, after 40% earlier that day; raised 10% on 13 December 2026; recurring costs cut 10% on 12 December 2026; raised 10% on 11 December 2026; cut 10% on 7 December 2026, night; raised 5% later on 7 December 2026; cut 10% on 7 December 2026; raised 20% on 6 December 2026; was 2.975x, 5x, 3x, 2x, 4.56x, 2.28x, 4.5x and 3.5x)
 # Building a line or extension costs this many times the base construction cost.
 LINE_CONSTRUCTION_COST_MULTIPLIER = 1.575  # +40%, x1.5, then 3/4
 # On top of that, by kind of line: train lines (and their extensions) cost three times as much,
@@ -646,7 +682,7 @@ RESOURCE_BASE_PRICES = {
 # Per train-hour: was 2.0 per vehicle per year; charged per train-hour that would be thousands
 # of times more, so cut to fit the game's fares (0.0025: coal about $0.10 a train-hour in 1830),
 # then cut to a third (coal about $0.033), doubled (coal about $0.067), then cut 15% (coal about $0.057).
-RESOURCE_COST_MULTIPLIER = 0.0025 / 3 * 2 * 0.85 / 2 * 1.05 * 0.8 * 0.9 * 1.1 * 1.4 * 1.2 * 1.5 * 1.3 * 1.2 * 1.5   # (recurring costs x1.2, then x1.5, on 20 December 2026) (recurring costs x1.3 on 18 December 2026) (recurring costs x1.5 on 16 December 2026) (recurring costs raised 40%, then 20%, later on 13 December 2026; operating costs raised 10% on 13 December 2026; recurring costs cut 10% on 12 December 2026; cut 20% on 7 December 2026, night; raised 5% on 7 December 2026; halved on 6 December 2026, rising faster: below)
+RESOURCE_COST_MULTIPLIER = 0.0025 / 3 * 2 * 0.85 / 2 * 1.05 * 0.8 * 0.9 * 1.1 * 1.4 * 1.2 * 1.5 * 1.3 * 1.2 * 1.5 * 0.8   # (running costs x4/5 later on 20 December 2026) (recurring costs x1.2, then x1.5, on 20 December 2026) (recurring costs x1.3 on 18 December 2026) (recurring costs x1.5 on 16 December 2026) (recurring costs raised 40%, then 20%, later on 13 December 2026; operating costs raised 10% on 13 December 2026; recurring costs cut 10% on 12 December 2026; cut 20% on 7 December 2026, night; raised 5% on 7 December 2026; halved on 6 December 2026, rising faster: below)
 # Fuel, crew and upkeep prices rise with inflation up to this factor by the end of the timeline
 # (was 5.5, like the other running costs; raised so running trains keeps getting dearer as fares
 # rise: x2.7 by 1850, x7 by 1900, x20 by 2050).
@@ -689,9 +725,9 @@ def resource_prices_per_train_hour(year: int) -> dict:
 # then cut 15%, then raised 5% on 7 December 2026, then cut 20% that night; all cut 10% on
 # 12 December 2026 with the other recurring costs.)
 TRAIN_HOUR_FLAT_RATES = {
-    'Crew': 0.10 / 3 * 2 * 0.85 * 1.05 * 0.8 * 0.9 * 1.1 * 1.4 * 1.2 * 1.5 * 1.3 * 1.2 * 1.5,   # (recurring costs x1.2, then x1.5, on 20 December 2026) (recurring costs x1.3 on 18 December 2026) (recurring costs x1.5 on 16 December 2026) (operating costs raised 10% on 13 December 2026, then all recurring costs 40% and 20%)
-    'Vehicle upkeep': 0.05 / 3 * 2 * 0.85 * 1.05 * 0.8 * 1.1 * 0.9 * 1.1 * 1.4 * 1.2 * 1.5 * 1.3 * 1.2 * 1.5,   # (recurring costs x1.2, then x1.5, on 20 December 2026) (recurring costs x1.3 on 18 December 2026) (recurring costs x1.5 on 16 December 2026) (upkeep raised 10% on 11 December 2026; recurring costs 40% and 20% on 13 December 2026)
-    'Track upkeep': 0.05 / 3 * 2 * 0.85 * 1.05 * 0.8 * 1.1 * 0.9 * 1.1 * 1.4 * 1.2 * 1.5 * 1.3 * 1.2 * 1.5,   # (recurring costs x1.2, then x1.5, on 20 December 2026) (recurring costs x1.3 on 18 December 2026) (recurring costs x1.5 on 16 December 2026)
+    'Crew': 0.10 / 3 * 2 * 0.85 * 1.05 * 0.8 * 0.9 * 1.1 * 1.4 * 1.2 * 1.5 * 1.3 * 1.2 * 1.5 * 0.8,   # (running costs x4/5 later on 20 December 2026) (recurring costs x1.2, then x1.5, on 20 December 2026) (recurring costs x1.3 on 18 December 2026) (recurring costs x1.5 on 16 December 2026) (operating costs raised 10% on 13 December 2026, then all recurring costs 40% and 20%)
+    'Vehicle upkeep': 0.05 / 3 * 2 * 0.85 * 1.05 * 0.8 * 1.1 * 0.9 * 1.1 * 1.4 * 1.2 * 1.5 * 1.3 * 1.2 * 1.5 * 0.8,   # (running costs x4/5 later on 20 December 2026) (recurring costs x1.2, then x1.5, on 20 December 2026) (recurring costs x1.3 on 18 December 2026) (recurring costs x1.5 on 16 December 2026) (upkeep raised 10% on 11 December 2026; recurring costs 40% and 20% on 13 December 2026)
+    'Track upkeep': 0.05 / 3 * 2 * 0.85 * 1.05 * 0.8 * 1.1 * 0.9 * 1.1 * 1.4 * 1.2 * 1.5 * 1.3 * 1.2 * 1.5 * 0.8,   # (running costs x4/5 later on 20 December 2026) (recurring costs x1.2, then x1.5, on 20 December 2026) (recurring costs x1.3 on 18 December 2026) (recurring costs x1.5 on 16 December 2026)
 }
 
 
