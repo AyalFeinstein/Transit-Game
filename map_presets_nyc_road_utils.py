@@ -7,9 +7,11 @@ import json
 import logging
 import math
 import numpy as np
+from itertools import chain
 from weakref import WeakKeyDictionary
 
 from nyc_city_data import get_nyc_bounds
+from dated_roads import DatedRoads, RoadRoute, cell_roads
 from map_preset_utils import ai_grid_polyline_overlap_tolerance, polyline_has_self_overlap
 
 logger = logging.getLogger(__name__)
@@ -60,6 +62,37 @@ def _get_nyc_roads():
 # loaded once per file, and those of the map the spatial index was last built for.
 _EXTRA_ROADS_BY_FILE: dict = {}
 _ACTIVE_EXTRA_ROADS: dict = {}
+# The streets of a map with its own dated streets (preset ROAD_DATA_FILE), used instead of the main
+# street data while that map's spatial index is the current one; None for the other maps. Only the
+# streets open by about the year being played are loaded (dated_roads.DatedRoads).
+_ACTIVE_DATED_ROADS = None
+
+
+def has_dated_streets(game_map) -> bool:
+    """True for maps whose streets open over time (preset ROAD_DATA_FILE)."""
+    from map_preset_loader import get_preset_road_data_file
+    return game_map is not None and get_preset_road_data_file(game_map) is not None
+
+
+def _load_road_file(name: str) -> dict:
+    """Streets of one gzip JSON file beside this module, loaded once ({} if it cannot be read)."""
+    import os
+    if name not in _EXTRA_ROADS_BY_FILE:
+        path = os.path.join(os.path.dirname(os.path.abspath(__file__)), name)
+        loaded = {}
+        try:
+            import gzip
+            with gzip.open(path, 'rb') as f:
+                raw = f.read()
+            try:
+                import orjson
+                loaded = orjson.loads(raw)
+            except ImportError:
+                loaded = json.loads(raw)
+        except Exception as e:
+            logger.warning("Street data %s could not be loaded (%s: %s)", path, type(e).__name__, e)
+        _EXTRA_ROADS_BY_FILE[name] = loaded
+    return _EXTRA_ROADS_BY_FILE[name]
 
 
 def _extra_roads_for_map(game_map) -> dict:
@@ -71,30 +104,16 @@ def _extra_roads_for_map(game_map) -> dict:
         files = get_preset_extra_road_data_files(game_map)
     except Exception:
         return {}
-    import os
     roads = {}
     for name in files:
-        if name not in _EXTRA_ROADS_BY_FILE:
-            path = os.path.join(os.path.dirname(os.path.abspath(__file__)), name)
-            loaded = {}
-            try:
-                import gzip
-                with gzip.open(path, 'rb') as f:
-                    raw = f.read()
-                try:
-                    import orjson
-                    loaded = orjson.loads(raw)
-                except ImportError:
-                    loaded = json.loads(raw)
-            except Exception as e:
-                logger.warning("Street data %s could not be loaded (%s: %s)", path, type(e).__name__, e)
-            _EXTRA_ROADS_BY_FILE[name] = loaded
-        roads.update(_EXTRA_ROADS_BY_FILE[name])
+        roads.update(_load_road_file(name))
     return roads
 
 
 def get_all_roads() -> dict:
     """All streets of the current map: the main street data plus the preset's extra streets."""
+    if _ACTIVE_DATED_ROADS is not None:
+        return _ACTIVE_DATED_ROADS.roads
     if not _ACTIVE_EXTRA_ROADS:
         return _get_nyc_roads()
     merged = dict(_get_nyc_roads())
@@ -170,10 +189,19 @@ _CELL_SIZE = 0.02  # ~2km - balances speed vs accuracy
 _AI_ROAD_FEATURES_CACHE = WeakKeyDictionary()  # game_map -> {max_points: list[dict]}
 
 
+_BOUNDS_SIGNATURES: dict = {}   # (preset, width, height) -> signature
+
+
 def _spatial_index_bounds_signature(game_map) -> tuple:
     """Stable signature for the bbox used to filter roads into the spatial index."""
+    # (asked for with every street question: kept per map and size; a preset's bounds are fixed)
+    named = (getattr(game_map, "map_preset_name", None), getattr(game_map, "width", None),
+             getattr(game_map, "height", None))
+    signature = _BOUNDS_SIGNATURES.get(named) if named[0] else None
+    if signature is not None:
+        return signature
     b = _get_bounds(game_map, None)
-    return (
+    signature = (
         round(float(b["min_lat"]), 5),
         round(float(b["max_lat"]), 5),
         round(float(b["min_lon"]), 5),
@@ -182,16 +210,34 @@ def _spatial_index_bounds_signature(game_map) -> tuple:
         int(getattr(game_map, "height", 0) or 0),
         getattr(game_map, "map_preset_name", None) or "",
     )
+    if named[0]:
+        _BOUNDS_SIGNATURES[named] = signature
+    return signature
 
 
-def _build_road_spatial_index(game_map=None):
-    """Build spatial index for fast road lookups. One-time cost.
+def _load_dated_streets(year) -> None:
+    """On a map with dated streets, make sure those open by ``year`` are loaded."""
+    global _ROAD_INDEX, _ROAD_INDEX_SIG
+    if year is not None and _ACTIVE_DATED_ROADS is not None and _ACTIVE_DATED_ROADS.ensure_year(int(year)):
+        _ROAD_INDEX = _ROAD_INDEX_SIG = None   # (the map-wide index of all roads: made again with them)
+
+
+def road_change_years(game_map) -> list:
+    """Years in which streets open on a map with dated streets (loaded or not yet), else None."""
+    _build_road_spatial_index(game_map)
+    return _ACTIVE_DATED_ROADS.change_years if _ACTIVE_DATED_ROADS is not None else None
+
+
+def _build_road_spatial_index(game_map=None, year: int = None):
+    """Build spatial index for fast road lookups. One-time cost. ``year``: the year the roads are
+    wanted for (a map with dated streets loads them as the years pass).
     Loads pre-built index from nyc_road_spatial_index.pkl if available (~2s); else builds at runtime (~25s)."""
     global _ROAD_SPATIAL_INDEX, _BRIDGE_SPATIAL_INDEX, _SPATIAL_INDEX_BOUNDS_SIG
-    global _ROAD_GRID_POLYLINE_BOUNDS_SIG
+    global _ROAD_GRID_POLYLINE_BOUNDS_SIG, _ACTIVE_DATED_ROADS, _ACTIVE_EXTRA_ROADS
     sig = _spatial_index_bounds_signature(game_map) if game_map is not None else None
     if game_map is not None:
         if _ROAD_SPATIAL_INDEX is not None and _SPATIAL_INDEX_BOUNDS_SIG == sig:
+            _load_dated_streets(year)
             return
         # Wrong map / preset was used first (common when tests import map_preset_loader early).
         _ROAD_SPATIAL_INDEX = None
@@ -202,6 +248,19 @@ def _build_road_spatial_index(game_map=None):
         _ROAD_GRID_POLYLINE_BOUNDS_SIG = None
         _POINT_ON_ROAD_CACHE.clear()
     elif _ROAD_SPATIAL_INDEX is not None:
+        return
+    _ACTIVE_DATED_ROADS = None
+    if has_dated_streets(game_map):
+        # Never fall back to the main street data here: it has streets this map does not have yet.
+        from map_preset_loader import get_preset_road_data_file
+        import os
+        _ACTIVE_EXTRA_ROADS = {}
+        _ACTIVE_DATED_ROADS = DatedRoads(os.path.join(
+            os.path.dirname(os.path.abspath(__file__)), get_preset_road_data_file(game_map)))
+        _load_dated_streets(year if year is not None else getattr(game_map, 'start_year', None) or 1830)
+        _ROAD_SPATIAL_INDEX = _ACTIVE_DATED_ROADS.index
+        _BRIDGE_SPATIAL_INDEX = _ACTIVE_DATED_ROADS.bridge_index
+        _SPATIAL_INDEX_BOUNDS_SIG = sig
         return
     import os
     pkl_path = os.path.join(os.path.dirname(__file__), 'nyc_road_spatial_index.pkl')
@@ -316,7 +375,7 @@ def _get_roads_in_map_bounds(game_map, bounds=None):
     seen = {}
     for clat in range(cell_lat_min, cell_lat_max + 1):
         for clon in range(cell_lon_min, cell_lon_max + 1):
-            for road_name, road, _ in _ROAD_SPATIAL_INDEX.get((clat, clon), []):
+            for road_name, road, _ in cell_roads(_ROAD_SPATIAL_INDEX.get((clat, clon), [])):
                 if road_name not in seen:
                     seen[road_name] = road
     return list(seen.items())
@@ -375,7 +434,8 @@ def _prefilter_roads_for_ai_features(roads_items, game_map, bounds, population_6
     w = max(1, getattr(game_map, "width", 1))
     h = max(1, getattr(game_map, "height", 1))
     heap = []
-    for road_name, road in roads_items:
+    # The position settles ties: a dated map has several roads of one name, and roads can't be compared.
+    for position, (road_name, road) in enumerate(roads_items):
         route = road.get("route", [])
         if not _ai_road_passes_static_filters(road_name, route, road.get('bounds')):
             continue
@@ -389,26 +449,73 @@ def _prefilter_roads_for_ai_features(roads_items, game_map, bounds, population_6
         if max_cell <= 0:
             continue
         if len(heap) < limit:
-            heapq.heappush(heap, (max_cell, road_name, road))
+            heapq.heappush(heap, (max_cell, road_name, position, road))
         elif max_cell > heap[0][0]:
-            heapq.heapreplace(heap, (max_cell, road_name, road))
-    return [(name, road) for _score, name, road in sorted(heap, reverse=True)]
+            heapq.heapreplace(heap, (max_cell, road_name, position, road))
+    return [(name, road) for _score, name, _position, road in sorted(heap, reverse=True)]
 
 
-def _get_ai_road_features(game_map, bounds=None, max_points: int = 8) -> list:
+def _join_dated_streets(roads_items: list, year: int) -> list:
+    """The streets open in ``year`` of a map with dated streets, their pieces joined end to end:
+    [(name, road)]. (A street comes in one piece per opening year; the AI looks for whole ones.)"""
+    by_street: dict = {}
+    for name, road in roads_items:
+        if road['year'] <= year and road.get('street'):
+            by_street.setdefault(road['street'], []).append(road['route'])
+    joined = []
+    for street, routes in by_street.items():
+        ends: dict = {}
+        for i, route in enumerate(routes):
+            for point in (route[0], route[-1]):
+                ends.setdefault(tuple(point), []).append(i)
+        used = set()
+        for i in sorted(range(len(routes)), key=lambda k: -len(routes[k])):
+            if i in used:
+                continue
+            used.add(i)
+            chain = list(routes[i])
+            for _side in range(2):            # grow at the end, turn round, grow at the other end
+                while True:
+                    here = tuple(chain[-1])
+                    follow = next((j for j in ends[here] if j not in used), None)
+                    if follow is None:
+                        break
+                    used.add(follow)
+                    route = routes[follow]
+                    chain.extend(route[1:] if tuple(route[0]) == here else route[-2::-1])
+                chain.reverse()
+            lats, lons = [p[0] for p in chain], [p[1] for p in chain]
+            joined.append((street, {
+                'street': street, 'year': year, 'removed_year': None, 'route': chain,
+                'bounds': {'min_lat': min(lats), 'max_lat': max(lats), 'min_lon': min(lons), 'max_lon': max(lons)},
+            }))
+    return joined
+
+
+def _get_ai_road_features(game_map, bounds=None, max_points: int = 8, current_year: int = None) -> list:
     """Precompute and cache per-road features used by get_road_segment_points_for_ai.
 
     This avoids repeated lat/lon->grid conversion and population scans across many AI calls.
     Returns a list of feature dicts, pre-sorted by population priority (highest first).
     """
     mp_key = int(max_points or 8)
+    dated = has_dated_streets(game_map)
+    if dated:
+        # Only streets open this year may take one of the limited places in the list, so it is
+        # made again whenever a street opens (one list is kept per ``max_points``).
+        if current_year is None:
+            current_year = getattr(game_map, 'start_year', None) or 1830
+        epoch = road_network_epoch(current_year, game_map)
+        old = _AI_ROAD_FEATURES_CACHE.get(game_map)
+        if old is not None and old.get('epoch') != epoch:
+            _AI_ROAD_FEATURES_CACHE.pop(game_map, None)
     sub = _AI_ROAD_FEATURES_CACHE.get(game_map)
     if sub is not None:
         cached = sub.get(mp_key)
         if cached is not None:
             return cached
 
-    _build_road_spatial_index(game_map)
+    _build_road_spatial_index(game_map, current_year)
     b = _get_bounds(game_map, bounds)
     w = max(1, getattr(game_map, "width", 1))
     h = max(1, getattr(game_map, "height", 1))
@@ -416,6 +523,8 @@ def _get_ai_road_features(game_map, bounds=None, max_points: int = 8) -> list:
     population_6x6 = _build_population_4x4_grid(game_map)
 
     roads_items = _get_roads_in_map_bounds(game_map, b)
+    if dated:
+        roads_items = _join_dated_streets(roads_items, int(current_year))
     if len(roads_items) > _MAX_ROADS_FOR_FEATURE_BUILD:
         roads_items = _prefilter_roads_for_ai_features(
             roads_items, game_map, b, population_6x6, _MAX_ROADS_FOR_FEATURE_BUILD,
@@ -503,7 +612,7 @@ def _get_ai_road_features(game_map, bounds=None, max_points: int = 8) -> list:
     # Pre-sort by population priority so selection can early-exit without sorting repeatedly.
     feats.sort(key=lambda f: (f["max_pop_cell"], f["pop1"] + f["pop2"], f["length"]), reverse=True)
     if sub is None:
-        sub = {}
+        sub = {'epoch': epoch} if dated else {}
         _AI_ROAD_FEATURES_CACHE[game_map] = sub
     sub[mp_key] = feats
     return feats
@@ -622,7 +731,7 @@ _MAX_DETERMINISTIC_FIRST_LINE_ROAD_SCAN = 72
 
 def count_available_line_corridors(game_map, current_year: int, bounds=None) -> dict:
     """Count OSM street corridors available for AI line building at ``current_year``."""
-    _build_road_spatial_index(game_map)
+    _build_road_spatial_index(game_map, current_year)
     roads_items = _get_roads_in_map_bounds(game_map, _get_bounds(game_map, bounds))
     buildable = 0
     named: set = set()
@@ -765,7 +874,7 @@ def get_road_extension_points_from_end(game_map, base_pt: tuple, other_end_pt: t
     exclude_road_names: optional set/frozenset of OSM road names to skip (e.g. when chaining onto another street).
     _chain_depth: internal; one follow-up hop onto a different street when budget remains.
     Returns list of (x,y) starting with base_pt, then points along road; empty if no road found."""
-    _build_road_spatial_index(game_map)
+    _build_road_spatial_index(game_map, current_year)
     excluded = frozenset(exclude_road_names or ())
     bx, by = float(base_pt[0]), float(base_pt[1])
     ox, oy = float(other_end_pt[0]), float(other_end_pt[1])
@@ -892,12 +1001,12 @@ def _grid_polylines_for_named_street(
     target = (street_name or "").strip().casefold()
     if not target:
         return []
-    _build_road_spatial_index(game_map)
+    _build_road_spatial_index(game_map, current_year)
     polylines = []
     seen_roads = set()
-    for cell_roads in _ROAD_SPATIAL_INDEX.values():
-        for road_name, road, _ in cell_roads:
-            if (road_name or "").strip().casefold() != target:
+    for cell_entries in _ROAD_SPATIAL_INDEX.values():
+        for road_name, road, _ in cell_roads(cell_entries):
+            if (road.get("street") or road_name or "").strip().casefold() != target:
                 continue
             road_id = id(road)
             if road_id in seen_roads:
@@ -976,14 +1085,22 @@ class _SegmentIndex:
         self.empty = not usable
         if self.empty:
             return
-        parts = [_polyline_arrays(poly) for poly in usable]
-        counts = np.array([len(part[1]) for part in parts])
-        starts = np.concatenate([part[1] for part in parts])
-        deltas = np.concatenate([part[2] for part in parts])
-        len_sq = np.concatenate([part[3] for part in parts])
-        cumulative = np.concatenate([part[4] for part in parts])
-        seg_len = np.concatenate([part[5] for part in parts])
-        owner = np.repeat(np.arange(len(parts), dtype=np.int32), counts)
+        # (all polylines at once: the same figures as _polyline_arrays gives for each)
+        sizes = np.array([len(poly) for poly in usable])
+        flat = chain.from_iterable((p[0], p[1]) for poly in usable for p in poly)
+        points = np.fromiter(flat, dtype=np.float64, count=2 * int(sizes.sum())).reshape(-1, 2)
+        ends = np.cumsum(sizes)
+        is_start = np.ones(len(points), dtype=bool)
+        is_start[ends - 1] = False
+        first = np.flatnonzero(is_start)
+        counts = sizes - 1
+        starts = points[first]
+        deltas = points[first + 1] - starts
+        len_sq = (deltas ** 2).sum(axis=1)
+        seg_len = np.sqrt(len_sq)
+        along = np.concatenate(([0.0], np.cumsum(seg_len)))[:-1]
+        cumulative = along - np.repeat(along[np.cumsum(counts) - counts], counts)
+        owner = np.repeat(np.arange(len(usable), dtype=np.int32), counts)
         pieces = np.maximum(1, np.ceil(seg_len / _INDEX_PIECE_GRID)).astype(np.int64)
         if (pieces > 1).any():
             seg = np.repeat(np.arange(len(seg_len)), pieces)
@@ -1115,7 +1232,7 @@ def _map_road_index(game_map, bounds, sig):
     polys, seen = [], set()
     for spatial in (_ROAD_SPATIAL_INDEX, _BRIDGE_SPATIAL_INDEX):
         for entries in (spatial or {}).values():
-            for _name, road, _seg in entries:
+            for _name, road, _seg in cell_roads(entries):
                 if id(road) in seen:
                     continue
                 seen.add(id(road))
@@ -1265,6 +1382,7 @@ def _road_grid_polyline(road, game_map, bounds) -> list:
         return cached
     route = road.get("route", []) or []
     b = _get_bounds(game_map, bounds)
+    whole = route.array() if isinstance(route, RoadRoute) else None
     d_lon = b['max_lon'] - b['min_lon']
     d_lat = b['max_lat'] - b['min_lat']
     if d_lon == 0 or d_lat == 0:
@@ -1273,7 +1391,10 @@ def _road_grid_polyline(road, game_map, bounds) -> list:
         sx = max(1, game_map.width) / d_lon
         sy = max(1, game_map.height) / d_lat
         min_lon, min_lat = b['min_lon'], b['min_lat']
-        pts = [((r[1] - min_lon) * sx, (r[0] - min_lat) * sy) for r in route]
+        if whole is not None:
+            pts = list(zip(((whole[:, 1] - min_lon) * sx).tolist(), ((whole[:, 0] - min_lat) * sy).tolist()))
+        else:
+            pts = [((r[1] - min_lon) * sx, (r[0] - min_lat) * sy) for r in route]
     _ROAD_GRID_POLYLINE_BY_ID[rid] = pts
     return pts
 
@@ -1284,7 +1405,7 @@ def _collect_road_grid_polylines_for_cells(
     """Road (and optional bridge) centerline polylines in grid units for spatial cells."""
     if not cells:
         return []
-    _build_road_spatial_index(game_map)
+    _build_road_spatial_index(game_map, current_year)
     bounds = _get_bounds(game_map, bounds)
     sig = _spatial_index_bounds_signature(game_map) if game_map is not None else None
     cache_key = (sig, road_network_epoch(current_year, game_map), bool(include_bridges), frozenset(cells))
@@ -1311,10 +1432,10 @@ def _collect_road_grid_polylines_for_cells(
             polylines.append(pts)
 
     for cell in cells:
-        for _road_name, road, _ in _ROAD_SPATIAL_INDEX.get(cell, []):
+        for _road_name, road, _ in cell_roads(_ROAD_SPATIAL_INDEX.get(cell, [])):
             _add_road(road)
         if include_bridges:
-            for _road_name, road, _ in _BRIDGE_SPATIAL_INDEX.get(cell, []):
+            for _road_name, road, _ in cell_roads(_BRIDGE_SPATIAL_INDEX.get(cell, [])):
                 _add_road(road)
     _POLYLINES_FOR_CELLS_CACHE[cache_key] = polylines
     _register_road_list(polylines, game_map, bounds, sig)
@@ -1601,7 +1722,7 @@ def get_nearest_road_name_for_point(game_map, x: float, y: float, current_year: 
     The first ``max_segments`` segments of usable roads in the cells around the point are measured
     at once (numpy); when there were more to look at, the nearest of those is returned as found."""
     import numpy as np
-    _build_road_spatial_index(game_map)
+    _build_road_spatial_index(game_map, current_year)
     bx, by = float(x), float(y)
     lat, lon = _grid_to_latlon(bx, by, game_map, bounds)
     cell = (int(lat / _CELL_SIZE), int(lon / _CELL_SIZE))
@@ -1629,7 +1750,7 @@ def get_nearest_road_name_for_point(game_map, x: float, y: float, current_year: 
             if take <= 0:
                 continue
             pieces.append((pts[:take], pts[1:take + 1]))
-            names.extend([road_name or ""] * take)
+            names.extend([road.get("street") or road_name or ""] * take)
             counted += take
         if stopped_early:
             break
@@ -1662,7 +1783,7 @@ def _get_nearest_road_name_for_point_loop(game_map, x: float, y: float, current_
                                           tolerance_grid: float = 10.0, max_segments: int = 80,
                                           max_distance_grid: float = None) -> str:
     """get_nearest_road_name_for_point one segment at a time (kept to check the numpy version)."""
-    _build_road_spatial_index(game_map)
+    _build_road_spatial_index(game_map, current_year)
     bx, by = float(x), float(y)
     lat, lon = _grid_to_latlon(bx, by, game_map, bounds)
     cell = (int(lat / _CELL_SIZE), int(lon / _CELL_SIZE))
@@ -2058,7 +2179,7 @@ def get_road_segment_points_for_ai(game_map, current_year: int, max_points: int 
     min_length_grid: if set, skip roads shorter than this (e.g. 0.5 for 500m when 1 unit≈1km).
     max_length_grid: if set, skip roads longer than this (e.g. 3.0 for first line to avoid overly long routes).
     min_endpoint_population: if set, skip roads where either endpoint has population below this (prioritizes high-pop areas)."""
-    _build_road_spatial_index(game_map)
+    _build_road_spatial_index(game_map, current_year)
     w = max(1, game_map.width)
     h = max(1, game_map.height)
     segments = _get_existing_line_segments(game_map, existing_line_routes)
@@ -2104,7 +2225,8 @@ def get_road_segment_points_for_ai(game_map, current_year: int, max_points: int 
         and not existing_line_routes
         and has_preset_population
     )
-    road_feats = _get_ai_road_features(game_map, bounds=bounds, max_points=max_points)
+    road_feats = _get_ai_road_features(game_map, bounds=bounds, max_points=max_points,
+                                       current_year=current_year)
 
     # When min_endpoint_population is 0 (turn 1 fallback) or multi_ai_turn, consider more roads so every AI can qualify
     is_fallback_pop = (
@@ -2383,7 +2505,7 @@ def _polyline_arrays(poly: list):
     cumulative = np.concatenate(([0.0], np.cumsum(seg_len)[:-1]))
     bbox = (pts[:, 0].min(), pts[:, 1].min(), pts[:, 0].max(), pts[:, 1].max())
     entry = (poly, starts, deltas, len_sq, cumulative, seg_len, bbox)
-    if len(_POLYLINE_ARRAYS) > 200000:
+    if len(_POLYLINE_ARRAYS) > 20000:
         _POLYLINE_ARRAYS.clear()
     _POLYLINE_ARRAYS[id(poly)] = entry
     return entry
@@ -2497,7 +2619,9 @@ def road_network_epoch(current_year, game_map=None):
     checks keyed by it stay valid from year to year while no road changes."""
     import bisect
     global _ROAD_CHANGE_YEARS, _ROAD_CHANGE_YEARS_SIG
-    _build_road_spatial_index(game_map)
+    _build_road_spatial_index(game_map)   # (dated streets: their years are known without loading them)
+    if _ACTIVE_DATED_ROADS is not None:
+        return ("roads", bisect.bisect_right(_ACTIVE_DATED_ROADS.change_years, float(current_year)))
     sig = _SPATIAL_INDEX_BOUNDS_SIG
     if _ROAD_CHANGE_YEARS is None or _ROAD_CHANGE_YEARS_SIG != sig:
         years = set()
@@ -2525,7 +2649,7 @@ def is_point_on_road_at_year(x: float, y: float, current_year: int, game_map, bo
     cached = _POINT_ON_ROAD_CACHE.get(cache_key)
     if cached is not None:
         return cached
-    _build_road_spatial_index(game_map)
+    _build_road_spatial_index(game_map, current_year)
     px, py = float(x), float(y)
     bounds = _get_bounds(game_map, bounds)
     cy = int(current_year)
@@ -2554,7 +2678,7 @@ def get_bridge_polyline_between_shores(
     shore_tolerance_grid: float = 0.35,
 ) -> list:
     """Return grid points along a historic bridge/tunnel between two shore points, or []."""
-    _build_road_spatial_index(game_map)
+    _build_road_spatial_index(game_map, current_year)
     ax, ay = float(shore_a[0]), float(shore_a[1])
     bx, by = float(shore_b[0]), float(shore_b[1])
     lat_a, lon_a = _grid_to_latlon(ax, ay, game_map, bounds)
@@ -2582,7 +2706,7 @@ def get_bridge_polyline_between_shores(
         return pts
 
     for cell in cells:
-        for road_name, road, _seg_idx in _BRIDGE_SPATIAL_INDEX.get(cell, []):
+        for road_name, road, _seg_idx in cell_roads(_BRIDGE_SPATIAL_INDEX.get(cell, [])):
             if road_name in seen_roads:
                 continue
             seen_roads.add(road_name)
@@ -2628,7 +2752,7 @@ def get_bridge_polyline_between_shores(
 def is_point_on_bridge_at_year(x: float, y: float, current_year: int, game_map, bounds=None) -> bool:
     """Check if grid point (x, y) is on a bridge that exists at current_year in NYC.
     Uses spatial index for fast lookup."""
-    _build_road_spatial_index(game_map)
+    _build_road_spatial_index(game_map, current_year)
     lat, lon = _grid_to_latlon(x, y, game_map, bounds)
     tolerance = 0.00015
     cell = (int(lat / _CELL_SIZE), int(lon / _CELL_SIZE))

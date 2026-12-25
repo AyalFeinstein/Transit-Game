@@ -36,7 +36,7 @@ MAX_BRIDGE_SPAN_M = 3000.0      # a bridge or tunnel segment this long can still
 BRIDGE_CROSSING_MATCH_M = 600.0  # a long bridge segment must lie this close to an open crossing
 _BRIDGE_NAME_RE = re.compile(r'(?:^|[_\s])(?:bridge|tunnel)(?:[_\s]|$)', re.IGNORECASE)
 _SEG_HASH_M = 30.0
-_GRAPH_CACHE_MAX = 6
+_GRAPH_CACHE_MAX = 3
 _GRAPH_CACHE: "OrderedDict[tuple, StreetGraph]" = OrderedDict()
 
 
@@ -60,7 +60,7 @@ class _NoRoads:
                 b['min_lon'] + (x / w) * (b['max_lon'] - b['min_lon']))
 
     @staticmethod
-    def _build_road_spatial_index(game_map):
+    def _build_road_spatial_index(game_map, year=None):
         return None
 
     @staticmethod
@@ -92,6 +92,8 @@ class StreetGraph:
     def __init__(self, mx: float, my: float):
         self.mx = mx
         self.my = my
+        self.year = None        # (dated streets) the year its streets are those of
+        self.index = None       # the spatial index they came from
         self.nodes: list[tuple[float, float]] = []
         self.adj: list[list[tuple[int, float]]] = []
         self._node_ids: dict[tuple[int, int], int] = {}
@@ -351,10 +353,11 @@ class StreetGraph:
 
     def shortest_paths(
         self, source: int, target: int | None = None, max_dist: float | None = None,
-        blocked: set | None = None,
+        blocked: set | None = None, costly: set | None = None,
     ) -> tuple[dict, dict]:
         """Shortest distances from source. Stops early when target is settled or max_dist is
-        exceeded. Vertices in ``blocked`` are never entered.
+        exceeded. Vertices in ``blocked`` are never entered; streets between two vertices in ``costly``
+        count AVOID_LINE_COST times their length.
 
         With a target this is A*: every edge costs at least its straight-line length (grid
         distance plus non-negative penalties), so the straight line to the target never
@@ -366,34 +369,33 @@ class StreetGraph:
         done = set()
         adj = self.adj
         nodes = self.nodes
+        push, hypot, far = heapq.heappush, math.hypot, float('inf')
+        known = dist.get
         if target is not None:
             tx, ty = nodes[target]
-            hypot = math.hypot
-
-            def h(n):
-                x, y = nodes[n]
-                return hypot(x - tx, y - ty)
-        else:
-            def h(_n):
-                return 0.0
-        heap = [(h(source), 0.0, source)]
+        heap = [(0.0, 0.0, source)]
         while heap:
             _f, d, u = heapq.heappop(heap)
-            if u in done or d > dist.get(u, float('inf')):
+            if u in done:
                 continue
             done.add(u)
             if u == target:
                 break
             if max_dist is not None and d > max_dist:
                 continue
+            dear = bool(costly) and u in costly
             for v, w in adj[u]:
-                if blocked is not None and v in blocked:
-                    continue
-                nd = d + w
-                if nd < dist.get(v, float('inf')):
+                nd = d + (w * AVOID_LINE_COST if dear and v in costly else w)
+                if nd < known(v, far):
+                    if blocked is not None and v in blocked:
+                        continue
                     dist[v] = nd
                     prev[v] = u
-                    heapq.heappush(heap, (nd + h(v), nd, v))
+                    if target is None:
+                        push(heap, (nd, nd, v))
+                    else:
+                        x, y = nodes[v]
+                        push(heap, (nd + hypot(x - tx, y - ty), nd, v))
         return dist, prev
 
     def path_to(self, prev: dict, node: int) -> list[int]:
@@ -418,14 +420,16 @@ def _cell_range_for_points(points, game_map, bounds, margin_cells: int = 1) -> t
     )
 
 
-_YEAR_THRESHOLDS: dict = {}   # road-data module name -> sorted years in which roads open/close
+_YEAR_THRESHOLDS: dict = {}   # (road-data module name, map signature) -> sorted years in which roads open/close
 _MAX_GRAPH_NODES = 700_000   # past this the graph is dropped and rebuilt on demand (memory cap)
 
 
-def _road_year_bucket(ru, year: int) -> int:
+def _road_year_bucket(ru, year: int, sig=None) -> int:
     """Index of the road-data era for a year: the graph only changes when a road opens/closes."""
-    name = getattr(ru, '__name__', '')
+    name = (getattr(ru, '__name__', ''), sig)   # (maps can share the module but not the streets)
     thresholds = _YEAR_THRESHOLDS.get(name)
+    if thresholds is None and getattr(ru, '_ACTIVE_DATED_ROADS', None) is not None:
+        thresholds = _YEAR_THRESHOLDS[name] = list(ru._ACTIVE_DATED_ROADS.change_years)
     if thresholds is None:
         marks = set()
         for road in (ru.get_all_roads() or {}).values():
@@ -490,10 +494,11 @@ def get_street_graph(game_map, points, current_year: int, bounds=None, margin_ce
     """Street graph covering the given grid points. None when no road data is loaded.
 
     One graph per map and road era is kept and grown as new areas are requested, so
-    repeated AI route queries reuse the work done for earlier ones.
+    repeated AI route queries reuse the work done for earlier ones. On a map with dated streets,
+    which only ever open, the one graph also grows from year to year.
     """
     ru = _road_utils(game_map)
-    ru._build_road_spatial_index(game_map)
+    ru._build_road_spatial_index(game_map, int(current_year))
     index = ru._ROAD_SPATIAL_INDEX
     if not index:
         return None
@@ -502,14 +507,21 @@ def get_street_graph(game_map, points, current_year: int, bounds=None, margin_ce
     sig = ru._spatial_index_bounds_signature(game_map)
     year = int(current_year)
     crossings = _open_land_crossings(game_map, year)
-    key = (sig, _road_year_bucket(ru, year), len(crossings))
+    dated = getattr(ru, '_ACTIVE_DATED_ROADS', None) is not None
+    era = _road_year_bucket(ru, year, sig)
+    key = (sig, 'dated' if dated else era, len(crossings))
     graph = _GRAPH_CACHE.get(key)
-    if graph is not None and len(graph.nodes) > _MAX_GRAPH_NODES:
+    if graph is not None and (len(graph.nodes) > _MAX_GRAPH_NODES or (
+            dated and (year < graph.year or graph.index is not index))):
         graph = None
     if graph is None:
         _GRAPH_CACHE.pop(key, None)
         mx, my = grid_metric_scale(game_map, b)
         graph = StreetGraph(mx, my)
+        graph.year, graph.index = year, index
+        if dated:       # (an earlier graph of this map, from before a bridge opened)
+            for old in [k for k in _GRAPH_CACHE if k[0] == sig]:
+                del _GRAPH_CACHE[old]
         _GRAPH_CACHE[key] = graph
         while len(_GRAPH_CACHE) > _GRAPH_CACHE_MAX:
             _GRAPH_CACHE.popitem(last=False)
@@ -521,10 +533,43 @@ def get_street_graph(game_map, points, current_year: int, bounds=None, margin_ce
         for clon in range(lon0, lon1 + 1)
         if (clat, clon) not in graph.loaded_cells
     ]
-    if not missing:
+    opened_since = graph.year if dated and _road_year_bucket(ru, graph.year, sig) != era else None
+    if dated:
+        graph.year = year
+    if not missing and opened_since is None:
         return graph
     seen = graph.loaded_segments
     polys: dict = {}
+
+    def add_segment(name, road, i):
+        poly = polys.get(id(road))
+        if poly is None:
+            poly = polys[id(road)] = ru._road_grid_polyline(road, game_map, b)
+        if i + 1 >= len(poly):
+            return
+        (x1, y1), (x2, y2) = poly[i], poly[i + 1]
+        pair = graph.add_street_segment(x1, y1, x2, y2)
+        if (pair is None and graph._dist_m(x1, y1, x2, y2) > MAX_STREET_SEGMENT_M
+                and _is_open_bridge_span(graph, name, x1, y1, x2, y2, crossings)):
+            pair = graph.add_bridge_span(x1, y1, x2, y2)
+        if pair is not None:
+            graph._seg_pairs[(id(road), i)] = pair
+
+    if opened_since is not None:
+        # Streets that opened since the graph was last used, in the areas it has.
+        for cell in graph.loaded_cells:
+            for name, road, (first, end) in getattr(index.get(cell), 'runs', ()):
+                if opened_since < road['year'] <= year:
+                    for i in range(first, end):
+                        if (id(road), i) not in seen:
+                            seen.add((id(road), i))
+                            add_segment(name, road, i)
+        # Older streets the new ones meet or cross get their junctions.
+        near = set()
+        for nid in graph._new_nodes:
+            near.update(graph._segments_near(*graph.nodes[nid], MAX_CONNECTOR_M))
+        near.difference_update(graph._new_pairs)
+        graph._recheck_pairs.extend(near)
     for cell in missing:
         graph.loaded_cells.add(cell)
         for name, road, i in index.get(cell, ()):
@@ -534,24 +579,13 @@ def get_street_graph(game_map, points, current_year: int, bounds=None, margin_ce
                 if pair is not None:
                     graph._recheck_pairs.append(pair)
                 continue
-            seen.add(seg_key)
             if road.get('year', 1800) > year:
                 continue
+            seen.add(seg_key)
             removed = road.get('removed_year')
             if removed is not None and removed <= year:
                 continue
-            poly = polys.get(id(road))
-            if poly is None:
-                poly = polys[id(road)] = ru._road_grid_polyline(road, game_map, b)
-            if i + 1 >= len(poly):
-                continue
-            (x1, y1), (x2, y2) = poly[i], poly[i + 1]
-            pair = graph.add_street_segment(x1, y1, x2, y2)
-            if (pair is None and graph._dist_m(x1, y1, x2, y2) > MAX_STREET_SEGMENT_M
-                    and _is_open_bridge_span(graph, name, x1, y1, x2, y2, crossings)):
-                pair = graph.add_bridge_span(x1, y1, x2, y2)
-            if pair is not None:
-                graph._seg_pairs[seg_key] = pair
+            add_segment(name, road, i)
     graph.finalize()
     return graph
 
@@ -660,6 +694,7 @@ def find_ai_street_route(
     allow_water_crossing: bool = True,
     avoid_route: list | None = None,
     start_snap_grid: float | None = None,
+    avoid_lines: list | None = None,
 ) -> list[tuple[float, float]]:
     """Grid polyline from A to B along streets ([] when no compliant route exists).
 
@@ -667,6 +702,7 @@ def find_ai_street_route(
     ``avoid_route``: an existing line being extended from A. Street vertices within
     AVOID_LINE_M of it are not used (except right at A), so the extension leaves the line
     instead of running back along it.
+    ``avoid_lines``: routes of other lines whose streets a new line keeps off (it may cross them).
 
     Endpoints are snapped to the nearest street vertex.  When the two ends are on
     different land masses, one straight water chord between shore streets is allowed.
@@ -692,10 +728,11 @@ def find_ai_street_route(
     gx0, gy0 = graph.nodes[goal]
     limit = MAX_DETOUR * math.hypot(gx0 - sx0, gy0 - sy0) + 0.5
     blocked = _vertices_near_route(graph, avoid_route, keep_near=(ax, ay)) if avoid_route else None
+    along_lines = _vertices_along_lines(graph, avoid_lines) if avoid_lines else None
     if blocked:
         blocked.discard(start)
         blocked.discard(goal)
-    dist_s, prev_s = graph.shortest_paths(start, goal, max_dist=limit, blocked=blocked)
+    dist_s, prev_s = graph.shortest_paths(start, goal, max_dist=limit, blocked=blocked, costly=along_lines)
     water_edges: set[int] = set()
     if goal in dist_s and dist_s[goal] <= limit:
         node_path = graph.path_to(prev_s, goal)
@@ -879,6 +916,7 @@ def snap_point_and_route(game_map, point, prev=None, prev_snapped: bool = False,
     return q, path, True
 
 
+AVOID_LINE_COST = 4.0   # streets another line runs along, for a route that should keep off them
 AVOID_LINE_M = 25.0
 AVOID_LINE_KEEP_M = 40.0
 
@@ -898,6 +936,34 @@ def _vertices_near_route(graph: StreetGraph, route: list, keep_near=None) -> set
     if keep_near is not None and out:
         kx, ky = keep_near
         out = {nid for nid in out if graph._dist_m(kx, ky, *graph.nodes[nid]) > AVOID_LINE_KEEP_M}
+    return out
+
+
+def _vertices_along_lines(graph: StreetGraph, lines: list) -> set:
+    """Street vertices within AVOID_LINE_M of any of the lines' routes (each line's are kept)."""
+    cache = graph.__dict__.setdefault('_along_lines', {})
+    count = len(graph.nodes)
+    if cache.get('count') != count:   # (the graph has grown)
+        cache.clear()
+        cache['count'] = count
+        cache['xy'] = np.array(graph.nodes, dtype=np.float64).reshape(-1, 2) * (graph.mx, graph.my)
+    xy = cache['xy']
+    out: set = set()
+    for route in lines:
+        key = tuple((round(float(p[0]), 4), round(float(p[1]), 4)) for p in route or [])
+        if key not in cache:
+            pts = np.array(key, dtype=np.float64).reshape(-1, 2) * (graph.mx, graph.my)
+            found: set = set()
+            for a, b in zip(pts, pts[1:]):
+                box = ((xy >= np.minimum(a, b) - AVOID_LINE_M) & (xy <= np.maximum(a, b) + AVOID_LINE_M)).all(axis=1)
+                ids = np.flatnonzero(box)
+                if ids.size:
+                    d = b - a
+                    t = np.clip(((xy[ids] - a) @ d) / max(1e-9, float(d @ d)), 0.0, 1.0)
+                    away = np.hypot(*(xy[ids] - (a + t[:, None] * d)).T)
+                    found.update(ids[away <= AVOID_LINE_M].tolist())
+            cache[key] = found
+        out |= cache[key]
     return out
 
 

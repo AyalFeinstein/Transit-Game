@@ -122,12 +122,13 @@ class Government:
         self._tiebreaker = random.choices(options, weights=weights, k=1)[0] if options else None
 
     def _randomize_seats_with_retention(self, retention: dict, eliminated_player_ids: set = None,
-                                        seat_weights: dict = None) -> None:
+                                        seat_weights: dict = None, served: list = None) -> None:
         """Re-randomize seats. Good players keep favorable seats. Bad players (low retention):
         favorable seats change more, unfavorable seats (favoring others) stay more.
         Eliminated players are never assigned favorable seats.
         seat_weights: {player_id: weight} for who a changing seat goes to (default 1.0 each;
-        a company that is winning gets less than 1)."""
+        a company that is winning gets less than 1).
+        served: for each seat, the companies that serve its district (not for the leader)."""
         eliminated = eliminated_player_ids or set()
         options = [p for p in range(self._num_players) if p not in eliminated] + [None]
         if not options:
@@ -140,24 +141,31 @@ class Government:
         if sum(weights) <= 0:
             weights = [1.0] * len(options)
 
-        def pick():
-            return random.choices(options, weights=weights, k=1)[0]
+        from game_presets import DISTRICT_SERVICE_RETENTION_BONUS, DISTRICT_SERVICE_SEAT_WEIGHT_BONUS
+
+        def pick(serving=()):
+            leaning = [w * (1.0 + DISTRICT_SERVICE_SEAT_WEIGHT_BONUS) if p in serving else w
+                       for p, w in zip(options, weights)]
+            return random.choices(options, weights=leaning, k=1)[0]
         companies = {p: r for p, r in retention.items() if p is not None}
         bad_players = {p for p, r in companies.items() if r < 0.5 and p not in eliminated}
         badness = max(0.0, 0.5 - min(companies.values())) if companies else 0.0
         for i in range(self.NUM_SEATS):
             current = self._seats[i]
+            serving = served[i] if served and i < len(served) else ()
             if current in eliminated or current == UNAFFILIATED_SEAT:
-                self._seats[i] = pick()
+                self._seats[i] = pick(serving)
                 self._seat_elected_year[i] = self._current_year
                 continue
             keep_chance = retention.get(current, 0.0)
             if badness > 0 and current is not None and current not in bad_players:
                 keep_chance = min(1.0, keep_chance + badness)
+            if current is not None and current in serving:
+                keep_chance = min(1.0, keep_chance + DISTRICT_SERVICE_RETENTION_BONUS)
             if keep_chance > 0 and random.random() < keep_chance:
                 self._seat_elected_year[i] = self._seat_elected_year[i] or self._current_year
                 continue
-            self._seats[i] = pick()
+            self._seats[i] = pick(serving)
             self._seat_elected_year[i] = self._current_year  # New holder
         current_tb = self._tiebreaker
         if current_tb in eliminated or current_tb == UNAFFILIATED_SEAT:
@@ -174,11 +182,12 @@ class Government:
                 self._tiebreaker_elected_year = self._current_year
 
     def hold_election(self, current_year: int, player_retention_bonuses: dict = None, eliminated_player_ids: set = None,
-                      seat_weights: dict = None) -> bool:
+                      seat_weights: dict = None, served: list = None) -> bool:
         """Hold election if due (every 6 years). Returns True if election was held.
         First election (1832) reveals seats; subsequent elections re-randomize.
         player_retention_bonuses: dict[player_id, float] 0-1; higher = less likely to change.
-        eliminated_player_ids: players who are eliminated - never assigned favorable seats."""
+        eliminated_player_ids: players who are eliminated - never assigned favorable seats.
+        served: for each seat, the companies that serve its district."""
         self._current_year = current_year
         eliminated = eliminated_player_ids or set()
         if not self._has_held_election:
@@ -206,7 +215,7 @@ class Government:
             self._lobbied_hidden.clear()  # Reveal all lobby results before re-election
             # Seats nobody won by lobbying are re-elected by each company's chances; the lobbied
             # ones then go to whoever won them.
-            self._randomize_seats_with_retention(player_retention_bonuses or {}, eliminated, seat_weights)
+            self._randomize_seats_with_retention(player_retention_bonuses or {}, eliminated, seat_weights, served)
             self._apply_lobbied_seats(eliminated)
             self._election_year = current_year
             return True
@@ -399,20 +408,20 @@ class Government:
             next_elec += self.ELECTION_INTERVAL
         return next_elec
 
-    def pick_seat_to_lobby(self, player_id: int):
+    def pick_seat_to_lobby(self, player_id: int, served: list = None):
         """A seat not yet favorable to ``player_id`` for an any-seat lobby: an unaffiliated seat
         (easier to win), else an anti-transit party seat, else one held by another company.
-        None if all are already favorable."""
+        None if all are already favorable. Among those, one whose district the company serves
+        (``served``: for each seat, the companies that do) when there is one."""
         def coming_to(i):
             return self._lobbied_seat_owner(i, self._seats[i])   # who holds it after the election
         open_seats = [i for i in range(len(self._seats)) if coming_to(i) != player_id]
-        unaffiliated = [i for i in open_seats if self._seats[i] == UNAFFILIATED_SEAT]
-        if unaffiliated:
-            return random.choice(unaffiliated)
-        party = [i for i in open_seats if self._seats[i] is None]
-        if party:
-            return random.choice(party)
-        return random.choice(open_seats) if open_seats else None
+        for group in ([i for i in open_seats if self._seats[i] == UNAFFILIATED_SEAT],
+                      [i for i in open_seats if self._seats[i] is None], open_seats):
+            if group:
+                own = [i for i in group if served and i < len(served) and player_id in served[i]]
+                return random.choice(own or group)
+        return None
 
     def lobby_flip_seat(self, player_id: int) -> tuple[bool, int | None, int | None]:
         """Win one seat not yet coming to the company by lobbying (pick_seat_to_lobby). Returns

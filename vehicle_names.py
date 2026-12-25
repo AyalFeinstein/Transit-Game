@@ -1,31 +1,36 @@
-"""Old vehicle names and the real model names that replaced them.
+"""Old vehicle names and the names in vehicle_presets.py that replaced them.
 
-Vehicles were renamed to real models (builder and model where there is one). Saved games and
-older rulesets still hold the old names: vehicle.Vehicle renames a vehicle as it is loaded, and
+Saved games and older rulesets still hold the old names: vehicle.Vehicle renames a vehicle as it is loaded, and
 lookups by name go through canonical_vehicle_name so either name finds the vehicle.
 """
 
 VEHICLE_NAME_ALIASES = {
     # Steam locomotives
-    "Rocket Coal": "Stephenson's Rocket",
-    "2-2-2 Coal": "Stephenson 2-2-2 Patentee",
-    "2-2-2 Wood": "Norris 4-2-0 Lafayette",
-    "0-6-0 Tank Coal": "Baldwin 0-6-0 Switcher",
-    "4-4-0 American Standered Coal": "Baldwin 4-4-0 American",
-    "4-4-0 American Standered Wood": "Rogers 4-4-0 American",
-    "PRR G5": "PRR G5s",
+    "Stephenson's Rocket": "Rocket Coal",
+    "Stephenson 2-2-2 Patentee": "2-2-2 Coal",
+    "Norris 4-2-0 Lafayette": "2-2-2 Wood",
+    "0-6-0 Tank Coal": "0-6-0",
+    "Baldwin 0-6-0 Switcher": "0-6-0",
+    "4-4-0 American Standered Coal": "4-4-0 American Coal",
+    "Baldwin 4-4-0 American": "4-4-0 American Coal",
+    "4-4-0 American Standered Wood": "4-4-0 American Wood",
+    "Rogers 4-4-0 American": "4-4-0 American Wood",
+    "PRR G5s": "PRR G5",
     # Diesel locomotives and railcars
     "GM Boxcab Switcher": "ALCO-GE-IR Boxcab",
     "EMD F-40PH": "EMD F40PH",
     "Siemens Charger": "Siemens Charger SC-44",
     "Diesel Railcar": "EMC Doodlebug",
     "Pioneer Zephyr": "Budd Pioneer Zephyr",
-    "Pioneer Zephyr Additional Car": "Budd Zephyr Coach-Observation Car",
+    "Pioneer Zephyr Additional Car": "Budd Zephyr Coach",
+    "Budd Zephyr Coach-Observation Car": "Budd Zephyr Coach",
     "Diesel Multiple Unit": "Budd RDC-1",
     "Diesel Multiple Unit additional car": "Budd RDC-9",
     # Streetcars and light rail
-    "PCC Streetcar": "St. Louis Car PCC Streetcar",
-    "Birney Safety Streetcar": "Brill Birney Safety Car",
+    "St. Louis Car PCC Streetcar": "PCC Streetcar",
+    "Birney Safety Streetcar": "Brill Basic Trolley",
+    "Brill Birney Safety Car": "Brill Basic Trolley",
+    "Brill Trolley": "Brill Basic Trolley",
     "Seimans SD LRV": "Siemens-Duewag U2",
     # Subway cars (power car, then the cars it is bought with)
     "Gate Stock Subway Car": "Jackson & Sharp Gate Car",
@@ -34,8 +39,9 @@ VEHICLE_NAME_ALIASES = {
     "Gibbs Subway additional car": "ACF Hi-V Trailer",
     "Modern Subway Car": "ACF R1 Subway Car",
     "R1 Subway Car": "ACF R4 Subway Car",
-    "Contemporary Subway Car": "Kawasaki R62 Subway Car",
-    "R62 Subway Car": "Bombardier R62A Subway Car",
+    "Contemporary Subway Car": "R62 Subway Car",
+    "Kawasaki R62 Subway Car": "R62 Subway Car",
+    "Bombardier R62A Subway Car": "R62A Subway Car",
     # Electric locomotives
     "GG-1": "PRR GG1",
     "AEM-7": "EMD AEM-7",
@@ -45,12 +51,19 @@ VEHICLE_NAME_ALIASES = {
     "Interurban additional car": "Niles Interurban Trailer",
     "Modern EMU": "GE Silverliner IV",
     "Modern EMU additional car": "GE Silverliner IV Married-Pair Car",
-    "Metropolitan M1 Commuter": "Budd M1 Metropolitan",
-    "Metropolitan M1 additional car": "Budd M1A Metropolitan",
-    "Metropolitan M7 Commuter": "Bombardier M7",
-    "Metropolitan M7 additional car": "Bombardier M7A",
-    "Metropolitan M9 Commuter": "Kawasaki M9",
-    "Metropolitan M9 additional car": "Kawasaki M9A",
+    # (a power car and the cars it is bought with share one name)
+    "Metropolitan M1 Commuter": "Metropolitan M1",
+    "Metropolitan M1 additional car": "Metropolitan M1",
+    "Budd M1 Metropolitan": "Metropolitan M1",
+    "Budd M1A Metropolitan": "Metropolitan M1",
+    "Metropolitan M7 Commuter": "Metropolitan M7",
+    "Metropolitan M7 additional car": "Metropolitan M7",
+    "Bombardier M7": "Metropolitan M7",
+    "Bombardier M7A": "Metropolitan M7",
+    "Metropolitan M9 Commuter": "Metropolitan M9",
+    "Metropolitan M9 additional car": "Metropolitan M9",
+    "Kawasaki M9": "Metropolitan M9",
+    "Kawasaki M9A": "Metropolitan M9",
     "Stadler KISS additional car": "Stadler KISS Intermediate Car",
     "Avelia Horizon": "Alstom Avelia Horizon",
     "Avelia Horizon additional car": "Alstom Avelia Horizon Trailer",
@@ -91,15 +104,30 @@ VEHICLE_NAME_ALIASES = {
 # An older catalog listed the 1999 commuter unit as a second "Metropolitan M1 Commuter"; the car it
 # came with tells it apart.
 _RENAME_BY_ASSOCIATED_CAR = {
-    ("Metropolitan M1 Commuter", "Metropolitan M7 additional car"): "Bombardier M7",
+    ("Metropolitan M1 Commuter", "Metropolitan M7 additional car"): "Metropolitan M7",
+}
+
+
+# Old names of cars that a power car now uses: "R62 Subway Car" was once the car bought with the
+# "Contemporary Subway Car", and is now that power car's own name.
+_CAR_ALIASES = {
+    "R62 Subway Car": "R62A Subway Car",
 }
 
 
 def canonical_vehicle_name(name):
-    """The current name for ``name`` (itself when it is not an old name)."""
+    """The current name for ``name`` (itself when it is not an old name). For cars, see
+    canonical_car_name."""
     if not isinstance(name, str):
         return name
     return VEHICLE_NAME_ALIASES.get(name, name)
+
+
+def canonical_car_name(name):
+    """The current name for a railcar's name ``name`` (or for the car a power car comes with)."""
+    if not isinstance(name, str):
+        return name
+    return _CAR_ALIASES.get(name) or canonical_vehicle_name(name)
 
 
 def renamed_vehicle_name(name, associated_railcar_name=None):

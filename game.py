@@ -446,6 +446,7 @@ class Game:
         num_lines = len(player.get_line_names()) if player.get_line_names() else 0
         num_trainsets = len(player.get_trainsets()) if player.get_trainsets() else 0
         property_tax = int((BASE_PROPERTY_TAX_PER_LINE * self.property_tax_line_units(num_lines)
+                            * self.property_tax_population_factor(player)
                             + BASE_PROPERTY_TAX_PER_TRAINSET * self.property_tax_vehicle_units(num_trainsets))
                            * inflation_factor)
 
@@ -515,6 +516,18 @@ class Game:
         """Lines counted at their tier's share of the per-line property tax (PROPERTY_TAX_LINE_TIERS)."""
         from game_presets import PROPERTY_TAX_LINE_TIERS
         return self._tier_units(num_lines, PROPERTY_TAX_LINE_TIERS)
+
+    def property_tax_population_factor(self, player: Player) -> float:
+        """How the people who live along the company's lines now change its property tax on them: the
+        average over its lines of game_presets.property_tax_population_factor."""
+        from game_presets import property_tax_population_factor
+        game_map = self.get_map()
+        lines = (game_map.get_lines_by_name() or {}) if game_map is not None else {}
+        own = [lines[name] for name in player.get_line_names() or [] if name in lines]
+        if not own:
+            return 1.0
+        return sum(property_tax_population_factor(game_map.average_population_along(line.get_route()))
+                   for line in own) / len(own)
 
     def property_tax_vehicle_units(self, num_vehicles: int) -> float:
         """Vehicles counted at their tier's share of the per-vehicle property tax."""
