@@ -1,3 +1,4 @@
+from game_presets import BUS_LINE_BASE_QUALITY, FERRY_LINE_BASE_QUALITY, TRAIN_LINE_BASE_QUALITY
 from grid import GridPoint
 from player import Player
 from vehicle import Trainset
@@ -93,6 +94,9 @@ class RightOfWay:
         self.route.extend(pts)
 
 class Line(RightOfWay):
+    # Quality before maintenance workers and vehicles add to it (ferry and bus lines have their own).
+    base_quality = TRAIN_LINE_BASE_QUALITY
+
     def __init__(self,
                  name,
                  object_id,
@@ -116,9 +120,14 @@ class Line(RightOfWay):
         self.fare = fare
         self.stations = stations if stations is not None else []
         self.traversal_time_hours = 0
-        self.quality = 1.0
+        self.quality = self.base_quality
         self.maintenance_workers = 0
-        # Elevation levels: list of 'street', 'above_ground', or 'underground' for each segment
+        # Places where ground-level track crossed a street when it was built: each has a yearly upkeep.
+        self.ground_crossings = []
+        # Upkeep of ground-level track, as a factor of street track's, by the people who lived there
+        # when it was built: {(point, point): factor} (game_presets.ground_cost_factor).
+        self.ground_upkeep = {}
+        # Elevation levels: list of 'street', 'ground', 'above_ground', or 'underground' for each segment
         # Defaults to 'street' for all segments if not specified
         if elevation_levels is None:
             self.elevation_levels = ['street'] * max(1, len(route) - 1) if route else []
@@ -133,7 +142,7 @@ class Line(RightOfWay):
     
     def update_quality(self):
         """Update quality based on maintenance workers, locomotive quality, and railcar quality.
-        Line quality = base (1.0 + maintenance_quality_gain(workers): diminishing returns, approaching +2.0)
+        Line quality = base (base_quality + maintenance_quality_gain(workers): diminishing returns, approaching +2.0)
         + locomotive quality contribution + railcar quality contribution.
         Locomotive quality contributes up to 0.3 to line quality (average of all locomotives on line).
         Railcar quality contributes up to 0.5 to line quality (average of all railcars on line).
@@ -149,7 +158,7 @@ class Line(RightOfWay):
         except Exception:
             pass
         from game_presets import maintenance_quality_gain
-        base_quality = min(3.0, 1.0 + maintenance_quality_gain(working))
+        base_quality = min(3.0, self.base_quality + maintenance_quality_gain(working))
         
         locomotive_quality_sum = 0.0
         locomotive_count = 0
@@ -536,9 +545,26 @@ class Line(RightOfWay):
         self.profit = int(total_profit)
         return self.profit
     
+    def track_upkeep_factor(self, segment: int) -> float:
+        """Upkeep of the route's segment as a factor of street track's: not 1 only for ground-level
+        track, by the population when it was built (ground_upkeep), and track several lines run on
+        (duplicate lines, line_duplicates): each pays its part."""
+        shares = getattr(self, '_track_shares', None)
+        part = shares[segment] if shares and len(shares) == len(self.route) - 1 else 1.0
+        return part * self.ground_upkeep_factor(segment)
+
+    def ground_upkeep_factor(self, segment: int) -> float:
+        known = getattr(self, 'ground_upkeep', None)
+        levels = getattr(self, 'elevation_levels', None) or []
+        if not known or segment >= len(levels) or levels[segment] != 'ground':
+            return 1.0
+        from operations import _normalize_route_edge
+        return float(known.get(_normalize_route_edge(self.route[segment], self.route[segment + 1]), 1.0))
+
     def calc_maitnance(self, current_year: int = None):
         """Calculate maintenance costs: vehicles and track length.
-        Track cost is per unit of route distance (not per polyline vertex), so OSM street
+        Track cost is per unit of route distance (ground-level track: track_upkeep_factor), not per
+        polyline vertex, so OSM street
         polylines are not penalized for having more points than a straight chord.
         Running the trains (fuel per train-hour) is charged separately: calc_schedule_operating_cost."""
         import math
@@ -546,14 +572,14 @@ class Line(RightOfWay):
         for vehicle in self.vehicles:
             total_maitnance += vehicle.get_maitnance_costs(current_year)
         # Distance-based track maintenance (grid units ≈ km). Vertex count must not matter.
-        PER_UNIT_DISTANCE_COST = 50
+        from game_presets import TRACK_UPKEEP_PER_UNIT
         total_distance = 0.0
         route = self.route or []
         for i in range(len(route) - 1):
             x1, y1 = float(route[i][0]), float(route[i][1])
             x2, y2 = float(route[i + 1][0]), float(route[i + 1][1])
-            total_distance += math.hypot(x2 - x1, y2 - y1)
-        total_maitnance += int(round(total_distance * PER_UNIT_DISTANCE_COST))
+            total_distance += math.hypot(x2 - x1, y2 - y1) * self.track_upkeep_factor(i)
+        total_maitnance += int(round(total_distance * TRACK_UPKEEP_PER_UNIT))
 
         self.maitnance = total_maitnance
         return self.maitnance
@@ -600,6 +626,8 @@ class Line(RightOfWay):
 class Ferry(Line):
     """Ferry line - can traverse water and areas within 60m of water.
     Only terminals need to be constructed, the route itself is free."""
+    base_quality = FERRY_LINE_BASE_QUALITY
+
     def __init__(self,
                  name: str,
                  object_id: int,
@@ -617,7 +645,7 @@ class Ferry(Line):
         self.fare = fare
         self.stations = stations if stations is not None else []
         self.traversal_time_hours = 0
-        self.quality = 1.0
+        self.quality = self.base_quality
         self.maintenance_workers = 0
         
         # Schedule: frequencies per hour for different time periods
@@ -639,6 +667,8 @@ class Ferry(Line):
 class Bus(Line):
     """Bus line - can only traverse streets/roads, not water or off-road terrain.
     Buses are cheaper to build but get stuck in traffic when it exists."""
+    base_quality = BUS_LINE_BASE_QUALITY
+
     def __init__(self,
                  name: str,
                  object_id: int,
@@ -656,7 +686,7 @@ class Bus(Line):
         self.fare = fare
         self.stations = stations if stations is not None else []
         self.traversal_time_hours = 0
-        self.quality = 1.0
+        self.quality = self.base_quality
         self.maintenance_workers = 0
         
         self.schedule = {

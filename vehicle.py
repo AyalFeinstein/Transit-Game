@@ -18,15 +18,17 @@ class Vehicle:
         self.obselete_by = obselete_by
 
     def __setstate__(self, state):
-        """Loading a saved vehicle: an old catalog name becomes the real model name that replaced
+        """Loading a saved vehicle: an old catalog name becomes the name that replaced
         it (vehicle_names.VEHICLE_NAME_ALIASES), as do the names it refers to."""
-        from vehicle_names import canonical_vehicle_name, renamed_vehicle_name
+        from vehicle_names import canonical_car_name, canonical_vehicle_name, renamed_vehicle_name
         state = dict(state)
         if 'name' in state:
-            state['name'] = renamed_vehicle_name(state['name'], state.get('associated_railcar_name'))
-        for key in ('associated_railcar_name', 'obselete_by'):
-            if state.get(key):
-                state[key] = canonical_vehicle_name(state[key])
+            state['name'] = (canonical_car_name(state['name']) if isinstance(self, Railcar) else
+                             renamed_vehicle_name(state['name'], state.get('associated_railcar_name')))
+        if state.get('associated_railcar_name'):
+            state['associated_railcar_name'] = canonical_car_name(state['associated_railcar_name'])
+        if state.get('obselete_by'):
+            state['obselete_by'] = canonical_vehicle_name(state['obselete_by'])
         self.__dict__.update(state)
 
     def __repr__(self):

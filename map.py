@@ -1,6 +1,6 @@
 from line import Line
 # Dynamic map preset loading - allows custom maps without modifying main code
-from map_preset_loader import load_map_preset, is_map_preset, get_map_bounds, get_map_timeline, list_available_presets, preset_has_water_areas, preset_has_population_init, get_default_map_bounds, get_default_map_timeline, get_default_map_zoom, get_default_population_settings, default_grid_population_at, get_preset_water_mask, DEFAULT_PRESET_NAME
+from map_preset_loader import load_map_preset, get_replacement_preset, is_map_preset, get_map_bounds, get_map_timeline, list_available_presets, preset_has_water_areas, preset_has_population_init, get_default_map_bounds, get_default_map_timeline, get_default_map_zoom, get_default_population_settings, default_grid_population_at, get_preset_water_mask, DEFAULT_PRESET_NAME
 from map_presets import OSM_SETTINGS  # settings shared by every map
 
 
@@ -10,10 +10,9 @@ from map_presets import OSM_SETTINGS  # settings shared by every map
 # STATION_AREA_REACH_SCALES of those scales.
 STATION_AREA_SCALE_MILES = 0.75
 STATION_AREA_REACH_SCALES = 2.5
-# Extra growth a year where the pull is full (at a station), less farther out, until the place
-# has grown 1 + STATION_AREA_MAX_LIFT times (at full pull; less farther out) beyond what it would
+# Places near stations grow several times as fast (growth_bonus.STATION_GROWTH_RATIO; roads add to
+# it), less farther out, until the place has grown 1 + STATION_AREA_MAX_LIFT times (at full pull; less farther out) beyond what it would
 # have without stations: neighbourhoods fill up around a station, they do not grow forever.
-STATION_AREA_GROWTH = 0.05
 STATION_AREA_MAX_LIFT = 2.0
 # Railroad stations draw people to the blocks right around them most of all: on top of the above,
 # a place gets STATION_NEAR_GROWTH more a year at a railroad station, falling off much faster
@@ -33,10 +32,11 @@ GROWTH_SWING_SPREAD = 0.02
 
 
 def station_area_weights(points, population: dict, miles_per_grid_unit: float,
-                         scale_miles: float = None) -> dict:
+                         scale_miles: float = None, sums: dict = None) -> dict:
     """{cell: pull} for populated cells near any of ``points`` (grid x, y): the strongest of
     exp(-(d / scale)^2) over the points, d and scale in grid units (see STATION_AREA_*;
-    ``scale_miles`` instead of STATION_AREA_SCALE_MILES when given)."""
+    ``scale_miles`` instead of STATION_AREA_SCALE_MILES when given). ``sums``: filled with the pulls
+    of all the points added up."""
     import math
     scale_miles = STATION_AREA_SCALE_MILES if scale_miles is None else float(scale_miles)
     scale = scale_miles / max(1e-9, float(miles_per_grid_unit or 1.0))
@@ -51,6 +51,8 @@ def station_area_weights(points, population: dict, miles_per_grid_unit: float,
                 if d > reach or population.get((x, y), 0) <= 0:
                     continue
                 w = math.exp(-(d / scale) ** 2)
+                if sums is not None:
+                    sums[(x, y)] = sums.get((x, y), 0.0) + w
                 if w > weights.get((x, y), 0.0):
                     weights[(x, y)] = w
     return weights
@@ -183,6 +185,7 @@ class Map:
             try:
                 for preset_name in list_available_presets():
                     if is_map_preset(preset_name, map_center_lat, map_center_lon, width, height):
+                        preset_name = get_replacement_preset(preset_name)
                         self.map_preset_name = preset_name
                         self.has_preset_water = preset_has_water_areas(preset_name)
                         self.has_preset_population = preset_has_population_init(preset_name)
@@ -412,6 +415,13 @@ class Map:
             to_latlon = lambda gx, gy: convert_preset_grid_to_latlon(preset_name, gx, gy, bounds, w, h)
             preset = load_map_preset(preset_name)
             mask = get_preset_water_mask(preset_name)
+            # A loaded game was cleaned when it was made (or first loaded): nothing to do unless
+            # the map data has changed or people live somewhere new since.
+            stamp = (preset_name, w, h, mask.data_stamp() if mask is not None else None)
+            checked = getattr(self, '_water_checked', None)
+            if checked is not None and checked[0] == stamp and all(
+                    pt in checked[1] for pt, pop in self.population.items() if pop):
+                return
             # Land a preset must cover even where its stored data has gaps.
             fill_fn = getattr(preset, 'population_fill_regions', None) if preset else None
             fill_regions = fill_fn() if callable(fill_fn) else None
@@ -431,6 +441,7 @@ class Map:
             self.population, _removed = remove_water_population_cells(
                 self.population, to_latlon, cache_key=f"{preset_name}_{w}x{h}", mask=mask,
             )
+            self._water_checked = (stamp, frozenset(self.population))
         except Exception as e:
             import warnings
             warnings.warn(f"Could not remove population on water: {e}")
@@ -460,6 +471,22 @@ class Map:
             return population_at_point_from_anchors(float(x), float(y), anchors)
         return int(direct or 0)
     
+    def average_population_along(self, points: list, weigh=None) -> float:
+        """The people per map cell now along a route, averaged over its length (``weigh``: the average
+        of this function of them instead)."""
+        import math
+        points = [(float(p.x), float(p.y)) if hasattr(p, 'x') else (float(p[0]), float(p[1])) for p in points or []]
+        total = weight = 0.0
+        for (x1, y1), (x2, y2) in zip(points, points[1:]):
+            length = math.hypot(x2 - x1, y2 - y1)
+            n = max(1, int(math.ceil(length / 0.25)))
+            for k in range(n):
+                t = (k + 0.5) / n
+                people = float(self.population.get((round(x1 + (x2 - x1) * t), round(y1 + (y2 - y1) * t)), 0) or 0)
+                total += (weigh(people) if weigh else people) * length / n
+            weight += length
+        return total / weight if weight > 0 else 0.0
+
     def get_available_passengers(self, x: int, y: int, time_period: str = "off_peak") -> int:
         """Get available passengers at a location for a time period.
         
@@ -538,13 +565,15 @@ class Map:
         return (1.0 - float(POST_END_POPULATION_DECLINE_PER_YEAR)) ** (int(year) - end)
 
     def update_population_over_time(self, current_year: int, event_population_change: float = 0.0,
-                                    area_population_changes: dict = None):
+                                    area_population_changes: dict = None, rng=None):
         """Update population levels based on the current year.
         Population grows over time, with some locations growing faster than others.
         event_population_change: additional percentage change from events (e.g., 0.05 for 5% increase)
         area_population_changes: {event name: area change} from the game's events (extra growth
-        in some boroughs or boxes); looked up from the game when not given."""
-        import random
+        in some boroughs or boxes); looked up from the game when not given.
+        rng: random numbers to use instead of the shared ones (forecasts)."""
+        if rng is None:
+            import random as rng
         
         # Get population settings from preset or use standard
         pop_settings = get_default_population_settings()
@@ -590,7 +619,7 @@ class Map:
             # Fallback: exponential growth for maps without targets
             base_growth_rate = pop_settings['population_growth_rate']
             min_var, max_var = pop_settings['population_variation']
-            growth_rate = base_growth_rate + random.uniform(min_var, max_var)
+            growth_rate = base_growth_rate + rng.uniform(min_var, max_var)
             growth_factor = (1.0 + growth_rate) ** years_passed
         
         # Places with a station (each place once, however many lines stop there).
@@ -603,7 +632,8 @@ class Map:
                 for station in line.stations:
                     if hasattr(station, 'get_x') and hasattr(station, 'get_y'):
                         station_points.add((round(float(station.get_x()), 3), round(float(station.get_y()), 3)))
-        station_pull = station_area_weights(station_points, self.population, self.miles_per_grid_unit())
+        pull_sums = {}
+        station_pull = station_area_weights(station_points, self.population, self.miles_per_grid_unit(), sums=pull_sums)
         # Railroad stations only (not bus stops or ferry terminals): the strong pull close by.
         from line import Bus as _BusLine, Ferry as _FerryLine
         rail_points = {(round(float(st.get_x()), 3), round(float(st.get_y()), 3))
@@ -613,6 +643,10 @@ class Map:
         near_pull = station_area_weights(rail_points, self.population, self.miles_per_grid_unit(),
                                          scale_miles=STATION_NEAR_SCALE_MILES) if rail_points else {}
         station_lifts = self._station_lift_record()
+        # Streets open by now in each place (growth_bonus: people settle along them too).
+        from growth_bonus import extra_growth, road_lift_step, street_counts
+        streets = street_counts(self, current_year)
+        road_lifts = self.__dict__.setdefault('_road_lifts', {})
         
         import math
         max_pop = pop_settings.get('max_population_per_location', None)
@@ -660,21 +694,27 @@ class Map:
         swing = getattr(self, '_growth_swing', None)
         if swing is None:
             swing = self._growth_swing = {}
-        growth_field = drifting_growth_field(swing, random, min_var, max_var)
+        growth_field = drifting_growth_field(swing, rng, min_var, max_var)
         pop_items = list(self.population.items())
         # The swing moves people between areas; it does not change the map's growth (the
         # targets set that), so it is measured against the people-weighted average lean.
         swing_people = swing_sum = 0.0
+        leans = {}
         for (x, y), current_pop in pop_items:
             if current_pop > 0 and (x, y) not in deleted:
                 swing_people += current_pop
-                swing_sum += current_pop * growth_field(x, y)
+                lean = leans[(x, y)] = growth_field(x, y)
+                swing_sum += current_pop * lean
         swing_mean = swing_sum / swing_people if swing_people > 0 and swing_sum > 0 else 1.0
         for (x, y), current_pop in pop_items:
             if (x, y) in deleted:
                 continue  # Never add population back to edit-mode-removed points
             if current_pop == 0:
                 continue
+
+            lean = leans.get((x, y))
+            if lean is None:
+                lean = growth_field(x, y)
 
             # Calculate area-specific multiplier for this point
             area_multiplier = 1.0
@@ -705,17 +745,23 @@ class Map:
             if years_passed <= 0:
                 location_growth = growth_factor * event_multiplier * area_multiplier
             else:
-                location_growth = growth_factor * growth_field(x, y) / swing_mean * event_multiplier * area_multiplier
+                location_growth = growth_factor * lean / swing_mean * event_multiplier * area_multiplier
 
             # Prevent pathological growth from blowing up simulation (and runtime)
             if not math.isfinite(location_growth) or location_growth < 0:
                 location_growth = 1.0
             
-            pull = station_pull.get((x, y))
-            if pull:   # (people settle near stations, until the neighbourhood fills up)
-                near = near_pull.get((x, y), 0.0)
-                location_growth *= station_lift_step(
-                    station_lifts, (x, y), pull, 1.0 + STATION_AREA_GROWTH * pull + STATION_NEAR_GROWTH * near)
+            pull = station_pull.get((x, y), 0.0)
+            here = streets.get((x, y), 0)
+            if pull or here:   # (people settle near stations and along streets, until a place fills up)
+                for_streets, for_stations = extra_growth(
+                    growth_factor * lean / swing_mean - 1.0, here, pull, pull_sums.get((x, y), 0.0))
+                if for_streets > 0:
+                    location_growth *= road_lift_step(road_lifts, (x, y), here, 1.0 + for_streets)
+                if pull:
+                    location_growth *= station_lift_step(
+                        station_lifts, (x, y), pull,
+                        1.0 + for_stations + STATION_NEAR_GROWTH * near_pull.get((x, y), 0.0))
 
             new_pop = int(current_pop * location_growth)
             new_pop = max(min_pop, new_pop)

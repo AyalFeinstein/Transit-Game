@@ -1,0 +1,1014 @@
+"""Build the dated streets of the New York City (nyc_historic) and New York Metropolitan Zone
+(ny_metro_historic) maps. For each map (MAPS):
+
+    static/<map>_streets.js     what the map draws (land, water, parks, streets)
+    <map>_roads.npz             the same streets for the game's rules (AI routes, bus lines...;
+                                see dated_roads.py)
+
+    pip install shapely          (needed only here, not by the game)
+    python generate_nyc_historic_streets.py [nyc_historic | ny_metro_historic]
+
+Both files come from the same pieces with the same years, so a street that is not drawn does not
+exist for the rules either. Geometry comes from OpenStreetMap (Overpass API; answers are kept in
+.osm_road_tiles/, so only the first run downloads); the years are estimates, see nyc_street_dates.py.
+
+Only streets that still exist can be shown: demolished ones are not in OSM. The city map keeps side
+streets in the five boroughs only; elsewhere (New Jersey, Westchester, Nassau) main roads and
+highways. The metropolitan map has them all: those outside the boroughs come from
+ny_metro_outer_roads_osm.json.gz (generate_ny_metro_outer_roads_from_osm.py).
+"""
+import collections
+import gzip
+import heapq
+import importlib
+import json
+import math
+import os
+import re
+import sys
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+
+import numpy as np
+import shapely
+from shapely.geometry import LineString, MultiPolygon, Point, Polygon, box
+from shapely.ops import linemerge, nearest_points, polygonize, unary_union
+
+import nyc_street_dates as dates
+from dated_roads import save_dated_roads
+
+_DIR = os.path.dirname(os.path.abspath(__file__))
+CACHE_DIR = os.path.join(_DIR, '.osm_road_tiles')
+OVERPASS_URL = 'https://overpass-api.de/api/interpreter'
+
+_REGION = '(40.47,-74.32,40.94,-73.68)'
+_MINOR = ('way["highway"~"^(tertiary|unclassified|residential|living_street|motorway_link|trunk_link|primary_link'
+          '|secondary_link|tertiary_link)$"]')
+_PARK = '["leisure"~"^(park|nature_reserve|golf_course)$"]' + _REGION
+QUERIES = {
+    'historic_manhattan': 'way["highway"~"^(motorway|trunk|primary|secondary|tertiary|unclassified|residential'
+                          '|living_street|pedestrian|motorway_link|trunk_link|primary_link|secondary_link'
+                          '|tertiary_link)$"](40.680,-74.050,40.885,-73.902);out tags geom;',
+    'historic_main_roads': f'way["highway"~"^(motorway|trunk|primary|secondary)$"]{_REGION};out tags geom;',
+    'historic_minor_staten_island': _MINOR + '(40.49,-74.26,40.655,-74.05);out tags geom;',
+    'historic_minor_brooklyn': _MINOR + '(40.56,-74.05,40.74,-73.88);out tags geom;',
+    'historic_minor_queens_north': _MINOR + '(40.70,-73.965,40.805,-73.70);out tags geom;',
+    'historic_minor_queens_south': _MINOR + '(40.54,-73.89,40.70,-73.70);out tags geom;',
+    'historic_minor_bronx': _MINOR + '(40.785,-73.935,40.92,-73.74);out tags geom;',
+    # Stretches of the streets above that have another class today: without them the streets have holes.
+    'historic_other_classes': f'(way["highway"~"^(pedestrian|busway|construction)$"]["name"]{_REGION};'
+                              f'way["highway"~"^(tertiary|unclassified)$"]["name"]{_REGION};);out tags geom;',
+    'historic_park_areas': f'(way{_PARK};relation{_PARK};way["landuse"="cemetery"]{_REGION};'
+                           f'relation["landuse"="cemetery"]{_REGION};);out geom;',
+    'historic_places': '(' + ''.join(
+        f'{kind}["aeroway"~"^(aerodrome|runway|terminal)$"]{_REGION};'
+        f'{kind}["name"~"^(Brooklyn Navy Yard|Yankee Stadium|MetLife Stadium|Meadowlands Racetrack|American Dream|'
+        f'Rockefeller Center|Port Newark.*|Port Elizabeth.*|Elizabeth.*Marine Terminal|Ellis Island|'
+        f'World Trade Center|One World Trade Center|Luna Park|Deno.s Wonder Wheel.*|Coney Island Beach.*)$"]{_REGION};'
+        for kind in ('way', 'relation')) + ');out geom;',
+    'historic_boroughs': 'relation["boundary"="administrative"]["name"~"^(Manhattan|Brooklyn|Queens|The Bronx|Bronx'
+                         f'|Staten Island)$"]{_REGION};out geom;',
+}
+
+_METRO_LATS, _METRO_LONS = (40.40, 40.85, 41.25, 41.85), (-74.53, -74.0, -73.45, -72.85, -71.90)
+_NAMED_PARK = '["leisure"~"^(park|nature_reserve|golf_course)$"]["name"]'
+for _i, (_s, _n) in enumerate(zip(_METRO_LATS, _METRO_LATS[1:])):
+    for _j, (_w, _e) in enumerate(zip(_METRO_LONS, _METRO_LONS[1:])):
+        _tile = f'({_s},{_w},{_n},{_e})'
+        QUERIES[f'metro_roads_{_i}{_j}'] = (
+            'way["highway"~"^(motorway|trunk|primary|secondary|tertiary|motorway_link|trunk_link|primary_link'
+            f'|secondary_link|tertiary_link|pedestrian|busway)$"]{_tile};out tags geom;')
+        QUERIES[f'metro_parks_{_i}{_j}'] = (
+            f'(way{_NAMED_PARK}{_tile};relation{_NAMED_PARK}{_tile};way["landuse"="cemetery"]["name"]{_tile};'
+            f'relation["landuse"="cemetery"]["name"]{_tile};'
+            f'relation["boundary"~"^(national_park|protected_area)$"]["name"]{_tile};);out geom;')
+QUERIES['metro_airports'] = '(' + ''.join(
+    f'{kind}["aeroway"~"^(aerodrome|runway|terminal)$"](around:3000,{at});'
+    for at in ('41.0670,-73.7076', '40.7952,-73.1002', '41.2638,-72.8868') for kind in ('way', 'relation')) + ');out geom;'
+
+_CITY_ROADS = [k for k in QUERIES if k.startswith('historic_') and k not in (
+    'historic_park_areas', 'historic_places', 'historic_boroughs')]
+MAPS = {
+    'nyc_historic': {
+        'area': (-74.45, 40.42, -73.62, 40.97),      # (west, south, east, north): a little more than the map's bounds
+        'roads': _CITY_ROADS, 'side_streets': None, 'parks': ['historic_park_areas'], 'places': ['historic_places'],
+        'special_locations_from': 'map_presets_nyc', 'river_areas': False,
+    },
+    'ny_metro_historic': {
+        'area': (-74.53, 40.40, -71.90, 41.86),
+        'roads': _CITY_ROADS + [k for k in QUERIES if k.startswith('metro_roads')],
+        'side_streets': 'ny_metro_outer_roads_osm.json.gz',
+        'parks': ['historic_park_areas'] + [k for k in QUERIES if k.startswith('metro_parks')],
+        'places': ['historic_places', 'metro_airports'],
+        'special_locations_from': 'map_presets_ny_metro', 'river_areas': True,
+    },
+}
+MAP_NAME = sys.argv[1] if len(sys.argv) > 1 else 'nyc_historic'
+if MAP_NAME not in MAPS:
+    raise SystemExit(f'No such map: {MAP_NAME} (one of {", ".join(MAPS)})')
+MAP = MAPS[MAP_NAME]
+AREA = MAP['area']
+DRAWN_FILE = os.path.join(_DIR, 'static', f'{MAP_NAME}_streets.js')
+RULES_FILE = os.path.join(_DIR, f'{MAP_NAME}_roads.npz')
+SPECIAL_LOCATIONS = importlib.import_module(MAP['special_locations_from']).SPECIAL_LOCATIONS
+
+RANKS = {'motorway': 3, 'trunk': 3, 'primary': 2, 'secondary': 2, 'tertiary': 1}   # line weight; others 0
+_PLAZA = re.compile(r'(POPS|[Pp]laza|Courtyard|Commons|Seating|Arches|Arcade|Pier |Stairs|Battery$|Boathouse|Park$|Walk$|'
+                    r'Triangle|Fort Clinton|Linden Terrace)')
+AREA_CELL = 0.005            # side streets are dated by ~500 m squares, so a neighbourhood opens together
+YEAR_STEP = 2                # estimated years are rounded to this (every change of the network costs the AI time)
+OLD_ROAD = 1800              # roads this old were unbroken: gaps left by today's plazas are bridged
+MAX_BREAK_M = 40              # a street that stops and goes on this near was one street
+SAME_STREET = 150 / 100000   # pieces of one name this close together are one street
+MAX_GAP = 350 / 100000       # degrees, about 350 m
+MAX_SEGMENT = 200 / 100000   # the rules take longer straight segments for jumps in the data
+
+
+def fetch(key: str) -> list:
+    """The OSM elements of one query, downloaded once."""
+    path = os.path.join(CACHE_DIR, key + '.json')
+    if not os.path.exists(path):
+        body = urllib.parse.urlencode({'data': '[out:json][timeout:170];' + QUERIES[key]}).encode()
+        request = urllib.request.Request(OVERPASS_URL, body, {'User-Agent': 'street-history-prototype/0.2'})
+        for attempt in range(6):
+            try:
+                raw = urllib.request.urlopen(request, timeout=200).read()
+                if json.loads(raw).get('remark'):
+                    raise OSError('incomplete answer from the server')
+                break
+            except (OSError, ValueError) as e:
+                if attempt == 5:
+                    raise
+                print(f'{key}: {e}; retrying', flush=True)
+                time.sleep(15 * 2 ** attempt)
+        os.makedirs(CACHE_DIR, exist_ok=True)
+        with open(path, 'wb') as f:
+            f.write(raw)
+    with open(path, encoding='utf-8') as f:
+        return json.load(f)['elements']
+
+
+def element_area(element: dict):
+    """Polygon of a closed way or multipolygon relation (None when it does not close)."""
+    if element['type'] == 'way':
+        points = [(p['lon'], p['lat']) for p in element['geometry']]
+        return shapely.make_valid(Polygon(points)) if len(points) > 3 and points[0] == points[-1] else None
+    sides = {'outer': [], 'inner': []}
+    for member in element.get('members', ()):
+        points = [(p['lon'], p['lat']) for p in member.get('geometry') or ()]
+        if member['type'] == 'way' and len(points) > 1:
+            sides['inner' if member.get('role') == 'inner' else 'outer'].append(LineString(points))
+    outer = unary_union(list(polygonize(unary_union(sides['outer'])))) if sides['outer'] else None
+    if outer is None or outer.is_empty:
+        return None
+    if sides['inner']:
+        outer = outer.difference(unary_union(list(polygonize(unary_union(sides['inner'])))))
+    return outer
+
+
+def polygons(shape) -> list:
+    if isinstance(shape, Polygon):
+        return [shape]
+    return [g for g in getattr(shape, 'geoms', ()) if isinstance(g, Polygon)]
+
+
+def load_land_and_lakes() -> tuple:
+    """(land polygons: the coastline cut to AREA, lakes and reservoirs)"""
+    with open(os.path.join(_DIR, 'ny_metro_osm_relation_polygons.json'), encoding='utf-8') as f:
+        data = json.load(f)
+    from map_presets_ny_water_utils import WATER_MASK
+    frame = box(*AREA)
+    coast = [LineString(w) for w in data['metro_coastline'] if len(w) > 1]
+    faces = polygonize(unary_union([c.intersection(frame) for c in coast if c.intersects(frame)] + [frame.exterior]))
+    land = []
+    for face in faces:
+        p = face.representative_point()
+        if face.area > 1e-8 and not WATER_MASK._sea_side(p.x, p.y):
+            land.append(face)
+    rings = data['metro_natural_water'] + (data['metro_river_areas'] if MAP['river_areas'] else [])
+    lakes = [Polygon(r) for r in rings if len(r) > 3]
+    return land, [p for p in lakes if p.is_valid and p.intersects(frame) and p.area > 2e-6]
+
+
+# ---------------------------------------------------------------- years
+_AREAS = np.array(dates.AREA_YEARS)
+
+
+def round_year(year: float) -> int:
+    return int(round(year / YEAR_STEP)) * YEAR_STEP
+
+
+def area_year(lon: float, lat: float) -> float:
+    """Year the side streets around a place were laid out (dates.AREA_YEARS)."""
+    lon, lat = (math.floor(lon / AREA_CELL) + 0.5) * AREA_CELL, (math.floor(lat / AREA_CELL) + 0.5) * AREA_CELL
+    d2 = ((_AREAS[:, 0] - lat) * 111) ** 2 + ((_AREAS[:, 1] - lon) * 84.2) ** 2 + 0.01
+    near = np.argsort(d2)[:3]
+    return float((_AREAS[near, 2] / d2[near]).sum() / (1 / d2[near]).sum())
+
+
+def street_number(lon: float, lat: float) -> tuple:
+    """(street number, metres east of Fifth Avenue) on Manhattan's grid, 29 degrees off north."""
+    x, y = (lon + 73.9911) * 84200, (lat - 40.7359) * 111000     # from Fifth Avenue and 14th Street
+    return 14 + (x * 0.4848 + y * 0.8746) / 79.3, x * 0.8746 - y * 0.4848
+
+
+def grid_year(name: str, lon: float, lat: float) -> float:
+    """Year of a street on Manhattan Island, by its place on the grid."""
+    s, east = street_number(lon, lat)
+    if lon < -74.0150 and 40.7045 < lat < 40.7185:
+        return 1985                                              # Battery Park City
+    numbered = re.match(r'(East|West) (\d+)(st|nd|rd|th) Street', name)
+    if numbered:                                                 # the same year along the whole street
+        s, east = int(numbered[2]), 1 if numbered[1] == 'East' else -1
+    else:
+        s = (math.floor(s / 4) + 0.5) * 4
+    table = dates.EAST_SIDE if east > 0 else dates.WEST_SIDE
+    year = float(np.interp(s, [t[0] for t in table], [t[1] for t in table]))
+    if s > 2 and re.search(r'\b(Avenue|Boulevard|Central Park West)\b', name):
+        year -= dates.AVENUE_LEAD_YEARS
+    return year
+
+
+def outer_highway_year(p):
+    """Year of a highway outside the boroughs by its own entries there (None without one)."""
+    for words, (toward, stages) in dates.OUTER_HIGHWAY_STAGES.items():
+        if words in p.name:
+            at = p.mid.x if toward == 'east' else p.mid.y
+            return max((s for s in stages if s[0] <= at), default=stages[0])[1]
+    for words, year in dates.OUTER_HIGHWAY_NAMES:
+        if words in p.name:
+            return year
+    if p.kind in ('motorway', 'trunk') and not in_region(p.mid.x, p.mid.y):
+        for part in p.ref.split(';'):
+            number = ' '.join(part.split()[:2])
+            if number in dates.OUTER_HIGHWAY_REFS:
+                return dates.OUTER_HIGHWAY_REFS[number]
+    return None
+
+
+def in_region(x: float, y: float) -> bool:
+    west, south, east, north = dates.CITY_REGION
+    return west <= x <= east and south <= y <= north
+
+
+def highway_year(name: str, ref: str, kind: str):
+    """Year of a bridge, tunnel or highway; None for an ordinary street."""
+    if name in dates.CROSSING_YEARS:
+        return dates.CROSSING_YEARS[name]
+    for words, year in dates.HIGHWAY_NAMES:
+        if words in name:
+            return year
+    if kind == 'motorway' or not name:
+        for part in ref.split(';'):
+            number = ' '.join(part.split()[:2])
+            if number in dates.HIGHWAY_REFS:
+                return dates.HIGHWAY_REFS[number]
+        if kind == 'motorway':
+            return dates.MOTORWAY_DEFAULT
+        if kind in ('trunk', 'primary', 'secondary'):
+            return dates.NUMBERED_ROAD_DEFAULT if ref else dates.UNNAMED_ROAD_DEFAULT
+    return None
+
+
+# ---------------------------------------------------------------- streets
+class Piece:
+    """One OSM way while it is being dated."""
+    __slots__ = ('name', 'kind', 'ref', 'line', 'mid', 'borough', 'year', 'rank', 'highway')
+
+    def __init__(self, tags, line):
+        self.name, self.kind, self.ref = tags.get('name') or '', tags['highway'], tags.get('ref') or ''
+        if self.kind == 'construction':
+            self.kind = tags.get('construction') or 'residential'
+        self.rank = RANKS.get(self.kind, 0)
+        self.line, self.mid = line, line.interpolate(0.5, normalized=True)
+        self.borough, self.year, self.highway = '', None, False
+
+
+def same_streets(pieces: list) -> list:
+    """The pieces grouped into streets: one name, each piece near another (both sides of a divided
+    road are one street; two streets of the same name in different places are not)."""
+    by_name = collections.defaultdict(list)
+    for p in pieces:
+        by_name[p.name].append(p)
+    streets = []
+    for group in by_name.values():
+        lines = np.array([p.line for p in group], dtype=object)
+        tree, seen = shapely.STRtree(lines), set()
+        near = collections.defaultdict(list)
+        for a, b in tree.query(lines, predicate='dwithin', distance=SAME_STREET).T:
+            near[a].append(b)
+        for start in range(len(group)):
+            if start in seen:
+                continue
+            seen.add(start)
+            street, todo = [], [start]
+            while todo:
+                i = todo.pop()
+                street.append(group[i])
+                fresh = [j for j in near[i] if j not in seen]
+                seen.update(fresh)
+                todo += fresh
+            streets.append(street)
+    return streets
+
+
+def load_pieces(boroughs: dict) -> list:
+    """Every street piece the map keeps, and a printed account of the ones it does not."""
+    ways, dropped = {}, collections.Counter()
+    for key in MAP['roads']:
+        for way in fetch(key):
+            ways[way['id']] = way
+    pieces = []
+    for way in ways.values():
+        tags, points = way['tags'], [
+            (round(p['lon'], 6), round(p['lat'], 6)) for p in way['geometry']]
+        if tags['highway'] == 'pedestrian':
+            if tags.get('area') == 'yes' or not tags.get('name') or _PLAZA.search(tags['name']):
+                dropped['pedestrian plazas and unnamed paths'] += 1
+                continue
+        if len(points) > 1:
+            pieces.append(Piece(tags, LineString(points)))
+    mids = shapely.points([(p.mid.x, p.mid.y) for p in pieces])
+    for borough, shape in boroughs.items():
+        for i in np.flatnonzero(shapely.contains(shape, mids)):
+            pieces[i].borough = borough
+    if MAP['side_streets']:
+        kept = [p for p in pieces if p.borough or p.kind in RANKS or p.kind.endswith('_link')]
+        with gzip.open(os.path.join(_DIR, MAP['side_streets'])) as f:
+            for key, road in json.load(f).items():
+                if road['year'] == 1800:             # (its main roads are among the pieces already)
+                    name = key.split('~')[0].replace('_', ' ')
+                    kept.append(Piece({'highway': 'residential', 'name': name},
+                                      LineString([(round(x, 6), round(y, 6)) for y, x in road['route']])))
+        links = close_breaks(kept)
+        print(f'{len(kept)} pieces kept; {len(links)} short breaks closed', flush=True)
+        return kept + links
+    # Outside the boroughs only main roads are kept, but whole: with their stretches of a lower class.
+    def main_road(p):
+        return p.kind in ('motorway', 'trunk', 'primary', 'secondary')
+    whole = set()
+    for street in same_streets([p for p in pieces if p.name]):
+        if any(main_road(p) for p in street):
+            whole.update(id(p) for p in street)
+    kept = []
+    for p in pieces:
+        if not p.borough and not main_road(p) and not p.kind.endswith('_link') and id(p) not in whole:
+            dropped['side streets outside the five boroughs'] += 1
+        else:
+            kept.append(p)
+    print(f'{len(ways)} OSM ways, {len(kept)} kept; left out: {dict(dropped)}')
+    links = close_breaks(kept)
+    print(f'{len(links)} short breaks closed')
+    return kept + links
+
+
+def cut_to_map(pieces: list) -> list:
+    """The pieces without what lies beyond the map's edge."""
+    frame, result = box(*AREA), []
+    for p in pieces:
+        if frame.contains(p.line):
+            result.append(p)
+            continue
+        for line in getattr(p.line.intersection(frame), 'geoms', [p.line.intersection(frame)]):
+            if isinstance(line, LineString) and not line.is_empty:
+                q = Piece({'highway': p.kind, 'name': p.name, 'ref': p.ref}, line)
+                q.borough = p.borough
+                result.append(q)
+    return result
+
+
+def close_breaks(pieces: list) -> list:
+    """Straight pieces over the breaks where a street stops at two ends that face each other: today's
+    barriers and corners of plazas. Short breaks only, but any up to MAX_GAP on the oldest roads."""
+    ends_at = collections.Counter()
+    for p in pieces:
+        for i, c in enumerate(p.line.coords):
+            ends_at[p.name, c] += 1 if i in (0, len(p.line.coords) - 1) else 2
+    metres = np.array([84200.0, 111000.0])
+    stops, by_name = collections.defaultdict(list), collections.defaultdict(list)
+    for p in pieces:
+        if not p.name or p.kind.endswith('_link'):
+            continue
+        by_name[p.name].append(p.line)
+        c = p.line.coords
+        for end, inner in ((c[0], c[1]), (c[-1], c[-2])):
+            if ends_at[p.name, end] == 1:
+                stops[p.name].append((p, end, np.subtract(end, inner) * metres))
+    found = []
+    for name, ends in stops.items():
+        for i, (p, a, u) in enumerate(ends):
+            known = dates.STREET_YEARS.get(p.borough, {}).get(name)
+            old = known and (known if isinstance(known, int) else min(y for _s, y in known)) <= OLD_ROAD
+            limit = MAX_GAP * 100000 if old else MAX_BREAK_M
+            for j, (_q, b, w) in enumerate(ends[:i]):
+                v = np.subtract(b, a) * metres
+                d = math.hypot(*v)
+                if not 0 < d <= limit:
+                    continue
+                facing = min(u @ v / (math.hypot(*u) * d), -(w @ v) / (math.hypot(*w) * d))
+                if facing > 0.8:
+                    found.append((d, name, i, j, p, a, b))
+    found.sort(key=lambda f: f[0])
+    links, used = [], set()
+    for d, name, i, j, p, a, b in found:
+        if (name, i) in used and (name, j) in used:
+            continue
+        used.update(((name, i), (name, j)))
+        line = LineString([a, b])
+        if d > MAX_BREAK_M:                      # the other side of the road may run through here
+            beside = unary_union([ln for ln in by_name[name] if ln.distance(line) < 0.0003]).buffer(0.00018)
+            if line.intersection(beside).length > 0.7 * line.length:
+                continue
+        link = Piece({'highway': p.kind, 'name': name, 'ref': p.ref}, line)
+        link.borough = p.borough
+        links.append(link)
+    return links
+
+
+def date_pieces(pieces: list, manhattan) -> None:
+    on_island = shapely.contains(manhattan.buffer(0.0003), shapely.points([(p.mid.x, p.mid.y) for p in pieces]))
+    # A street counts as a main road if most of it is one, so its class changing on the way makes no difference.
+    main_rank, km = {}, {}
+    for street in same_streets([p for p in pieces if p.name]):
+        total = sum(p.line.length for p in street)
+        rank = max(r for r in range(4) if sum(p.line.length for p in street if p.rank >= r) * 2 >= total)
+        for p in street:
+            main_rank[id(p)], km[id(p)] = rank, total * 97
+    for p, island in zip(pieces, on_island):
+        if p.kind.endswith('_link'):
+            continue
+        if not p.name and p.kind not in ('motorway', 'trunk'):
+            continue                             # a bit of an intersection: dated by the streets it joins
+        p.year = None if p.borough else outer_highway_year(p)
+        for name, (west, south, east, north), year in dates.LATER_STRETCHES:
+            if p.name == name and west <= p.mid.x <= east and south <= p.mid.y <= north:
+                p.year = year
+        if p.year is None:
+            p.year = highway_year(p.name, p.ref, p.kind)
+        p.highway = p.year is not None
+        if p.year is None and not p.borough:
+            p.year = outer_road_year(p, main_rank.get(id(p), 0), km.get(id(p), 0))
+        known = dates.STREET_YEARS.get(p.borough, {}).get(p.name)
+        if p.year is not None:
+            continue
+        if isinstance(known, list):
+            place = street_number(p.mid.x, p.mid.y)[0] if p.borough == 'Manhattan' else p.mid.y
+            p.year = max((k for k in known if k[0] <= place), default=known[0])[1]
+        elif known:
+            p.year = known
+        elif island and p.borough == 'Manhattan':
+            p.year = round_year(grid_year(p.name, p.mid.x, p.mid.y))
+        else:
+            lead = dates.MAIN_ROAD_LEAD_YEARS if main_rank.get(id(p), 0) >= 2 else 0
+            p.year = round_year(area_year(p.mid.x, p.mid.y) - lead)
+    join_unnamed_highways(pieces)
+    pieces[:] = open_without_holes(pieces)
+    date_ramps(pieces)
+    pieces[:] = open_connected(pieces)
+
+
+_OUTER_ROADS = [(re.compile(pattern), year) for pattern, year in dates.OUTER_ROADS]
+_MODERN_ROAD = re.compile(dates.MODERN_ROAD)
+
+
+def outer_road_year(p, rank: int, km: float):
+    """Year of a road outside the boroughs: its own entry, or that of the old country roads for a
+    through road. ``rank`` and ``km``: of the whole street it is part of."""
+    if in_region(p.mid.x, p.mid.y):
+        known = dates.STREET_YEARS[''].get(p.name)
+        if known:
+            return known
+    for pattern, year in _OUTER_ROADS:
+        if pattern.fullmatch(p.name):
+            return year if rank or km > 1 else None
+    by_area = area_year(p.mid.x, p.mid.y) - (dates.MAIN_ROAD_LEAD_YEARS if rank else 0)
+    if rank and _MODERN_ROAD.fullmatch(p.name):
+        return round_year(max(by_area, dates.MODERN_ROAD_FIRST))
+    if rank and (p.ref or km > dates.THROUGH_ROAD_KM):
+        return round_year(min(by_area, dates.THROUGH_ROAD_YEARS[rank]))
+    return round_year(by_area)
+
+
+def join_unnamed_highways(pieces: list) -> None:
+    """A nameless stretch of a highway opens with the named stretch of the same number it continues."""
+    at = collections.defaultdict(list)
+    for p in pieces:
+        if not p.name and p.ref and p.kind in ('motorway', 'trunk'):
+            for c in (p.line.coords[0], p.line.coords[-1]):
+                at[c].append(p)
+    todo = [p for p in pieces if p.name and p.ref and p.kind in ('motorway', 'trunk')]
+    done = set()
+    while todo:
+        p = todo.pop()
+        for c in (p.line.coords[0], p.line.coords[-1]):
+            for q in at.get(c, ()):
+                if id(q) not in done and set(q.ref.split(';')) & set(p.ref.split(';')):
+                    done.add(id(q))
+                    q.year = p.year
+                    todo.append(q)
+
+
+STEP = 25 / 100000            # degrees (about 25 m): the steps in which a street's opening is followed
+
+
+def open_without_holes(pieces: list) -> list:
+    """Make every street open as one growing stretch: at each place along it both sides open in the
+    same year, no block opens later than the blocks on both sides of it, and the stretches meet at
+    intersections. Pieces are cut where their year changes."""
+    later = {(name, year) for name, _place, year in dates.LATER_STRETCHES}
+    result = [p for p in pieces if p.year is None or not p.name or (p.name, p.year) in later]
+    names_at = collections.defaultdict(set)
+    for p in pieces:
+        for c in p.line.coords:
+            names_at[c].add(p.name)
+    for street in same_streets([
+            p for p in pieces if p.year is not None and p.name and (p.name, p.year) not in later]):
+        total = sum(p.line.length for p in street)
+        rank = max(r for r in range(4) if sum(p.line.length for p in street if p.rank >= r) * 2 >= total)
+        for p in street:
+            p.rank = rank                        # (one line weight along the whole street)
+        if len({p.year for p in street}) == 1:
+            result += street
+            continue
+        points = np.concatenate([np.asarray(p.line.coords) for p in street]) * (0.7585, 1.0)
+        centre = points.mean(axis=0)
+        axis = np.linalg.svd(points - centre, full_matrices=False)[2][0]
+
+        def along(coords):
+            return (np.asarray(coords) * (0.7585, 1.0) - centre) @ axis
+        start = float(((points - centre) @ axis).min())
+        steps = int((float(((points - centre) @ axis).max()) - start) / STEP) + 1
+        opens = np.full(steps, np.inf)
+        for p in street:
+            t = along(p.line.coords)
+            a, b = int((t.min() - start) / STEP), int((t.max() - start) / STEP)
+            opens[a:b + 1] = np.minimum(opens[a:b + 1], p.year)
+        holes = np.maximum(np.minimum.accumulate(opens), np.minimum.accumulate(opens[::-1])[::-1])
+        opens = np.minimum(opens, holes)
+        # Where the year changes, moved to the nearest intersection.
+        corners = np.unique([t for p in street for c, t in zip(p.line.coords, along(p.line.coords))
+                             if len(names_at[c]) > 1])
+        cuts, years = [], [opens[0]]
+        for k in range(1, steps):
+            if opens[k] != years[-1]:
+                at = start + k * STEP
+                if len(corners):
+                    nearest = float(corners[np.argmin(np.abs(corners - at))])
+                    at = nearest if abs(nearest - at) < 300 / 100000 else at
+                cuts.append(max(at, cuts[-1]) if cuts else at)
+                years.append(opens[k])
+        parts = [q for p in street for q in cut_piece(p, along(p.line.coords), cuts, years)]
+        oldest = {}
+        for q in parts:
+            for c in (q.line.coords[0], q.line.coords[-1]):
+                oldest[c] = min(oldest.get(c, q.year), q.year)
+        for q in parts:                          # slivers (where the street doubles back) go with their neighbours
+            if q.line.length < 40 / 100000:
+                q.year = min(oldest[q.line.coords[0]], oldest[q.line.coords[-1]])
+        result += parts
+    return result
+
+
+def cut_piece(p: Piece, t: np.ndarray, cuts: list, years: list) -> list:
+    """The parts of a piece between ``cuts`` (places along its street), each with its year."""
+    coords = [tuple(c) for c in p.line.coords]
+    corner = 45 / 100000                         # a vertex this near a cut is where the piece is cut
+    t = t.copy()
+    for cut in cuts:
+        k = int(np.argmin(np.abs(t - cut)))
+        if abs(t[k] - cut) < corner:             # (with the vertices in between, to keep their order)
+            t[(t >= min(t[k], cut)) & (t <= max(t[k], cut))] = cut
+    parts, now, zone = [], [coords[0]], None
+    for i in range(len(coords) - 1):
+        a, b = float(t[i]), float(t[i + 1])
+        inner = sorted((c for c in cuts if min(a, b) < c < max(a, b)), reverse=b < a)
+        marks = [a] + inner + [b]
+        for m0, m1 in zip(marks, marks[1:]):
+            here = int(np.searchsorted(cuts, (m0 + m1) / 2, side='right'))
+            if m0 == m1 and zone is not None:
+                here = zone
+            if zone is not None and years[here] != years[zone]:
+                parts.append((years[zone], now))
+                now = [now[-1]]
+            zone = here
+            f = 1.0 if m1 == b else (m1 - a) / (b - a)
+            now.append(coords[i + 1] if f == 1.0 else tuple(
+                u + (v - u) * f for u, v in zip(coords[i], coords[i + 1])))
+    parts.append((years[zone], now))
+    result = []
+    for year, line in parts:
+        if len(set(line)) > 1:
+            q = Piece({'highway': p.kind, 'name': p.name, 'ref': p.ref}, LineString(line))
+            q.borough, q.year, q.rank, q.highway = p.borough, int(year), p.rank, p.highway
+            result.append(q)
+    return result
+
+
+def date_ramps(pieces: list) -> None:
+    """Ramps and nameless bits of intersections open with the newest road that their connected group joins."""
+    joined = collections.defaultdict(list)             # point -> years of the streets through it
+    for p in pieces:
+        if p.year is not None:
+            for c in p.line.coords:
+                joined[c].append(p.year)
+    ramps = [p for p in pieces if p.year is None]
+    parent = list(range(len(ramps)))
+
+    def find(a):
+        while parent[a] != a:
+            parent[a] = parent[parent[a]]
+            a = parent[a]
+        return a
+
+    at = {}
+    for i, p in enumerate(ramps):
+        for c in p.line.coords:
+            if c in at:
+                parent[find(i)] = find(at[c])
+            at[c] = i
+    newest = {}
+    for i, p in enumerate(ramps):
+        years = [y for c in (p.line.coords[0], p.line.coords[-1]) for y in joined.get(c, ())]
+        if years:
+            newest[find(i)] = max(newest.get(find(i), 0), max(years))
+    for i, p in enumerate(ramps):
+        p.year = newest.get(find(i), dates.MOTORWAY_DEFAULT if 'motorway' in p.kind else dates.UNNAMED_ROAD_DEFAULT)
+
+
+VILLAGE = 1.0 / 97            # degrees (1 km of streets): groups at least this long get a road to the others
+JOIN = 15 / 100000            # an end this near another street meets it (side streets were simplified)
+SIDE_STREET_COST = 2.5        # a road to a village rather follows today's main roads
+
+
+def open_connected(pieces: list) -> list:
+    """Let no street open joined to nothing. Year by year, a group of new streets that touches none
+    of the older ones waits until one does; a larger group (a village) gets a road to them at once:
+    the shortest way along today's streets opens with it, as one does to both ends of a new bridge.
+    Bridges and highways join nothing here, so each island grows from its own first streets."""
+    streets = [i for i, p in enumerate(pieces) if not p.highway and not p.kind.startswith(('motorway', 'trunk'))]
+    coords = {i: list(pieces[i].line.coords) for i in streets}
+    uses = collections.Counter(c for i in streets for c in set(coords[i]))
+    # Ends that stop just short of another street count as its nearest corner.
+    meets, lines = {}, [pieces[i].line for i in streets]
+    tree = shapely.STRtree(lines)
+    loose = [(i, end) for i in streets for end in (coords[i][0], coords[i][-1]) if uses[end] == 1]
+    if loose:
+        for a, b in tree.query(shapely.points([end for _i, end in loose]), predicate='dwithin', distance=JOIN).T:
+            i, end = loose[a]
+            other = streets[b]
+            if other != i:
+                meets.setdefault(end, []).append(min(coords[other], key=lambda c: math.dist(c, end)))
+    bridge_ends = collections.defaultdict(set)         # year -> ends of bridges on a street
+    for p in pieces:
+        if p.highway and p.name in dates.CROSSING_YEARS and not p.kind.startswith('motorway'):
+            bridge_ends[p.year].update(c for c in (p.line.coords[0], p.line.coords[-1]) if c in uses)
+    shared = {c for c, n in uses.items() if n > 1} | {c for ends in bridge_ends.values() for c in ends} | set(meets) | {c for near in meets.values() for c in near}
+    joints = {i: [k for k, c in enumerate(coords[i]) if c in shared] for i in streets}
+    at = collections.defaultdict(list)                 # corner -> [(piece, place along it)]
+    for i in streets:
+        for k in joints[i]:
+            at[coords[i][k]].append((i, k))
+    for end, near in list(meets.items()):
+        for c in near:
+            meets.setdefault(c, []).append(end)
+    along = {}
+
+    def distance(i, k0, k1):
+        if i not in along:
+            total, marks = 0.0, [0.0]
+            for a, b in zip(coords[i], coords[i][1:]):
+                total += math.dist(a, b)
+                marks.append(total)
+            along[i] = marks
+        return abs(along[i][k1] - along[i][k0])
+
+    # Groups of open streets (union-find over the corners they reach).
+    parent, length, joined, waiting = {}, collections.Counter(), set(), collections.defaultdict(list)
+
+    def find(c):
+        root = c
+        while parent[root] != root:
+            root = parent[root]
+        while parent[c] != root:
+            parent[c], c = root, parent[c]
+        return root
+
+    def merge(a, b):
+        a, b = find(a), find(b)
+        if a == b:
+            return
+        if len(waiting[a]) < len(waiting[b]):
+            a, b = b, a
+        parent[b] = a
+        length[a] += length.pop(b, 0)
+        waiting[a] += waiting.pop(b, [])
+        if b in joined:
+            joined.discard(b)
+            joined.add(a)
+
+    def add(corners, size):
+        """Open a street through these corners; the group it is now in."""
+        for c in corners:
+            if c not in parent:
+                parent[c] = c
+            for near in meets.get(c, ()):
+                if near in parent:
+                    merge(c, near)
+        for c in corners[1:]:
+            merge(corners[0], c)
+        root = find(corners[0])
+        length[root] += size
+        return root
+
+    def way_to_others(corners):
+        """Shortest way (pieces with the stretch used) from these corners to a joined group; None without one."""
+        best, heap, seen = {}, [], set()
+        for c in corners:
+            best[c] = 0.0
+            heap.append((0.0, c, None, None))
+        heapq.heapify(heap)
+        came = {}
+        while heap:
+            cost, c, before, step = heapq.heappop(heap)
+            if c in seen:
+                continue
+            seen.add(c)
+            came[c] = before, step
+            if c in parent and find(c) in joined:
+                way = []
+                while c is not None:
+                    before, step = came[c]
+                    if step:
+                        way.append(step)
+                    c = before
+                return way
+            steps = [(near, 1e-7, None) for near in meets.get(c, ())]
+            for i, k in at[c]:
+                weight = 1.0 if pieces[i].rank else SIDE_STREET_COST
+                place = joints[i].index(k)
+                for other in joints[i][max(0, place - 1):place + 2]:
+                    if other != k:
+                        steps.append((coords[i][other], distance(i, k, other) * weight, (i, min(k, other), max(k, other))))
+            for d, extra, step in steps:
+                if d not in seen and cost + extra < best.get(d, math.inf):
+                    best[d] = cost + extra
+                    heapq.heappush(heap, (cost + extra, d, c, step))
+        return None
+
+    def open_road(way):
+        for i, k0, k1 in way or ():
+            stretches[i].append((k0, k1, year))
+            add([coords[i][k] for k in joints[i] if k0 <= k <= k1], 0.0)
+
+    by_year = collections.defaultdict(list)
+    for i in streets:
+        by_year[pieces[i].year].append(i)
+    delayed, stretches = 0, collections.defaultdict(list)
+    for year in sorted(set(by_year) | set(bridge_ends)):
+        for i in by_year.get(year, ()):
+            corners = [coords[i][k] for k in joints[i]]
+            if corners:                                # (else it touches nothing even today: left as it is)
+                waiting[add(corners, pieces[i].line.length)].append(i)
+        for group in sorted((g for g in waiting if waiting[g] and g not in joined), key=lambda g: -length[g]):
+            if group not in parent or find(group) != group or group in joined or length[group] < VILLAGE:
+                continue
+            open_road(way_to_others({coords[i][k] for i in waiting[group] for k in joints[i]}))
+            joined.add(find(group))                    # (without a way: the first streets of an island)
+        for end in bridge_ends.get(year, ()):
+            if end not in parent or find(end) not in joined:
+                open_road(way_to_others({end}))
+        for group in list(joined):
+            for i in waiting.pop(group, ()):
+                if pieces[i].year < year:
+                    pieces[i].year = year
+                    delayed += 1
+    print(f'{delayed} pieces wait for a street that joins them; {sum(map(len, stretches.values()))} stretches of '
+          'road opened early to reach a village or bridge', flush=True)
+    # Pieces that touch no other street even today open no earlier than the streets nearest to them.
+    alone = [i for i in streets if not joints[i]] + [i for w in waiting.values() for i in w]
+    others = sorted(set(streets) - set(alone))
+    tree = shapely.STRtree([pieces[i].line for i in others])
+    for i in alone:
+        near = tree.query_nearest(pieces[i].line)
+        pieces[i].year = max(pieces[i].year, min(pieces[others[k]].year for k in near))
+    result = []
+    for i, p in enumerate(pieces):
+        if i not in stretches:
+            result.append(p)
+            continue
+        points = coords[i]
+        years = [min([p.year] + [y for k0, k1, y in stretches[i] if k0 <= s < k1]) for s in range(len(points) - 1)]
+        start = 0
+        for s in range(1, len(years) + 1):
+            if s == len(years) or years[s] != years[start]:
+                q = Piece({'highway': p.kind, 'name': p.name, 'ref': p.ref}, LineString(points[start:s + 1]))
+                q.borough, q.year, q.rank = p.borough, years[start], p.rank
+                result.append(q)
+                start = s
+    return result
+
+
+def bridge_gaps(borough: str, name: str, lines: list) -> list:
+    """Straight links over the gaps of an old road, whose missing blocks are plazas or carry another name today."""
+    parts = [g for g in getattr(unary_union([ln.buffer(0.00006) for ln in lines]), 'geoms', ())]
+    links = []
+    while len(parts) > 1:
+        best = min(((parts[i].distance(parts[j]), i, j) for i in range(len(parts)) for j in range(i)), default=None)
+        if best is None or best[0] > MAX_GAP:
+            break
+        _d, i, j = best
+        a, b = nearest_points(parts[i], parts[j])
+        # from line to line, not between the buffers
+        inside_i = min(lines, key=lambda ln: ln.distance(a))
+        inside_j = min(lines, key=lambda ln: ln.distance(b))
+        a, b = nearest_points(inside_i, a)[0], nearest_points(inside_j, b)[0]
+        if a.distance(b) > 0:
+            links.append(LineString([a, b]))
+            print(f'  {borough} {name}: bridged {a.distance(b) * 1e5:.0f} m at {a.y:.4f}, {a.x:.4f}')
+        merged = unary_union([parts[i], parts[j], LineString([a, b]).buffer(0.00006)])
+        parts = [p for k, p in enumerate(parts) if k not in (i, j)] + [merged]
+    return links
+
+
+def build_streets(pieces: list) -> list:
+    """[(name, rank, year, line)]: the pieces of a street with the same year joined into long lines."""
+    groups, ranks = collections.defaultdict(list), collections.Counter()
+    for p in pieces:
+        groups[p.borough, p.name, p.year].append(p.line)
+        ranks[p.borough, p.name, p.year] = max(ranks[p.borough, p.name, p.year], p.rank)
+    for borough, names in dates.STREET_YEARS.items():
+        if not borough:
+            continue
+        for name, known in names.items():
+            oldest = known if isinstance(known, int) else min(y for _s, y in known)
+            keys = [k for k in groups if k[0] == borough and k[1] == name and k[2] <= OLD_ROAD]
+            if oldest > OLD_ROAD or not keys:
+                continue
+            lines = [ln for k in keys for ln in groups[k]]
+            beside = groups.get((borough, 'Union Square West', 1703), []) if name == 'Broadway' else []
+            latest = max(k[2] for k in keys)
+            groups[borough, name, latest].extend(bridge_gaps(borough, name, lines + beside))
+    streets = []
+    for (borough, name, year), lines in groups.items():
+        rank = ranks[borough, name, year]
+        merged = linemerge(lines) if len(lines) > 1 else lines[0]
+        for line in getattr(merged, 'geoms', [merged]):
+            streets.append((name, rank, year, line))
+    streets.sort(key=lambda s: (s[1], s[2], s[0]))
+    return streets
+
+
+def load_parks(land: list) -> list:
+    """[(name, kind, year, polygon)], largest first so that a park inside another is still drawn."""
+    ground, parks = unary_union(land), []
+    shapely.prepare(ground)
+    seen = set()
+    for element in (e for key in MAP['parks'] for e in fetch(key)):
+        if (element['type'], element['id']) in seen:
+            continue
+        seen.add((element['type'], element['id']))
+        shape = element_area(element)
+        if shape is None or shape.is_empty:
+            continue
+        shape = (shape if ground.contains(shape) else shape.intersection(ground)).simplify(0.00003)
+        tags = element['tags']
+        name = tags.get('name') or ''
+        kind = 'cemetery' if tags.get('landuse') == 'cemetery' else tags.get('leisure') or 'nature_reserve'
+        kind = kind if kind in dates.PARK_DEFAULTS else 'park'
+        year = dates.PARK_YEARS.get(name, dates.PARK_DEFAULTS[kind])
+        parks += [(name, kind, year, p) for p in polygons(shape) if p.area > 1.5e-7]     # about 1,400 m2
+    parks.sort(key=lambda p: -p[3].area)
+    undated = [f'{n} ({k})' for n, k, _y, p in parks if n not in dates.PARK_YEARS and p.area > 6e-5]
+    print(f'{len(parks)} park areas; large ones with only a default year: {undated}')
+    return parks
+
+
+def load_places() -> tuple:
+    """The grounds of the game's special locations (the map preset's SPECIAL_LOCATIONS), with the
+    game's own years: ([(name, opens, closes, polygon)], [(opens, closes, runway line)])."""
+    grounds, runways, found = [], [], collections.Counter()
+    for element in (e for key in MAP['places'] for e in fetch(key)):
+        tags = element['tags']
+        runway = tags.get('aeroway') == 'runway' and element['type'] == 'way'
+        shape = LineString([(p['lon'], p['lat']) for p in element['geometry']]) if runway else element_area(element)
+        if shape is None or shape.is_empty:
+            continue
+        middle = shape.centroid
+        for loc in SPECIAL_LOCATIONS:
+            if ('aeroway' in tags) != (loc['kind'] == 'airport'):
+                continue
+            km = math.hypot((middle.x - loc['lon']) * 84.2, (middle.y - loc['lat']) * 111)
+            if km > loc['radius_km'] * 1.6:
+                continue
+            found[loc['name']] += 1
+            years = loc['opens'], loc.get('closes') or 0
+            if runway:
+                runways.append((*years, shape))
+            else:
+                grounds += [(tags.get('name') or '', *years, p) for p in polygons(shape.simplify(0.00003))]
+    grounds.sort(key=lambda g: -g[3].area)             # terminals over the airfield
+    print('special locations with grounds:', dict(found), '; marker only:',
+          [loc['name'] for loc in SPECIAL_LOCATIONS if not found[loc['name']]])
+    return grounds, runways
+
+
+# ---------------------------------------------------------------- output
+def pack(numbers: list) -> str:
+    """Whole numbers as text, small ones in one character: 5 bits at a time, the lowest first, a sixth
+    bit saying that more follow; the sign is the lowest bit. Quotes and backslashes are left out."""
+    out = []
+    for n in numbers:
+        n = int(n)
+        v = n * 2 if n >= 0 else -n * 2 - 1
+        while True:
+            c = (v & 31) | (32 if v > 31 else 0)
+            out.append(chr(c + 35 if c < 57 else c + 36))
+            v >>= 5
+            if not v:
+                break
+    return ''.join(out)
+
+
+def encode(coords) -> list:
+    """[lon, lat, dlon, dlat, ...] in 1e-5 degrees, each point relative to the one before."""
+    out, px, py = [], 0, 0
+    for x, y in coords:
+        ix, iy = round(x * 1e5), round(y * 1e5)
+        if out and (ix, iy) == (px, py):
+            continue
+        out += [ix - px, iy - py]
+        px, py = ix, iy
+    return out
+
+
+def encode_area(polygon) -> list:
+    return [encode(polygon.exterior.coords)] + [encode(r.coords) for r in polygon.interiors]
+
+
+def write_drawn(streets: list, land: list, lakes: list, parks: list, places: tuple) -> None:
+    names = sorted({s[0] for s in streets} | {p[0] for p in parks})
+    index = {n: i for i, n in enumerate(names)}
+    data = {
+        'area': encode(((AREA[0], AREA[1]), (AREA[2], AREA[3]))), 'names': names,
+        'land': [encode_area(p.simplify(0.00005)) for p in land],
+        'lakes': [encode_area(p.simplify(0.00005)) for p in lakes],
+        'parks': [[index[n], 1 if kind == 'cemetery' else 0, year, encode_area(p)] for n, kind, year, p in parks],
+        'grounds': [[opens, closes, encode_area(p)] for _n, opens, closes, p in places[0]],
+        'runways': [[opens, closes, encode(line.coords)] for opens, closes, line in places[1]],
+        'streets': [[index[n], rank, year, pack(encode(line.simplify(0.00003).coords))] for n, rank, year, line in streets],
+    }
+    with open(DRAWN_FILE, 'w', encoding='utf-8') as f:
+        f.write('// Generated by generate_nyc_historic_streets.py. Map data (c) OpenStreetMap contributors, ODbL.\n')
+        # A string for JSON.parse, all ASCII: the quickest for the browser to read.
+        text = json.dumps(data, separators=(',', ':'))
+        f.write('window.HISTORIC_STREETS = JSON.parse(' + json.dumps(text) + ');\n')
+
+
+def write_rules(streets: list) -> int:
+    """The street network for the game's rules, one entry per line."""
+    roads, used = {}, collections.Counter()
+    for name, _rank, year, line in streets:
+        street = name.replace(' ', '_').replace('~', '-')
+        used[street] += 1
+        line = line.segmentize(MAX_SEGMENT)
+        route = [[round(y, 6), round(x, 6)] for x, y in line.coords]
+        west, south, east, north = line.bounds
+        roads[f'{street}~{used[street]}'] = {
+            'street': street, 'year': year, 'removed_year': None, 'route': route,
+            'bounds': {'min_lat': south, 'max_lat': north, 'min_lon': west, 'max_lon': east},
+        }
+    save_dated_roads(RULES_FILE, roads)
+    return len(roads)
+
+
+def main() -> None:
+    land, lakes = load_land_and_lakes()
+    manhattan = next(p for p in land if p.contains(Point(-73.9654, 40.7829)))
+    boroughs = {}
+    for element in fetch('historic_boroughs'):
+        shape = element_area(element)
+        if shape is not None and shape.area > 1e-3:
+            boroughs[element['tags']['name'].replace('The ', '')] = shape
+            shapely.prepare(shape)
+    missing = {'Manhattan', 'Brooklyn', 'Queens', 'Bronx', 'Staten Island'} - set(boroughs)
+    if missing:
+        raise SystemExit(f'No boundary for {missing}')
+    pieces = cut_to_map(load_pieces(boroughs))
+    date_pieces(pieces, manhattan)
+    streets = build_streets(pieces)
+    write_drawn(streets, land, lakes, load_parks(land), load_places())
+    count = write_rules(streets)
+    print(f'{count} street lines; {os.path.getsize(DRAWN_FILE) / 1e6:.1f} MB drawn, '
+          f'{os.path.getsize(RULES_FILE) / 1e6:.1f} MB for the rules')
+    for year in (1830, 1850, 1870, 1890, 1910, 1930, 1950, 1970, 2026):
+        length = collections.Counter()
+        for p in pieces:
+            if p.year <= year:
+                length[p.borough or 'elsewhere'] += p.line.length * 97
+        print(f'  {year}: ' + ', '.join(f'{b} {km:.0f} km' for b, km in sorted(length.items())))
+
+
+if __name__ == '__main__':
+    main()

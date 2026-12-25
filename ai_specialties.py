@@ -74,9 +74,12 @@ PROFILES = {
         'min_route': 1.0, 'max_route': 5.0, 'top_population_fraction': 0.10,
         'extensions_before_new_line': None,
     },
+    # Light rail: short street lines inside the city, with a stop every few blocks (max_route_miles
+    # also for its extensions and for a company with much idle cash).
     LIGHT_RAIL: {
         'mode': 'rail', 'service': 'light', 'vehicle': 'light',
-        'min_route': None, 'max_route': 3.0, 'top_population_fraction': None,
+        'min_route': None, 'max_route': None, 'top_population_fraction': 0.10,
+        'min_route_miles': 0.5, 'max_route_miles': 1.75, 'stop_spacing_miles': 0.25, 'always_short': True,
         'extensions_before_new_line': None,
     },
     LOCAL_BUS: {
@@ -162,12 +165,40 @@ def specialty_of(player) -> Optional[str]:
 
 
 def specialties_of(player) -> tuple:
-    """All the company's specialties: one, or two in small games (see SMALL_GAME_AI_COUNT)."""
+    """All the company's specialties: one, or two in small games (see SMALL_GAME_AI_COUNT), and
+    any it took up later (branch_out)."""
     first = specialty_of(player)
     if first is None:
         return ()
     second = getattr(player, 'ai_second_line_specialty', None)
-    return (first, second) if second in SPECIALTIES and second != first else (first,)
+    own = [first]
+    for spec in (second, *(getattr(player, 'ai_extra_line_specialties', None) or ())):
+        if spec in SPECIALTIES and spec not in own:
+            own.append(spec)
+    return tuple(own)
+
+
+# What a company takes up when it has idle cash and nowhere left for its own kinds of line.
+# (Not ferries: their terminals cost more a year than most crossings earn.)
+BRANCH_OUT_ORDER = (COMMUTER_RAIL, CITY_RAIL, EXPRESS_BUS)
+# While trains are small and dear to keep, coaches come first.
+EARLY_BRANCH_OUT_ORDER = (EXPRESS_BUS, LOCAL_BUS, COMMUTER_RAIL, CITY_RAIL)
+EARLY_BRANCH_OUT_LAST_YEAR = 1849
+
+
+def branch_out(ops, player) -> Optional[str]:
+    """Add another kind of line to the ones the company builds (None: nothing left to add)."""
+    if not (player.get_line_names() or []):
+        return None   # (its first line is of its own kind)
+    game = ops.get_game() if ops is not None and hasattr(ops, 'get_game') else None
+    allowed = map_allowed_specialties(_game_preset_name(game))
+    own = specialties_of(player)
+    early = int(ops.get_year()) <= EARLY_BRANCH_OUT_LAST_YEAR
+    for spec in (EARLY_BRANCH_OUT_ORDER if early else BRANCH_OUT_ORDER):
+        if spec in allowed and spec not in own:
+            player.ai_extra_line_specialties = list(getattr(player, 'ai_extra_line_specialties', None) or []) + [spec]
+            return spec
+    return None
 
 
 def _ai_player_count(game) -> int:
@@ -413,7 +444,8 @@ def max_lines(specialty: Optional[str]) -> Optional[int]:
 
 
 def _rail_vehicle_class(trainset) -> str:
-    """'heavy', 'metro' or 'light' from the locomotive's attributes (no names)."""
+    """'heavy', 'metro' or 'light' from the locomotive's attributes (no names). Light: cars that run
+    on their own in the street, drawn by horses or fed by an overhead wire (horsecars, trolleys, LRVs)."""
     loco = getattr(trainset, 'locomotive', None)
     if loco is None:
         return 'metro'
@@ -422,7 +454,8 @@ def _rail_vehicle_class(trainset) -> str:
     hauls_cars = bool(getattr(loco, 'can_have_railcars', False))
     if hauls_cars and (own_capacity <= 0 or speed >= 80):
         return 'heavy'
-    if not hauls_cars and (speed <= 45 or own_capacity <= 80):
+    fuel = getattr(getattr(loco, 'fuel', None), 'name', getattr(loco, 'fuel', None))
+    if not hauls_cars and (getattr(loco, 'needs_overhead_wire', False) or fuel == 'Food'):
         return 'light'
     return 'metro'
 
@@ -453,5 +486,6 @@ def vehicle_score(wanted_class: str, vehicle, price: float) -> float:
         # Commuter trains: as many seats as possible, then speed for the long runs.
         return match + capacity * 4 + speed * 2 - price / 50.0
     if wanted_class == 'light':
-        return match - price  # cheap and plentiful
+        # The best street car on sale: seats and speed for the money.
+        return match + capacity + speed * 3 - price / 50.0
     return match + capacity * 2 - price / 50.0

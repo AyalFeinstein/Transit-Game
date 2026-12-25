@@ -137,6 +137,17 @@ def list_available_presets() -> list[str]:
     return get_registry().list_presets()
 
 
+def get_replacement_preset(preset_name: Optional[str]) -> Optional[str]:
+    """The map a new game gets when ``preset_name`` is asked for: the one it names in REPLACED_BY
+    (the replaced map is kept for the saved games that use it), or itself."""
+    return _preset_hook(preset_name, 'REPLACED_BY', None) or preset_name
+
+
+def list_new_game_presets() -> list[str]:
+    """The maps a new game can be played on: all but the replaced ones."""
+    return [name for name in list_available_presets() if get_replacement_preset(name) == name]
+
+
 def preset_has_water_areas(preset_name: str) -> bool:
     """Check if a preset provides custom water detection (is_water_location)."""
     if not preset_name:
@@ -182,7 +193,7 @@ def get_map_view_center(preset_name: str):
 
 def get_new_game_default_preset() -> str:
     """Map preselected in the new-game dialog: the one declaring NEW_GAME_DEFAULT, else the default map."""
-    for name in list_available_presets():
+    for name in list_new_game_presets():
         if _preset_hook(name, 'NEW_GAME_DEFAULT', False) is True:
             return name
     return DEFAULT_PRESET_NAME
@@ -270,6 +281,23 @@ def get_preset_bank_place_name(preset_or_map) -> Optional[str]:
     BANK_PLACE_NAME, else the map's display name."""
     name = _preset_name_of(preset_or_map)
     return _preset_hook(name, 'BANK_PLACE_NAME', None) or (get_map_display_name(name) if name else None)
+
+
+def get_preset_road_data_file(preset_or_map) -> Optional[str]:
+    """Dated street data file (.npz, see dated_roads; beside the game modules) the preset uses INSTEAD of its road
+    utils' main street data (preset ROAD_DATA_FILE), or None."""
+    return _preset_hook(_preset_name_of(preset_or_map), 'ROAD_DATA_FILE', None)
+
+
+def get_preset_historic_streets_file(preset_or_map) -> Optional[str]:
+    """File in static/ with the dated streets the map draws as its background (preset
+    HISTORIC_STREETS_FILE), or None for maps on ordinary map tiles."""
+    return _preset_hook(_preset_name_of(preset_or_map), 'HISTORIC_STREETS_FILE', None)
+
+
+def get_preset_borough_labels(preset_or_map) -> tuple:
+    """((name, lat, lon), ...) boroughs to name on the map besides its neighbourhoods and towns."""
+    return tuple(_preset_hook(_preset_name_of(preset_or_map), 'get_borough_labels', ()) or ())
 
 
 def get_preset_place_names(preset_or_map) -> tuple:
@@ -1324,9 +1352,12 @@ def get_preset_high_ground_checker(game_map):
     width = max(1, int(getattr(game_map, 'width', 0) or bounds.get('width') or 1))
     height = max(1, int(getattr(game_map, 'height', 0) or bounds.get('height') or 1))
 
+    # (looked up once: a route search asks about tens of thousands of spots)
+    ru_bounds = ru._get_bounds(game_map, None) if ru is not None and hasattr(ru, '_get_bounds') else None
+
     def _to_latlon(x, y):
         if ru is not None and hasattr(ru, '_grid_to_latlon'):
-            return ru._grid_to_latlon(x, y, game_map, None)
+            return ru._grid_to_latlon(x, y, game_map, ru_bounds)
         return (bounds['min_lat'] + (y / height) * (bounds['max_lat'] - bounds['min_lat']),
                 bounds['min_lon'] + (x / width) * (bounds['max_lon'] - bounds['min_lon']))
 

@@ -141,11 +141,12 @@ def _choose_starting_vehicles(ops, player, choices: list):
 
 
 def _create_line(ops, player, name: str, points: list, elevation_levels: list = None,
-                 is_ferry_line: bool = False, is_bus_line: bool = False, commuter_rail: bool = False):
+                 is_ferry_line: bool = False, is_bus_line: bool = False, commuter_rail: bool = False,
+                 upgrades: list = None):
     # (no caller cost and no fast path: the game prices and checks the route itself)
     return ops.create_line_complete(name, list(points or []), player, elevation_levels=elevation_levels,
                                     is_ferry_line=bool(is_ferry_line), is_bus_line=bool(is_bus_line),
-                                    commuter_rail=bool(commuter_rail))
+                                    commuter_rail=bool(commuter_rail), upgrades=list(upgrades or []))
 
 
 def _extend_line(ops, player, line_name: str, additional_points: list, extend_from_end: bool,
@@ -182,8 +183,15 @@ def _rename_line(ops, player, line, new_name: str):
     return ops.rename_line(_own_line(ops, player, line), new_name)
 
 
+def _duplicate_line(ops, player, line_name: str, new_name: str, stations: list = None):
+    _own_line(ops, player, line_name)
+    return ops.duplicate_line(player, line_name, new_name, stations)
+
+
 def _rename_station(ops, player, station, new_name: str):
     _own_station(ops, player, station)
+    if ops.station_owned_by_public_ta(station):
+        raise MoveError("That station belongs to the Public Transit Authority: only it can rename it")
     return ops.rename_station(station, new_name)
 
 
@@ -292,7 +300,11 @@ def _disassemble_trainset(ops, player, trainset):
 
 
 def _modify_station_lines(ops, player, station, add: list = None, remove: list = None):
-    """Have a station serve more of the player's lines, or stop serving some of them."""
+    """Have a station serve more of the player's lines (one of its own stations, or of the Public
+    Transit Authority's), or stop serving some of them."""
+    if add and not ops.station_owned_by_public_ta(station) and any(
+            p is not player for p in ops._station_players(station)):
+        raise MoveError("That station belongs to another company")
     for ln in list(add or []) + list(remove or []):
         _own_line_name(ops, player, ln)
     return ops.modify_station_lines(station, list(add or []), list(remove or []))
@@ -429,6 +441,7 @@ MOVES: dict[str, Callable] = {
     'expand_station': _expand_station,
     'close_station': _close_station,
     'rename_line': _rename_line,
+    'duplicate_line': _duplicate_line,
     'rename_station': _rename_station,
     'sell_line': _sell_line,
     'sell_line_segment': _sell_line_segment,
@@ -478,7 +491,7 @@ GAME_CHANGING_METHODS = frozenset({
     'assemble_trainset_complete', 'assign_trainset_to_line', 'assign_workers_to_build',
     'auto_assign_unassigned_workers', 'buy_line_by_purchase', 'buy_vehicle_complete', 'cancel_build',
     'close_station', 'create_line_complete', 'create_station_complete', 'create_station_immediate',
-    'deduct_player_money', 'expand_station_to_line', 'extend_line_complete', 'fire_workers',
+    'deduct_player_money', 'duplicate_line', 'expand_station_to_line', 'extend_line_complete', 'fire_workers',
     'merge_players', 'modify_station_lines', 'remove_player_trainset',
     'remove_railcar_from_trainset_for_player', 'rename_line', 'rename_station', 'rent_workers_for_player',
     'repay_loan', 'reorder_build_queue', 'replace_trainset_locomotive_for_player', 'sell_line_complete',

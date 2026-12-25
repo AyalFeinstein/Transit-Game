@@ -116,7 +116,7 @@ def registry_to_vehicles_data(registry) -> dict:
     }
 
 
-from vehicle_names import canonical_vehicle_name, renamed_vehicle_name
+from vehicle_names import canonical_car_name, canonical_vehicle_name, renamed_vehicle_name
 
 
 def _dict_to_locomotive(d: dict) -> Locomotive:
@@ -141,7 +141,7 @@ def _new_locomotive(d: dict) -> Locomotive:
         year_introduced=d.get("year_introduced"),
         can_have_railcars=bool(d.get("can_have_railcars", True)),
         max_cars=d.get("max_cars"),
-        associated_railcar_name=canonical_vehicle_name(d.get("associated_railcar_name")),
+        associated_railcar_name=canonical_car_name(d.get("associated_railcar_name")),
         quality=float(d.get("quality", 1.0)),
         base_price=d.get("base_price"),
         obselete_by=canonical_vehicle_name(d.get("obsolete_by")),
@@ -151,7 +151,7 @@ def _new_locomotive(d: dict) -> Locomotive:
 
 def _dict_to_railcar(d: dict) -> Railcar:
     return Railcar(
-        name=canonical_vehicle_name(d["name"]),
+        name=canonical_car_name(d["name"]),
         object_id=int(d.get("object_id", 0)),
         capacity=int(d.get("capacity", 60)),
         maitnance_costs=int(d.get("maitnance_costs", 50)),

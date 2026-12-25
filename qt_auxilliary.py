@@ -324,9 +324,10 @@ def filter_population_within_bounds(population_data, min_lat, max_lat, min_lon, 
     return filtered
 
 
-def grid_point_to_map_latlon(x: float, y: float, game_map) -> list | None:
-    """Convert one grid point to [lat, lon] for map overlay."""
-    view = compute_map_view_config(game_map)
+def grid_point_to_map_latlon(x: float, y: float, game_map, view: MapViewConfig = None) -> list | None:
+    """Convert one grid point to [lat, lon] for map overlay (``view``: the map's, if already worked out)."""
+    if view is None:
+        view = compute_map_view_config(game_map)
     if view.use_preset_bounds:
         lat = view.preset_min_lat + y * view.preset_lat_scale
         lon = view.preset_min_lon + x * view.preset_lon_scale
@@ -346,6 +347,7 @@ def grid_route_to_map_line_points(route, game_map, min_lat, max_lat, min_lon, ma
     kept for callers; Leaflet draws off-screen parts itself.)
     """
     line_points = []
+    view = compute_map_view_config(game_map)
     for point in route or []:
         if isinstance(point, (list, tuple)) and len(point) >= 2:
             x, y = float(point[0]), float(point[1])
@@ -353,7 +355,7 @@ def grid_route_to_map_line_points(route, game_map, min_lat, max_lat, min_lon, ma
             x, y = float(point.x), float(point.y)
         else:
             continue
-        latlon = grid_point_to_map_latlon(x, y, game_map)
+        latlon = grid_point_to_map_latlon(x, y, game_map, view)
         if latlon:
             line_points.append(latlon)
     return line_points
@@ -400,6 +402,44 @@ def build_roads_overlay_data(game_map, view: MapViewConfig, current_year: int, m
     if len(roads_data) > max_roads:
         roads_data = roads_data[:max_roads]
     return roads_data
+
+
+def historic_streets_scripts(game_map) -> str:
+    """Script tags loading the map's dated-street background, or '' for maps on ordinary tiles."""
+    from map_preset_loader import get_preset_historic_streets_file
+    data_file = get_preset_historic_streets_file(game_map)
+    if not data_file:
+        return ''
+    static_dir = _PROJECT_ROOT / "static"
+    return ''.join(f'<script src="{(static_dir / name).as_uri()}"></script>'
+                   for name in (data_file, 'historic_streets_layer.js'))
+
+
+def map_place_labels(game_map) -> list:
+    """[{name, lat, lon, kind}] of the places to name on a map with dated streets (ordinary tiles
+    bring their own names), the most important first: boroughs, then towns and neighbourhoods by
+    the people living around them. ``kind``: 'borough', 'town' or 'neighborhood'."""
+    from map_preset_loader import get_preset_borough_labels, get_preset_historic_streets_file, get_preset_place_names
+    if not get_preset_historic_streets_file(game_map):
+        return []
+    import numpy as np
+    view = compute_map_view_config(game_map)
+    labels = [{'name': n, 'lat': lat, 'lon': lon, 'kind': 'borough'}
+              for n, lat, lon in get_preset_borough_labels(game_map)]
+    cells = list((game_map.population or {}).items())
+    people = np.array([p for _c, p in cells], dtype=float)
+    spots = np.array([grid_point_to_map_latlon(c[0], c[1], game_map, view) or (0.0, 0.0) for c, _p in cells],
+                     dtype=float).reshape(-1, 2)
+    places = []
+    for place in get_preset_place_names(game_map):
+        name, lat, lon = place[:3]
+        if not (view.min_lat <= lat <= view.max_lat and view.min_lon <= lon <= view.max_lon):
+            continue
+        km = np.hypot((spots[:, 0] - lat) * 111.0, (spots[:, 1] - lon) * 84.0) if len(cells) else np.zeros(0)
+        places.append((float(people[km <= 2.0].sum()) if len(cells) else 0.0,
+                       {'name': name, 'lat': lat, 'lon': lon, 'kind': 'town' if len(place) > 3 else 'neighborhood'}))
+    places.sort(key=lambda item: -item[0])
+    return labels + [label for _people, label in places]
 
 
 def ensure_game_map_timeline(game_map) -> None:
@@ -759,6 +799,9 @@ def build_osm_map_html(
     player_colors_hex_json: str,
     special_locations_json: str = "[]",
     player_names_json: str = "{}",
+    historic_scripts: str = "",
+    current_year: int = 1830,
+    place_labels_json: str = "[]",
 ) -> str:
     """Assemble Leaflet map HTML/JS from pre-serialized overlay data."""
     min_zoom = view.min_zoom
@@ -806,6 +849,12 @@ def build_osm_map_html(
         .map-key input {{ margin: 0 4px 0 0; vertical-align: middle; }}
         .map-key .swatch {{ display: inline-block; width: 10px; height: 10px; border: 1px solid #555;
             margin-right: 4px; vertical-align: middle; }}
+        .place-label {{ pointer-events: none !important; white-space: nowrap; }}
+        .place-label span {{ position: absolute; transform: translate(-50%, -50%); line-height: 1; font-family: sans-serif;
+            color: #4a4038; opacity: 0.85; text-shadow: 0 0 2px #fff, 0 0 2px #fff, 0 0 3px #fff, 0 0 4px #fff; }}
+        .place-label .borough {{ font-weight: bold; letter-spacing: 2px; text-transform: uppercase; color: #6b5a48; }}
+        .place-label .town {{ font-weight: bold; }}
+        .place-label .neighborhood {{ font-style: italic; }}
         /* While a line is being drawn or extended, labels and special-location markers let clicks
            through to the map, so a click places a point where it lands. */
         #map.route-drawing .special-location, #map.route-drawing .special-location *,
@@ -850,6 +899,7 @@ def build_osm_map_html(
     <script>
         {leaflet_js}
     </script>
+    {historic_scripts}
     <script>
         var mapInstance = null;
         function ensureMapContainerSize() {{
@@ -885,6 +935,12 @@ def build_osm_map_html(
                     keyboard: true
                 }}).setView([{center_lat}, {center_lon}], {zoom_level});
             
+            // Maps with dated streets draw their own background; the others show OpenStreetMap tiles.
+            var historicStreets = !!(window.HISTORIC_STREETS && window.addHistoricStreets);
+            if (historicStreets) {{
+                window.addHistoricStreets(mapInstance, window.HISTORIC_STREETS, {int(current_year)},
+                                          {{ minZoom: {min_zoom}, maxZoom: {max_zoom} }});
+            }}
             // OpenStreetMap tiles (standard OSM display)
             var osmTiles = L.tileLayer('https://tile.openstreetmap.org/{{z}}/{{x}}/{{y}}.png', {{
                 attribution: '© <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors',
@@ -894,7 +950,8 @@ def build_osm_map_html(
                 tileSize: 256,
                 zoomOffset: 0,
                 keepBuffer: 4  // keep nearby tiles when panning instead of fetching them again
-            }}).addTo(mapInstance);
+            }});
+            if (!historicStreets) osmTiles.addTo(mapInstance);
             // OSM's tile servers answer 403 to some clients (usage policy / blocked networks):
             // after a few failed tiles switch to a fallback basemap so the map is never blank.
             var osmTileErrors = 0;
@@ -1062,6 +1119,22 @@ def build_osm_map_html(
                 .openOn(mapInstance);
         }};
         function renderMapLinesOntoMap(linesToRender, layerBucket) {{
+        // Names of lines that end at the same place are written under each other.
+        // (Lines are drawn one at a time: the names already on the map say which row is free.)
+        function lineNameMarker(p, html, opts) {{
+            var place = Number(p[0]).toFixed(4) + ',' + Number(p[1]).toFixed(4);
+            var shown = window._lineNameMarkers = (window._lineNameMarkers || []).filter(function(m) {{ return m._map !== null; }});
+            var taken = {{}};
+            shown.forEach(function(m) {{ if (m._namePlace === place) taken[m._nameRow] = true; }});
+            var row = 0;
+            while (taken[row]) row++;
+            var marker = L.marker([p[0], p[1]], Object.assign({{ icon: L.divIcon({{
+                className: 'line-end-label', html: html, iconSize: null, iconAnchor: [0, -11 * row] }}) }}, opts));
+            marker._namePlace = place;
+            marker._nameRow = row;
+            shown.push(marker);
+            return marker;
+        }}
         linesToRender.forEach(function(line) {{
                 var isUnderConstruction = line.under_construction || false;
                 var ownerId = line.owner_id !== undefined ? line.owner_id : -1;
@@ -1178,8 +1251,8 @@ def build_osm_map_html(
                         mapInstance.getPane('lineLabels').style.pointerEvents = 'none';
                     }}
                     var labelOpts = {{ pane: 'lineLabels', interactive: false, keyboard: false }};
-                    var mk1 = L.marker([first[0], first[1]], Object.assign({{ icon: L.divIcon({{ className: 'line-end-label', html: labelHtml, iconSize: null, iconAnchor: [0, 0] }}) }}, labelOpts));
-                    var mk2 = L.marker([last[0], last[1]], Object.assign({{ icon: L.divIcon({{ className: 'line-end-label', html: labelHtml, iconSize: null, iconAnchor: [0, 0] }}) }}, labelOpts));
+                    var mk1 = lineNameMarker(first, labelHtml, labelOpts);
+                    var mk2 = lineNameMarker(last, labelHtml, labelOpts);
                     mk1._ownerId = ownerId;
                     mk2._ownerId = ownerId;
                     window._ownedLineLayers = (window._ownedLineLayers || []).concat([mk1, mk2]);
@@ -1386,13 +1459,54 @@ def build_osm_map_html(
                     marker._specialLoc = loc;
                     window._specialMarkers.push(marker);
                     marker.bindPopup('<div><b>' + escapeSpecialHtml(loc.symbol + ' ' + loc.name) + '</b><br>' +
-                        escapeSpecialHtml(loc.kind) + '<br>People: ' + Math.round(loc.pop || 0).toLocaleString('en-US') + '</div>');
+                        escapeSpecialHtml(loc.kind) + '<br>People: ' + Math.round(loc.pop || 0).toLocaleString('en-US') +
+                        '<br>They come and go home ' + (loc.event_days ? 'on ' + loc.event_days + ' event days a year' : 'every day') + '</div>');
                     marker.addTo(mapInstance);
                     layers.push(marker);
                 }});
             }}
             var specialLocationsData = {special_locations_json};
             window._mapSpecialStore = window._diffMapLayers({{}}, specialLocationsData, renderSpecialLocationsOntoMap);
+            // Names of boroughs, towns and neighbourhoods, over the dots and lines but under stations. At each zoom the
+            // most important names that do not meet another are written; more appear on zooming in.
+            // Boroughs give way to their neighbourhoods from PLACE_NEIGHBORHOOD_ZOOM + 2.
+            var placeLabels = {place_labels_json}, PLACE_NEIGHBORHOOD_ZOOM = 12;
+            var placeChosen = {{}}, placeShown = {{}};
+            mapInstance.createPane('placeNames');
+            mapInstance.getPane('placeNames').style.zIndex = 450;
+            mapInstance.getPane('placeNames').style.pointerEvents = 'none';
+            function placeLabelsAt(zoom) {{
+                if (placeChosen[zoom]) return placeChosen[zoom];
+                var taken = [], out = placeChosen[zoom] = [];
+                placeLabels.forEach(function(p, index) {{
+                    if (p.kind === 'neighborhood' && zoom < PLACE_NEIGHBORHOOD_ZOOM) return;
+                    if (p.kind === 'borough' && zoom >= PLACE_NEIGHBORHOOD_ZOOM + 2) return;
+                    var px = (p.kind === 'borough' ? 13 : p.kind === 'town' ? 11 : 10) + (zoom >= 14 ? 2 : 0);
+                    var at = mapInstance.project([p.lat, p.lon], zoom);
+                    var w = p.name.length * px * (p.kind === 'borough' ? 0.45 : 0.3) + 6, h = px * 0.7 + 4;
+                    var box = [at.x - w, at.y - h, at.x + w, at.y + h];
+                    if (taken.some(function(t) {{ return box[0] < t[2] && box[2] > t[0] && box[1] < t[3] && box[3] > t[1]; }})) return;
+                    taken.push(box);
+                    out.push({{ index: index, place: p, px: px }});
+                }});
+                return out;
+            }}
+            function refreshPlaceLabels() {{
+                var zoom = Math.round(mapInstance.getZoom()), view = mapInstance.getBounds().pad(0.2), now = {{}};
+                if (!window.mapHidePlaces) placeLabelsAt(zoom).forEach(function(l) {{
+                    if (!view.contains([l.place.lat, l.place.lon])) return;
+                    var key = zoom + ':' + l.index;
+                    now[key] = placeShown[key] || L.marker([l.place.lat, l.place.lon], {{
+                        pane: 'placeNames', interactive: false, keyboard: false,
+                        icon: L.divIcon({{ className: 'place-label', iconSize: [0, 0], html: '<span class="' + l.place.kind +
+                            '" style="font-size:' + l.px + 'px">' + escapeSpecialHtml(l.place.name) + '</span>' }})
+                    }}).addTo(mapInstance);
+                }});
+                Object.keys(placeShown).forEach(function(key) {{ if (!now[key]) mapInstance.removeLayer(placeShown[key]); }});
+                placeShown = now;
+            }}
+            mapInstance.on('zoomend moveend', refreshPlaceLabels);
+            refreshPlaceLabels();
             // Map key: switch stations, station and line name tags, population points, special locations and each company's
             // lines off for a while (just the view; the settings last until the map reloads).
             window.mapHiddenOwners = window.mapHiddenOwners || {{}};
@@ -1401,6 +1515,9 @@ def build_osm_map_html(
                 var el = document.getElementById('map');
                 if (kind === 'stations') {{
                     el.classList.toggle('hide-stations', !visible);
+                }} else if (kind === 'places') {{
+                    window.mapHidePlaces = !visible;
+                    refreshPlaceLabels();
                 }} else if (kind === 'line-names') {{
                     el.classList.toggle('hide-line-names', !visible);
                 }} else if (kind === 'station-names') {{
@@ -1460,6 +1577,7 @@ def build_osm_map_html(
                         window._populationRenderer._container.style.display === 'none');
                     html += row('population', 'Population points', popVisible);
                     html += row('special', 'Special locations', !window.mapHideSpecial);
+                    if (placeLabels.length) html += row('places', 'Place names', !window.mapHidePlaces);
                     Object.keys(owners).sort(function(a, b) {{ return a - b; }}).forEach(function(k) {{
                         var id = parseInt(k, 10);
                         var name = (window.mapPlayerNames || {{}})[k] || ('Company ' + (id + 1));
@@ -1665,6 +1783,16 @@ def build_osm_map_html(
             // out: the page queues a request, the game answers with applySnapResult).
             window.snapToStreets = window.snapToStreets || false;
             window.setSnapToStreets = function(on) {{ window.snapToStreets = !!on; }};
+            // A congressional district, outlined for 20 seconds.
+            window.showDistrict = function(corners, label) {{
+                if (window._districtBox) {{ mapInstance.removeLayer(window._districtBox); }}
+                clearTimeout(window._districtTimer);
+                const box = L.rectangle(corners, {{color: '#ffb300', weight: 3, fillOpacity: 0.12, interactive: false}});
+                window._districtBox = box.addTo(mapInstance);
+                box.bindTooltip(label, {{permanent: true, direction: 'center'}}).openTooltip();
+                mapInstance.fitBounds(box.getBounds(), {{maxZoom: 15}});
+                window._districtTimer = setTimeout(function() {{ mapInstance.removeLayer(box); }}, 20000);
+            }};
             window._snapSeq = window._snapSeq || 0;
             window.pendingSnapRequests = window.pendingSnapRequests || [];
             window._snapPointsById = window._snapPointsById || {{}};

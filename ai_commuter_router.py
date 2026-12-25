@@ -48,11 +48,16 @@ TOWN_EDGE_M = 250.0             # a section's first and last metres may run amon
 SAME_ROAD_M = 60.0              # crossings this close together are one road (divided roads, ramps)
 CROSSING_IGNORE_END_M = 12.0    # a crossing this close to a section's end is its junction, not a crossing
 STREET_CROSSING_PENALTY = 0.25  # extra cost (grid) per road crossed, so quieter paths win
-IN_TOWN_COST_FACTOR = 1.4       # following streets through a town instead of a straight step
+IN_TOWN_COST_FACTOR = 2.0       # following streets through a town instead of a straight step (lines leave town soon)
 IN_TOWN_MAX_DETOUR = 4.0        # longest street path for an in-town stretch, relative to straight
 WATER_COST_FACTOR = 3.0         # cost multiplier for steps over water
 MAX_WATER_RUN_MILES = 1.5       # longest stretch over water (a bridge), in real miles
 MAX_DETOUR = 1.5                # longest route considered, relative to the straight line (AI limit 1.55)
+HEURISTIC_WEIGHT = 1.6          # over 1: the search heads for the goal and is much faster, the route a little longer
+STRAIGHT_STEPS = (32, 24, 16, 12, 8, 6, 4, 3, 2)   # steps joined into one straight section, longest first
+CURVE_MIN_LEG_M = 500.0         # corners between open-country sections this long become curves,
+CURVE_TANGENT_M = 700.0         # which start at most this far before the corner
+CURVE_POINTS = 5
 DEFAULT_TIME_BUDGET_SEC = 20.0  # one route search gives up after this long
 MAX_SEARCH_ATTEMPTS = 6         # searches, each avoiding the in-town stretches streets could not route
 STREET_RUN_PIECE_GRID = min(10.0, MAX_ROUTE_SPAN_GRID - 1.0)  # longest single street routing request
@@ -87,7 +92,7 @@ class _Roads:
         self.polys: dict = {}
         self.ru = _road_utils(game_map)
         try:
-            self.ru._build_road_spatial_index(game_map)
+            self.ru._build_road_spatial_index(game_map, self.year)
         except Exception:
             pass
         self.index = getattr(self.ru, '_ROAD_SPATIAL_INDEX', None) or {}
@@ -111,23 +116,37 @@ class _Roads:
                 self.loaded_cells.add((clat, clon))
                 self._density.clear()  # densities near the new area change
                 for _name, road, i in self.index.get((clat, clon), ()):
+                    if road.get('year', 1800) > year:
+                        continue
                     key = (id(road), i)
                     if key in self.seen:
                         continue
                     self.seen.add(key)
-                    if road.get('year', 1800) > year:
-                        continue
                     removed = road.get('removed_year')
                     if removed is not None and removed <= year:
                         continue
-                    poly = self.polys.get(id(road))
-                    if poly is None:
-                        poly = self.polys[id(road)] = ru._road_grid_polyline(road, game_map, bounds)
-                    if i + 1 >= len(poly):
-                        continue
-                    (ax, ay), (bx, by) = poly[i], poly[i + 1]
-                    self._add(float(ax), float(ay), float(bx), float(by))
+                    self._add_road_segment(road, i)
 
+    def _add_road_segment(self, road, i: int) -> None:
+        poly = self.polys.get(id(road))
+        if poly is None:
+            poly = self.polys[id(road)] = self.ru._road_grid_polyline(road, self.game_map, self.bounds)
+        if i + 1 < len(poly):
+            (ax, ay), (bx, by) = poly[i], poly[i + 1]
+            self._add(float(ax), float(ay), float(bx), float(by))
+
+    def advance_to(self, year: int) -> None:
+        """(Dated streets) add the streets that opened since ``self.year`` in the areas loaded."""
+        since, self.year = self.year, int(year)
+        self.ru._build_road_spatial_index(self.game_map, self.year)
+        for cell in self.loaded_cells:
+            for _name, road, (first, end) in getattr(self.index.get(cell), 'runs', ()):
+                if since < road['year'] <= self.year:
+                    for i in range(first, end):
+                        if (id(road), i) not in self.seen:
+                            self.seen.add((id(road), i))
+                            self._add_road_segment(road, i)
+        self._density.clear()
 
     def _bucket(self, x: float, y: float) -> tuple[int, int]:
         return int(x * self.mx // _SEG_BUCKET_M), int(y * self.my // _SEG_BUCKET_M)
@@ -146,16 +165,22 @@ class _Roads:
     def _segments_along(self, ax, ay, bx, by):
         length_m = math.hypot((bx - ax) * self.mx, (by - ay) * self.my)
         n = max(1, int(length_m // (_SEG_BUCKET_M * 0.5)))
-        cells = set()
+        cells, at = set(), None
         for k in range(n + 1):
             t = k / n
-            cx, cy = self._bucket(ax + (bx - ax) * t, ay + (by - ay) * t)
-            for dx in (-1, 0, 1):
-                for dy in (-1, 0, 1):
-                    cells.add((cx + dx, cy + dy))
+            here = self._bucket(ax + (bx - ax) * t, ay + (by - ay) * t)
+            if here == at:
+                continue
+            at = here
+            cx, cy = here
+            cells.update(((cx - 1, cy - 1), (cx - 1, cy), (cx - 1, cy + 1), (cx, cy - 1), (cx, cy), (cx, cy + 1),
+                          (cx + 1, cy - 1), (cx + 1, cy), (cx + 1, cy + 1)))
+        buckets = self.buckets
         sids = set()
         for cell in cells:
-            sids.update(self.buckets.get(cell, ()))
+            found = buckets.get(cell)
+            if found:
+                sids.update(found)
         return sids
 
     def _segment_array(self):
@@ -166,9 +191,11 @@ class _Roads:
                 (self._segs_np, np.array(self.segs[have:], dtype=np.float64).reshape(-1, 4)))
         return self._segs_np
 
-    def crossings_m(self, ax, ay, bx, by) -> list[float]:
+    def crossings_m(self, ax, ay, bx, by, *, ignore_start_m: float = CROSSING_IGNORE_END_M,
+                    ignore_end_m: float = CROSSING_IGNORE_END_M, min_sine: float = 0.0) -> list[float]:
         """Distances (m) from A at which the section A-B crosses a street (one per road); the
-        nearby street segments are tested all at once with numpy."""
+        nearby street segments are tested all at once with numpy. ``min_sine``: streets meeting the
+        section at a smaller angle than this run along it and are not counted."""
         mx, my = self.mx, self.my
         px, py = ax * mx, ay * my
         rx, ry = (bx - ax) * mx, (by - ay) * my
@@ -190,7 +217,9 @@ class _Roads:
         u = ((qx - px) * ry - (qy - py) * rx) / den
         d = t * length
         hit = ((t >= 0.0) & (t <= 1.0) & (u >= 0.0) & (u <= 1.0)
-               & (d > CROSSING_IGNORE_END_M) & (d < length - CROSSING_IGNORE_END_M))
+               & (d > ignore_start_m) & (d < length - ignore_end_m))
+        if min_sine > 0.0:
+            hit &= np.abs(den) >= min_sine * length * np.hypot(ux, uy)
         merged = []
         for dist in np.sort(d[hit]).tolist():
             if not merged or dist - merged[-1] > SAME_ROAD_M:
@@ -284,17 +313,59 @@ def _roads_for(game_map, current_year: int, box: tuple) -> _Roads:
     ru = _road_utils(game_map)
     try:
         sig = ru._spatial_index_bounds_signature(game_map)
-        era = _road_year_bucket(ru, int(current_year))
+        era = _road_year_bucket(ru, int(current_year), ru._spatial_index_bounds_signature(game_map))
     except Exception:
         sig, era = id(game_map), int(current_year)
-    key = (getattr(game_map, 'map_preset_name', None), sig, era)
+    dated = getattr(ru, '_ACTIVE_DATED_ROADS', None) is not None
+    key = (getattr(game_map, 'map_preset_name', None), sig, 'dated' if dated else era)
     roads = _ROADS_CACHE.get(key)
+    if dated and roads is not None and roads.year != int(current_year):
+        if roads.year < int(current_year) and roads.index is ru._ROAD_SPATIAL_INDEX:
+            roads.advance_to(int(current_year))
+        else:
+            roads = None
     if roads is None:
         roads = _ROADS_CACHE[key] = _Roads(game_map, current_year)
         while len(_ROADS_CACHE) > _ROADS_CACHE_MAX:
             _ROADS_CACHE.pop(next(iter(_ROADS_CACHE)))
     roads.ensure_box(*box)
     return roads
+
+
+GROUND_CROSSING_MIN_SINE = math.sin(math.radians(10.0))   # flatter than this: along the street
+
+
+def ground_street_crossings(game_map, points: list, ground: list, current_year: int) -> list:
+    """[(segment index, x, y)]: where the segments of a route marked in ``ground`` cross the streets
+    of ``current_year``. The two sides of a divided road count once, also around a bend of the
+    route; the street a ground-level stretch starts or ends on is its junction, not a crossing."""
+    from map_preset_loader import preset_has_road_support
+    if not any(ground) or not preset_has_road_support(getattr(game_map, 'map_preset_name', None)):
+        return []
+    pts = [(float(p[0]), float(p[1])) for p in points]
+    chosen = [i for i in range(len(pts) - 1) if ground[i]]
+    ends = [pts[j] for i in chosen for j in (i, i + 1)]
+    xs, ys = [p[0] for p in ends], [p[1] for p in ends]
+    roads = _roads_for(game_map, current_year, (min(xs), min(ys), max(xs), max(ys)))
+    found, last = [], None                   # last: metres from the last crossing to the coming corner
+    for i in chosen:
+        (ax, ay), (bx, by) = pts[i], pts[i + 1]
+        length = math.hypot((bx - ax) * roads.mx, (by - ay) * roads.my)
+        if length <= 0:
+            continue
+        joined = i > 0 and ground[i - 1]
+        if not joined:
+            last = None
+        goes_on = i + 2 < len(pts) and ground[i + 1]
+        for d in roads.crossings_m(ax, ay, bx, by, min_sine=GROUND_CROSSING_MIN_SINE,
+                                   ignore_start_m=-1.0 if joined else CROSSING_IGNORE_END_M,
+                                   ignore_end_m=-1.0 if goes_on else CROSSING_IGNORE_END_M):
+            if last is None or last + d > SAME_ROAD_M:
+                t = d / length
+                found.append((i, ax + (bx - ax) * t, ay + (by - ay) * t))
+            last = -d
+        last = None if last is None else last + length
+    return found
 
 
 class _Terrain:
@@ -429,7 +500,6 @@ def find_ai_commuter_route(
     """Grid polyline from A to B for a commuter rail line ([] when none obeys the rules, or
     none was found within ``time_budget_sec``)."""
     import time
-    give_up_at = time.monotonic() + max(1.0, float(time_budget_sec))
     ax, ay, bx, by = float(ax), float(ay), float(bx), float(by)
     span = math.hypot(bx - ax, by - ay)
     if span <= 0:
@@ -445,6 +515,8 @@ def find_ai_commuter_route(
         x0, x1 = max(0.0, x0), min(float(w), x1)
         y0, y1 = max(0.0, y0), min(float(h), y1)
     checker = _Checker(game_map, current_year, (x0, y0, x1, y1))
+    # (loading the area's streets, once per area, does not count against the search)
+    give_up_at = time.monotonic() + max(1.0, float(time_budget_sec))
     ni, nj = int((x1 - x0) / sx) + 1, int((y1 - y0) / sy) + 1
 
     def node_xy(n):
@@ -462,7 +534,7 @@ def find_ai_commuter_route(
     goal_links = set(near_nodes(bx, by))
     moves = [(1, 0), (0, 1), (-1, 0), (0, -1), (1, 1), (1, -1), (-1, 1), (-1, -1),
              (2, 1), (1, 2), (-1, 2), (-2, 1), (-2, -1), (-1, -2), (1, -2), (2, -1)]
-    limit = MAX_DETOUR * span + 1.0
+    limit = IN_TOWN_COST_FACTOR * (MAX_DETOUR * span + 1.0)   # (cost; the length is checked when done)
     edge_cache = {}
     wet_at = {}
 
@@ -476,6 +548,9 @@ def find_ai_commuter_route(
         return (u, v) if str(u) < str(v) else (v, u)
 
     def step(u, v):
+        known = edge_cache.get((u, v))
+        if known is not None:
+            return known
         key = edge_key(u, v)
         if key not in edge_cache:
             (uxx, uyy), (vxx, vyy) = node_xy(u), node_xy(v)
@@ -484,7 +559,7 @@ def find_ai_commuter_route(
 
     def heur(n):
         x, y = node_xy(n)
-        return math.hypot(bx - x, by - y)
+        return HEURISTIC_WEIGHT * math.hypot(bx - x, by - y)
 
     def search():
         g = {'A': 0.0}
@@ -538,6 +613,26 @@ def find_ai_commuter_route(
                 for dj in (-1, 0, 1):
                     blocked_nodes.add((n[0] + di, n[1] + dj))
 
+    def straight(pts, costs):
+        """The open-country points of a stretch with as few corners as the rules allow: each section
+        as long as a straight one passes the checks and costs no more than the steps it replaces."""
+        out, i = [pts[0]], 0
+        while i < len(pts) - 1:
+            goes = i + 1
+            for k in STRAIGHT_STEPS:
+                j = i + k
+                if j >= len(pts):
+                    if i + 1 >= len(pts) - 1 or k // 2 >= len(pts) - 1 - i:
+                        continue
+                    j = len(pts) - 1   # (all the rest)
+                st = checker.step(*pts[i], *pts[j])
+                if st is not None and not st[1] and st[0] <= 1.05 * sum(costs[i:j]):
+                    goes = j
+                    break
+            out.append(pts[goes])
+            i = goes
+        return out
+
     blocked_nodes = set()
     for _attempt in range(MAX_SEARCH_ATTEMPTS):
         if time.monotonic() > give_up_at:
@@ -552,8 +647,12 @@ def find_ai_commuter_route(
         failed_run = None
         while k < len(kinds):
             if not kinds[k]:
-                route.append(pts[k + 1])
-                k += 1
+                open_end = k
+                while open_end < len(kinds) and not kinds[open_end]:
+                    open_end += 1
+                route.extend(straight(pts[k:open_end + 1],
+                                      [step(nodes[i], nodes[i + 1])[0] for i in range(k, open_end)])[1:])
+                k = open_end
                 continue
             run_end = k
             while run_end < len(kinds) and kinds[run_end]:
@@ -598,8 +697,35 @@ def find_ai_commuter_route(
             continue
         if _doubles_back(game_map, out):
             return []
+        if sum(math.dist(p, q) for p, q in zip(out, out[1:])) > MAX_DETOUR * span + 1.0:
+            return []
+        curved = _with_curves(out, checker.roads)
+        if len(curved) > len(out) and not commuter_route_violations(game_map, curved, current_year) \
+                and _tight_train_corner(curved, game_map) is None and not _doubles_back(game_map, curved):
+            return curved
         return out
     return []
+
+
+def _with_curves(pts: list, roads) -> list:
+    """The route with its corners between long open-country sections drawn as smooth curves."""
+    mx, my = roads.mx, roads.my
+    metres = [math.hypot((q[0] - p[0]) * mx, (q[1] - p[1]) * my) for p, q in zip(pts, pts[1:])]
+    is_open = [m >= CURVE_MIN_LEG_M and not roads.on_street(*p, *q) for m, p, q in zip(metres, pts, pts[1:])]
+    out = [pts[0]]
+    for i in range(1, len(pts) - 1):
+        (x0, y0), (x1, y1), (x2, y2) = pts[i - 1], pts[i], pts[i + 1]
+        if not (is_open[i - 1] and is_open[i]):
+            out.append(pts[i])
+            continue
+        f1, f2 = (min(0.45, CURVE_TANGENT_M / m) for m in (metres[i - 1], metres[i]))
+        ax, ay, bx, by = x1 + (x0 - x1) * f1, y1 + (y0 - y1) * f1, x1 + (x2 - x1) * f2, y1 + (y2 - y1) * f2
+        for k in range(CURVE_POINTS + 1):
+            t = k / CURVE_POINTS
+            out.append((round((1 - t) ** 2 * ax + 2 * t * (1 - t) * x1 + t * t * bx, 6),
+                        round((1 - t) ** 2 * ay + 2 * t * (1 - t) * y1 + t * t * by, 6)))
+    out.append(pts[-1])
+    return out
 
 
 REPAIR_SNAP_GRID = 0.2   # a street repair may start and end this far from the section's ends
@@ -641,16 +767,22 @@ def _finished_route(route: list, game_map, mx: float, my: float) -> list:
                 continue
         out.append(q)
     # Street jogs of a few metres read as the line overlapping itself: points this close to the
-    # one before are dropped (the line stays on the street within that distance).
+    # one before are dropped, unless that would swing the section after them off its street.
+    def swing_m(p, q, r):
+        """Metres from q to the straight line from p to r."""
+        ax_, ay_, bx_, by_ = (r[0] - p[0]) * mx, (r[1] - p[1]) * my, (q[0] - p[0]) * mx, (q[1] - p[1]) * my
+        return abs(ax_ * by_ - ay_ * bx_) / max(1e-9, math.hypot(ax_, ay_))
+
     thinned = out[:1]
-    for q in out[1:-1]:
-        if math.hypot((q[0] - thinned[-1][0]) * mx, (q[1] - thinned[-1][1]) * my) >= MIN_POINT_GAP_M:
+    for q, after in zip(out[1:-1], out[2:]):
+        gap = math.hypot((q[0] - thinned[-1][0]) * mx, (q[1] - thinned[-1][1]) * my)
+        if gap >= MIN_POINT_GAP_M or swing_m(thinned[-1], q, after) > MAX_POINT_SWING_M:
             thinned.append(q)
     if len(out) > 1:
-        if len(thinned) > 1 and math.hypot((out[-1][0] - thinned[-1][0]) * mx,
-                                           (out[-1][1] - thinned[-1][1]) * my) < MIN_POINT_GAP_M:
-            thinned.pop()
-        thinned.append(out[-1])
+        # (an end this close to the last corner: the line ends at the corner)
+        if len(thinned) < 2 or math.hypot((out[-1][0] - thinned[-1][0]) * mx,
+                                          (out[-1][1] - thinned[-1][1]) * my) >= MIN_POINT_GAP_M:
+            thinned.append(out[-1])
     out = _without_loops_and_spikes(thinned, mx, my)
     out = _without_self_overlaps(out, game_map, mx, my)
     return _eased_for_trains(out, game_map)
@@ -702,6 +834,7 @@ def _eased_for_trains(pts: list, game_map) -> list:
 
 
 MIN_POINT_GAP_M = 25.0
+MAX_POINT_SWING_M = 3.0
 
 
 def _reverse_corridor_pair(pts: list, tolerance: float):

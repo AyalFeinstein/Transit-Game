@@ -178,7 +178,7 @@ def cross_streets_at(game_map, x: float, y: float, current_year: int, max_m: flo
     key = (getattr(game_map, 'map_preset_name', None), round(float(x), 3), round(float(y), 3), int(current_year))
     if key in _CROSS_CACHE:
         return list(_CROSS_CACHE[key])
-    ru._build_road_spatial_index(game_map)
+    ru._build_road_spatial_index(game_map, int(current_year))
     bounds = ru._get_bounds(game_map, None)
     mx, my = grid_metric_scale(game_map, bounds)
     px, py = float(x) * mx, float(y) * my
