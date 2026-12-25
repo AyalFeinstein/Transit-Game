@@ -7,6 +7,7 @@ Precomputed included points / population: run generate_nyc_*.py scripts (not at 
 
 # Map identification
 MAP_NAME = "New York City"
+REPLACED_BY = "nyc_historic"   # (new games get the streets of their year; this one stays for old saves)
 MAP_ID = "nyc"
 
 from nyc_city_data import (  # shared with the NY Metro map
@@ -423,6 +424,12 @@ def get_nyc_population_settings() -> dict:
 def get_place_names() -> tuple:
     """Neighbourhood centres used to name stations and lines on this map."""
     return PLACE_NAMES
+
+
+def get_borough_labels() -> tuple:
+    """The boroughs' names written on the map: (name, lat, lon)."""
+    from nyc_city_data import BOROUGH_LABELS
+    return BOROUGH_LABELS
 
 
 def get_area_boxes() -> tuple:

@@ -18,7 +18,7 @@ NOISE_POLLUTION = 'Noise Pollution'
 ENVIRONMENTAL_DAMAGE = 'Environmental Damage'
 CAUSE_REQUIRED = frozenset({NOISE_POLLUTION, ENVIRONMENTAL_DAMAGE})
 
-_NOISY_LEVELS = frozenset({'street', 'above_ground'})
+_NOISY_LEVELS = frozenset({'street', 'ground', 'above_ground'})
 _SAMPLE_STEP_GRID = 0.25
 
 

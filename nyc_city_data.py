@@ -132,7 +132,8 @@ UNINHABITED_AREAS = [
 
 # Special locations (special_locations.py): places that draw riders on their own schedule,
 # drawn on the map with their symbol. Population by year is interpolated; from 'opens' until
-# 'closes'.
+# 'closes'. Each of these people travels there and home every day; a stadium's only on its few
+# event days a year.
 SPECIAL_LOCATIONS = [
     {'name': 'Newark Airport', 'kind': 'airport', 'symbol': '\u2708', 'lat': 40.6895, 'lon': -74.1745,
      'radius_km': 1.6, 'opens': 1928, 'population': {1928: 300, 1950: 6000, 1980: 25000, 2020: 45000}},
@@ -158,9 +159,9 @@ SPECIAL_LOCATIONS = [
     {'name': 'Ellis Island', 'kind': 'landmark', 'symbol': '\u2605', 'lat': 40.6995, 'lon': -74.0396,
      'radius_km': 0.3, 'opens': 1892, 'closes': 1954, 'population': {1892: 3000, 1910: 8000, 1953: 1000}},
     {'name': 'Yankee Stadium', 'kind': 'stadium', 'symbol': '\u26be', 'lat': 40.8296, 'lon': -73.9262,
-     'radius_km': 0.4, 'opens': 1923, 'population': {1923: 3000, 2020: 5000}},
+     'radius_km': 0.4, 'opens': 1923, 'population': {1923: 58000, 1976: 55000, 2009: 50000, 2020: 47000}},
     {'name': 'Meadowlands Sports Complex', 'kind': 'stadium', 'symbol': '\u26be', 'lat': 40.8135, 'lon': -74.0745,
-     'radius_km': 0.8, 'opens': 1976, 'population': {1976: 3000, 2020: 6000}},
+     'radius_km': 0.8, 'opens': 1976, 'population': {1976: 78000, 2010: 82000}},
     {'name': 'Coney Island', 'kind': 'amusement', 'symbol': '\u2638', 'lat': 40.5755, 'lon': -73.9707,
      'radius_km': 0.6, 'opens': 1884, 'population': {1884: 2000, 1920: 8000, 1960: 5000, 2020: 4000}},
 ]
@@ -403,6 +404,12 @@ PLACE_NAMES = (
     ("Eltingville", 40.5450, -74.1650), ("Annadale", 40.5400, -74.1780),
     ("Rossville", 40.5560, -74.2130), ("Tottenville", 40.5110, -74.2430),
     ("Travis", 40.5890, -74.1900), ("Bulls Head", 40.6090, -74.1620),
+)
+
+# The boroughs' names on the map (name, lat, lon).
+BOROUGH_LABELS = (
+    ("Manhattan", 40.7831, -73.9690), ("Brooklyn", 40.6500, -73.9500), ("Queens", 40.7180, -73.8200),
+    ("The Bronx", 40.8480, -73.8820), ("Staten Island", 40.5800, -74.1500),
 )
 
 # Boroughs (name, min_lat, max_lat, min_lon, max_lon), used when no neighbourhood is near.

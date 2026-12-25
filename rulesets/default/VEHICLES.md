@@ -24,47 +24,53 @@ Each vehicle has the following key attributes:
 
 Early era locomotives powered by coal or wood.
 
-### Stephenson's Rocket (1829)
+### Rocket Coal (1829)
 - Fuel: Coal
 - Top Speed: 25 mph, Average: 12 mph
 - Max Cars: 3
 - Quality: 1.0
 - Early steam locomotive for small local service
 
-### Stephenson 2-2-2 Patentee (1835)
+### 2-2-2 Coal (1835)
 - Fuel: Coal
 - Top Speed: 45 mph, Average: 25 mph
 - Max Cars: 4
 - Quality: 1.5
 - Improved passenger locomotive
 
-### Norris 4-2-0 Lafayette (1835)
+### 2-2-2 Wood (1835)
 - Fuel: Wood
 - Top Speed: 45 mph, Average: 25 mph
 - Max Cars: 4
 - Quality: 1.5
 - Wood-burning variant
 
-### Baldwin 0-6-0 Switcher (1850)
+### 0-6-0 (1850)
 - Fuel: Coal
 - Top Speed: 35 mph, Average: 20 mph
 - Max Cars: 4
 - Quality: 1.5
 - Common tank locomotive for local service
 
-### 4-4-0 American Standard Coal (1870)
+### 4-4-0 American Coal (1870)
 - Fuel: Coal
-- Top Speed: 50 mph, Average: 30 mph
+- Top Speed: 60 mph, Average: 30 mph
 - Max Cars: 6
 - Quality: 2.0
 - Classic American passenger locomotive
 
-### 4-4-0 American Standard Wood (1870)
+### 4-4-0 American Wood (1870)
 - Fuel: Wood
-- Top Speed: 50 mph, Average: 30 mph
+- Top Speed: 60 mph, Average: 30 mph
 - Max Cars: 6
 - Quality: 2.0
 - Wood-burning variant
+
+### 2-4-4T Forney (1878)
+- Fuel: Coal
+- Top Speed: 50 mph, Average: 28 mph
+- Max Cars: 5
+- Quality: 2.0
 
 ### 4-8-0 Mastodon (1885)
 - Fuel: Coal
@@ -73,19 +79,37 @@ Early era locomotives powered by coal or wood.
 - Quality: 2.2
 - Heavy eight-coupled locomotive for longer trains
 
-### PRR G5s (1900)
+### 4-6-0 Ten-Wheeler (1893)
+- Fuel: Coal
+- Top Speed: 82 mph, Average: 44 mph
+- Max Cars: 8
+- Quality: 2.3
+
+### PRR G5 (1900)
 - Fuel: Coal
 - Top Speed: 85 mph, Average: 50 mph
 - Max Cars: 10
 - Quality: 2.4
 - Pennsylvania Railroad commuter locomotive
 
-### 4-6-2 Pacific (1912)
+### 4-4-2 Atlantic (1910)
+- Fuel: Coal
+- Top Speed: 110 mph, Average: 57 mph
+- Max Cars: 11
+- Quality: 2.7
+
+### 4-6-2 Pacific (1951)
 - Fuel: Oil
-- Top Speed: 85 mph, Average: 60 mph
+- Top Speed: 115 mph, Average: 60 mph
 - Max Cars: 12
-- Quality: 2.6
+- Quality: 2.8
 - Fast, oil-fired passenger locomotive
+
+### 4-6-4 Hudson (1927)
+- Fuel: Coal
+- Top Speed: 105 mph, Average: 55 mph
+- Max Cars: 11
+- Quality: 2.5
 
 ## Diesel Locomotives
 
@@ -105,12 +129,30 @@ Mid to modern era locomotives powered by oil/diesel.
 - Quality: 5.5
 - Revolutionary diesel locomotive
 
+### EMD E8 (1949)
+- Fuel: Oil
+- Top Speed: 110 mph, Average: 54 mph
+- Max Cars: 9
+- Quality: 6.2
+
+### ALCO RS-3 (1950)
+- Fuel: Oil
+- Top Speed: 80 mph, Average: 48 mph
+- Max Cars: 7
+- Quality: 6.0
+
 ### EMD GP9 (1954)
 - Fuel: Oil
-- Top Speed: 90 mph, Average: 50 mph
+- Top Speed: 90 mph, Average: 55 mph
 - Max Cars: 8
 - Quality: 6.5
 - Popular general-purpose diesel
+
+### GE U25 (1960)
+- Fuel: Oil
+- Top Speed: 100 mph, Average: 50 mph
+- Max Cars: 12
+- Quality: 7.0
 
 ### EMD F40PH (1973)
 - Fuel: Oil
@@ -119,9 +161,27 @@ Mid to modern era locomotives powered by oil/diesel.
 - Quality: 7.5
 - Modern passenger diesel
 
+### EMD F59PH (1988)
+- Fuel: Oil
+- Top Speed: 150 mph, Average: 65 mph
+- Max Cars: 10
+- Quality: 8.0
+
+### P42 Genesis (1994)
+- Fuel: Oil
+- Top Speed: 170 mph, Average: 75 mph
+- Max Cars: 10
+- Quality: 8.5
+
+### MP36PHI (2003)
+- Fuel: Oil
+- Top Speed: 175 mph, Average: 78 mph
+- Max Cars: 11
+- Quality: 9.0
+
 ### Siemens Charger SC-44 (2017)
 - Fuel: Oil
-- Top Speed: 180 mph, Average: 70 mph
+- Top Speed: 180 mph, Average: 80 mph
 - Max Cars: 12
 - Quality: 9.5
 - High-speed modern diesel
@@ -151,6 +211,34 @@ Self-contained diesel units that don't require separate locomotives.
 
 Require overhead wire infrastructure, powered by electricity.
 
+### B&O EL-1 (1895)
+- Fuel: Electricity
+- Top Speed: 60 mph, Average: 30 mph
+- Max Cars: 6
+- Quality: 3.0
+- Needs overhead wire
+
+### NYC S-Motor (1906)
+- Fuel: Electricity
+- Top Speed: 80 mph, Average: 45 mph
+- Max Cars: 9
+- Quality: 4.0
+- Needs third rail
+
+### New Haven EP-1 (1907)
+- Fuel: Electricity
+- Top Speed: 85 mph, Average: 47 mph
+- Max Cars: 9
+- Quality: 4.2
+- Needs overhead wire
+
+### PRR DD1 (1910)
+- Fuel: Electricity
+- Top Speed: 85 mph, Average: 50 mph
+- Max Cars: 11
+- Quality: 4.5
+- Needs third rail
+
 ### PRR GG1 (1934)
 - Fuel: Electricity
 - Top Speed: 100 mph, Average: 65 mph
@@ -159,12 +247,47 @@ Require overhead wire infrastructure, powered by electricity.
 - Quality: 7.5
 - Classic electric locomotive
 
-### Siemens ACS-64 (2013)
+### New Haven EP-5 Jet (1955)
 - Fuel: Electricity
-- Top Speed: 125 mph, Average: 75 mph
-- Needs Overhead Wire: Yes
+- Top Speed: 90 mph, Average: 70 mph
+- Max Cars: 12
+- Quality: 7.6
+- Needs overhead wire
+
+### GE E60 (1974)
+- Fuel: Electricity
+- Top Speed: 100 mph, Average: 85 mph
+- Max Cars: 12
+- Quality: 7.8
+- Needs overhead wire
+
+### ABB ALP-44 (1990)
+- Fuel: Electricity
+- Top Speed: 125 mph, Average: 106 mph
+- Max Cars: 11
+- Quality: 8.7
+- Needs overhead wire
+
+### Bombardier-Alstom HHP-8 (1999)
+- Fuel: Electricity
+- Top Speed: 135 mph, Average: 110 mph
 - Max Cars: 12
 - Quality: 9.0
+- Needs overhead wire
+
+### Bombardier ALP-46 (2002)
+- Fuel: Electricity
+- Top Speed: 125 mph, Average: 111 mph
+- Max Cars: 12
+- Quality: 9.2
+- Needs overhead wire
+
+### Siemens ACS-64 (2013)
+- Fuel: Electricity
+- Top Speed: 145 mph, Average: 115 mph
+- Needs Overhead Wire: Yes
+- Max Cars: 13
+- Quality: 9.5
 - Modern high-speed electric
 
 ## EMUs (Electric Multiple Units)
@@ -182,7 +305,7 @@ Self-contained electric units, some can have associated railcars.
 
 ### GE Silverliner IV (1970)
 - Fuel: Electricity
-- Top Speed: 75 mph, Average: 45 mph
+- Top Speed: 50 mph, Average: 45 mph
 - Capacity: 150 passengers
 - Needs Overhead Wire: Yes
 - Max Cars: 4
@@ -195,8 +318,8 @@ Self-contained electric units, some can have associated railcars.
 - Top Speed: 140 mph, Average: 60 mph
 - Capacity: 120 passengers
 - Needs Overhead Wire: Yes
-- Max Cars: 5
-- Quality: 9.5
+- Max Cars: 11
+- Quality: 10.0
 - Can have associated railcars
 - High-speed modern EMU
 
@@ -213,6 +336,33 @@ Require third rail infrastructure, self-contained units.
 - Quality: Varies
 - Early underground transit
 
+### BMT Standard Subway Car (1914)
+- Fuel: Electricity
+- Top Speed: 48 mph, Average: 28 mph
+- Capacity: 170 passengers
+- Max Cars: 7
+- Comes with its own cars: BMT Standard Trailer
+- Quality: 3.0
+- Needs third rail
+
+### ACF Lo-V Subway Car (1916)
+- Fuel: Electricity
+- Top Speed: 50 mph, Average: 29 mph
+- Capacity: 140 passengers
+- Max Cars: 9
+- Comes with its own cars: ACF Lo-V Trailer
+- Quality: 3.0
+- Needs third rail
+
+### BMT D-Type Triplex (1925)
+- Fuel: Electricity
+- Top Speed: 50 mph, Average: 30 mph
+- Capacity: 280 passengers
+- Max Cars: 3
+- Comes with its own cars: BMT D-Type Triplex Unit
+- Quality: 3.2
+- Needs third rail
+
 ### ACF R1 Subway Car (1930)
 - Fuel: Electricity
 - Top Speed: 55 mph, Average: 30 mph
@@ -222,7 +372,34 @@ Require third rail infrastructure, self-contained units.
 - Quality: Varies
 - Improved subway technology
 
-### Kawasaki R62 Subway Car (1980)
+### ACF R10 Subway Car (1948)
+- Fuel: Electricity
+- Top Speed: 55 mph, Average: 31 mph
+- Capacity: 185 passengers
+- Max Cars: 9
+- Comes with its own cars: ACF R10 Trailing Car
+- Quality: 3.5
+- Needs third rail
+
+### Budd R32 Brightliner (1964)
+- Fuel: Electricity
+- Top Speed: 55 mph, Average: 33 mph
+- Capacity: 190 passengers
+- Max Cars: 9
+- Comes with its own cars: Budd R32 Trailing Car
+- Quality: 4.0
+- Needs third rail
+
+### Pullman-Standard R46 (1975)
+- Fuel: Electricity
+- Top Speed: 60 mph, Average: 34 mph
+- Capacity: 230 passengers
+- Max Cars: 7
+- Comes with its own cars: Pullman-Standard R46 Trailing Car
+- Quality: 4.2
+- Needs third rail
+
+### R62 Subway Car (1980)
 - Fuel: Electricity
 - Top Speed: 65 mph, Average: 35 mph
 - Capacity: 220 passengers
@@ -231,11 +408,45 @@ Require third rail infrastructure, self-contained units.
 - Quality: Varies
 - Advanced modern subway
 
+### Bombardier R142 (2000)
+- Fuel: Electricity
+- Top Speed: 65 mph, Average: 37 mph
+- Capacity: 180 passengers
+- Max Cars: 10
+- Comes with its own cars: Bombardier R142 Trailing Car
+- Quality: 6.0
+- Needs third rail
+
+### Alstom R160 (2006)
+- Fuel: Electricity
+- Top Speed: 65 mph, Average: 38 mph
+- Capacity: 215 passengers
+- Max Cars: 9
+- Comes with its own cars: Alstom R160 Trailing Car
+- Quality: 6.5
+- Needs third rail
+
+### Kawasaki R211 (2023)
+- Fuel: Electricity
+- Top Speed: 66 mph, Average: 40 mph
+- Capacity: 230 passengers
+- Max Cars: 9
+- Comes with its own cars: Kawasaki R211 Trailing Car
+- Quality: 8.0
+- Needs third rail
+
 ## Trolleys/LRVs
 
 Require overhead wire, self-contained electric streetcars.
 
-### Brill Birney Safety Car (1890)
+### Sprague Electric Streetcar (1888)
+- Fuel: Electricity
+- Top Speed: 18 mph, Average: 12 mph
+- Capacity: 40 passengers
+- Quality: 2.0
+- Needs overhead wire
+
+### Brill Basic Trolley (1890)
 - Fuel: Electricity
 - Top Speed: 25 mph, Average: 15 mph
 - Capacity: 50 passengers
@@ -243,7 +454,21 @@ Require overhead wire, self-contained electric streetcars.
 - Quality: 2.5
 - Early electric streetcar
 
-### St. Louis Car PCC Streetcar (1936)
+### Peter Witt Streetcar (1915)
+- Fuel: Electricity
+- Top Speed: 30 mph, Average: 17 mph
+- Capacity: 75 passengers
+- Quality: 2.8
+- Needs overhead wire
+
+### Brill Master Unit (1928)
+- Fuel: Electricity
+- Top Speed: 35 mph, Average: 18 mph
+- Capacity: 70 passengers
+- Quality: 3.0
+- Needs overhead wire
+
+### PCC Streetcar (1936)
 - Fuel: Electricity
 - Top Speed: 40 mph, Average: 20 mph
 - Capacity: 80 passengers
@@ -251,13 +476,76 @@ Require overhead wire, self-contained electric streetcars.
 - Quality: Varies
 - Classic modern streetcar
 
-### Siemens SD LRV (1980)
+### Tatra T3 (1960)
+- Fuel: Electricity
+- Top Speed: 40 mph, Average: 22 mph
+- Capacity: 110 passengers
+- Quality: 3.8
+- Needs overhead wire
+
+### Boeing Vertol US Standard LRV (1976)
+- Fuel: Electricity
+- Top Speed: 50 mph, Average: 30 mph
+- Capacity: 170 passengers
+- Quality: 4.0
+- Needs overhead wire
+
+### Siemens-Duewag U2 (1970)
 - Fuel: Electricity
 - Top Speed: 70 mph, Average: 35 mph
 - Capacity: 180 passengers
 - Needs Overhead Wire: Yes
 - Quality: 5.0
 - Modern light rail vehicle
+
+### Siemens S70 (1980)
+- Fuel: Electricity
+- Top Speed: 68 mph, Average: 37 mph
+- Capacity: 180 passengers
+- Quality: 5.0
+- Needs overhead wire
+
+### Kinki Sharyo Type 7 LRV (1986)
+- Fuel: Electricity
+- Top Speed: 55 mph, Average: 34 mph
+- Capacity: 175 passengers
+- Quality: 5.0
+- Needs overhead wire
+
+### Siemens SD160 (1995)
+- Fuel: Electricity
+- Top Speed: 60 mph, Average: 36 mph
+- Capacity: 185 passengers
+- Quality: 5.5
+- Needs overhead wire
+
+### Alstom Citadis 302 (2000)
+- Fuel: Electricity
+- Top Speed: 50 mph, Average: 36 mph
+- Capacity: 210 passengers
+- Quality: 6.0
+- Needs overhead wire
+
+### Bombardier Flexity Outlook (2014)
+- Fuel: Electricity
+- Top Speed: 50 mph, Average: 37 mph
+- Capacity: 250 passengers
+- Quality: 6.5
+- Needs overhead wire
+
+### Siemens S700 (2018)
+- Fuel: Electricity
+- Top Speed: 65 mph, Average: 39 mph
+- Capacity: 230 passengers
+- Quality: 7.0
+- Needs overhead wire
+
+### CAF Urbos (2025)
+- Fuel: Electricity
+- Top Speed: 70 mph, Average: 40 mph
+- Capacity: 300 passengers
+- Quality: 5.0
+- Needs overhead wire
 
 ## Passenger Railcars
 
@@ -333,6 +621,160 @@ Early era vehicles powered by food (horses). The Hackney Carriage and the Abbot-
 - Quality: 1.2
 - Horse-drawn rail transit (a horse-drawn streetcar on rails, no cars; a starting vehicle choice)
 
+## Buses
+
+Run on streets, on bus lines.
+
+### Benz Motor Omnibus (1895)
+- Fuel: Gasoline
+- Top Speed: 15 mph, Average: 10 mph
+- Capacity: 25 passengers
+- Quality: 1.5
+
+### De Dion-Bouton Omnibus (1906)
+- Fuel: Gasoline
+- Top Speed: 18 mph, Average: 11 mph
+- Capacity: 34 passengers
+- Quality: 1.6
+
+### Fifth Avenue Coach Type L (1916)
+- Fuel: Gasoline
+- Top Speed: 22 mph, Average: 13 mph
+- Capacity: 55 passengers
+- Quality: 1.8
+
+### AEC K-type Double-Decker (1920)
+- Fuel: Gasoline
+- Top Speed: 25 mph, Average: 15 mph
+- Capacity: 70 passengers
+- Quality: 2.0
+
+### Yellow Coach Z-29 (1924)
+- Fuel: Gasoline
+- Top Speed: 30 mph, Average: 16 mph
+- Capacity: 32 passengers
+- Quality: 2.2
+
+### Twin Coach Model 40 (1930)
+- Fuel: Gasoline
+- Top Speed: 30 mph, Average: 18 mph
+- Capacity: 50 passengers
+- Quality: 2.5
+
+### Yellow Coach 743 (1936)
+- Fuel: Gasoline
+- Top Speed: 45 mph, Average: 21 mph
+- Capacity: 37 passengers
+- Quality: 2.8
+
+### GM Old Look TDH-4509 (1945)
+- Fuel: Gasoline
+- Top Speed: 38 mph, Average: 19 mph
+- Capacity: 65 passengers
+- Quality: 2.8
+
+### GM New Look TDH-5303 (1959)
+- Fuel: Gasoline
+- Top Speed: 42 mph, Average: 21 mph
+- Capacity: 75 passengers
+- Quality: 3.2
+
+### Twin Coach Super Twin (1960)
+- Fuel: Gasoline
+- Top Speed: 35 mph, Average: 20 mph
+- Capacity: 120 passengers
+- Quality: 3.0
+
+### GMC RTS-II (1977)
+- Fuel: Gasoline
+- Top Speed: 42 mph, Average: 22 mph
+- Capacity: 77 passengers
+- Quality: 3.4
+
+### MCI MC-9 Crusader II (1979)
+- Fuel: Gasoline
+- Top Speed: 60 mph, Average: 30 mph
+- Capacity: 49 passengers
+- Quality: 4.2
+
+### New Flyer D40LF (1980)
+- Fuel: Gasoline
+- Top Speed: 40 mph, Average: 22 mph
+- Capacity: 80 passengers
+- Quality: 3.5
+
+### Flxible Metro (1983)
+- Fuel: Gasoline
+- Top Speed: 42 mph, Average: 22 mph
+- Capacity: 78 passengers
+- Quality: 3.4
+
+### New Flyer D60HF (1992)
+- Fuel: Gasoline
+- Top Speed: 40 mph, Average: 22 mph
+- Capacity: 118 passengers
+- Quality: 3.8
+
+### Nova Bus LFS (1996)
+- Fuel: Gasoline
+- Top Speed: 45 mph, Average: 24 mph
+- Capacity: 80 passengers
+- Quality: 4.0
+
+### Orion VII Hybrid (2000)
+- Fuel: Gasoline
+- Top Speed: 45 mph, Average: 25 mph
+- Capacity: 85 passengers
+- Quality: 4.0
+
+### MCI D4500 (2001)
+- Fuel: Gasoline
+- Top Speed: 65 mph, Average: 33 mph
+- Capacity: 57 passengers
+- Quality: 5.0
+
+### Alexander Dennis Enviro500 (2005)
+- Fuel: Gasoline
+- Top Speed: 50 mph, Average: 26 mph
+- Capacity: 120 passengers
+- Quality: 4.6
+
+### Van Hool Exqui.City (2010)
+- Fuel: Gasoline
+- Top Speed: 55 mph, Average: 30 mph
+- Capacity: 150 passengers
+- Quality: 5.0
+
+### Proterra EcoRide BE35 (2010)
+- Fuel: Electricity
+- Top Speed: 50 mph, Average: 28 mph
+- Capacity: 90 passengers
+- Quality: 4.5
+
+### New Flyer Xcelsior XD60 (2011)
+- Fuel: Gasoline
+- Top Speed: 45 mph, Average: 26 mph
+- Capacity: 125 passengers
+- Quality: 4.8
+
+### BYD K9 (2013)
+- Fuel: Electricity
+- Top Speed: 45 mph, Average: 27 mph
+- Capacity: 82 passengers
+- Quality: 4.8
+
+### New Flyer Xcelsior XE40 (2017)
+- Fuel: Electricity
+- Top Speed: 50 mph, Average: 28 mph
+- Capacity: 82 passengers
+- Quality: 5.2
+
+### New Flyer Xcelsior XE60 (2019)
+- Fuel: Electricity
+- Top Speed: 50 mph, Average: 28 mph
+- Capacity: 123 passengers
+- Quality: 5.4
+
 ## Ferries
 
 Water-only vehicles that cannot traverse land. Used for ferry lines.
@@ -344,7 +786,7 @@ Water-only vehicles that cannot traverse land. Used for ferry lines.
 - Quality: 1.0
 - Basic early ferry
 
-### Walking-Beam Sidewheel Ferry (1830)
+### Walking-Beam Sidewheel Ferry (1840)
 - Fuel: Coal
 - Top Speed: 12 mph, Average: 8 mph
 - Capacity: 200 passengers
@@ -358,11 +800,25 @@ Water-only vehicles that cannot traverse land. Used for ferry lines.
 - Quality: 2.5
 - Diesel/electric powered
 
-### Incat Wave-Piercing Catamaran (1980)
+### Evergreen State-class Ferry (1960)
 - Fuel: Oil
-- Top Speed: 35 mph, Average: 25 mph
+- Top Speed: 30 mph, Average: 20 mph
+- Capacity: 450 passengers
+- Quality: 3.5
+- Large diesel ferry
+
+### Westamaran 95 (1980)
+- Fuel: Oil
+- Top Speed: 40 mph, Average: 22 mph
+- Capacity: 600 passengers
+- Quality: 3.5
+- Large catamaran
+
+### Incat Wave-Piercing Catamaran (1990)
+- Fuel: Oil
+- Top Speed: 45 mph, Average: 25 mph
 - Capacity: 300 passengers
-- Quality: 4.0
+- Quality: 5.0
 - Fast modern ferry
 
 ## Vehicle Selection Guide

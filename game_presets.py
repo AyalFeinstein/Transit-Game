@@ -57,6 +57,7 @@ MARKETPLACE_LOCOMOTIVE_QUANTITY_FACTOR = 0.5
 MARKETPLACE_NON_LOCOMOTIVE_VEHICLE_QUANTITY_FACTOR = 2.0
 # Worker supplies at game start: base per player * this factor (see initialize_marketplace_trainsets)
 MARKETPLACE_STARTING_WORKER_SUPPLY_FACTOR = 2.0
+MARKETPLACE_MAINTENANCE_WORKERS_PER_PLAYER = 30   # (before that factor; was 10)
 # Replenishment target scales with year (e.g. 1.0 at 1830, MARKETPLACE_TARGET_MAX_MULTIPLIER at 2050)
 MARKETPLACE_REPLENISHMENT_START_YEAR = 1830
 MARKETPLACE_REPLENISHMENT_END_YEAR = 2050
@@ -83,7 +84,7 @@ MARKETPLACE_BOAT_MAX_STOCK = 4
 MARKETPLACE_LOCOMOTIVE_RESTOCK_PER_YEAR = 2
 MARKETPLACE_LOCOMOTIVE_RESTOCK_MAX_STOCK = 12
 # Line construction speed: 2.0 = lines build in half the time (expedited)
-LINE_BUILD_SPEED_MULTIPLIER = 2.0
+LINE_BUILD_SPEED_MULTIPLIER = 1.0
 # Batch consecutive segments into one build-queue job (fewer turns, same progressive map display).
 LINE_BUILD_SEGMENT_BATCH_SIZE = 16
 LINE_BUILD_SEGMENT_BATCH_MAX_LENGTH_GRID = 3.0
@@ -95,6 +96,7 @@ LINE_NIMBY_ELEVATION_CHANCE_MULTIPLIER = {
     'underground': 0.4,
     'above_ground': 0.8,
     'street': 1.0,
+    'ground': 1.0,
     'water': 1.0,
 }
 
@@ -184,6 +186,18 @@ def wealth_tax_global_law_chance(year: int) -> float:
 # base rate, 21-60 1.5x, 61 and more twice.
 PROPERTY_TAX_LINE_TIERS = ((1, 1.0), (6, 1.5), (16, 2.0))
 PROPERTY_TAX_VEHICLE_TIERS = ((1, 1.0), (21, 1.5), (61, 2.0))
+# Land is worth more where more people live: PROPERTY_TAX_POPULATION_SHARE of a line's property tax
+# follows the people who live along it now (average per map cell), with the square root of their
+# number: the normal tax at PROPERTY_TAX_REFERENCE_POPULATION, half of it in empty country, about
+# twice it at 20,000 a cell. The rest of the tax is the same everywhere.
+PROPERTY_TAX_POPULATION_SHARE = 0.5
+PROPERTY_TAX_REFERENCE_POPULATION = 2000
+
+
+def property_tax_population_factor(population: float) -> float:
+    """A line's property tax where this many people live along it, as a factor of the base tax."""
+    share = float(PROPERTY_TAX_POPULATION_SHARE)
+    return 1.0 - share + share * (max(0.0, float(population)) / PROPERTY_TAX_REFERENCE_POPULATION) ** 0.5
 
 # --- The Neighborhood Association (7 December 2026) ---
 # An agency that sues the company that is winning. From NEIGHBORHOOD_ASSOCIATION_START_YEAR, each
@@ -319,10 +333,10 @@ STATION_MERGE_CONSTRUCTION_COST_FRACTION = 0.5
 # 500 / 250.
 STATION_BASE_COST = 250
 STATION_ADDITIONAL_LINE_COST = 125
-# Expanding an existing station to one of your lines that passes within reach of it costs
-# STATION_ADDITIONAL_LINE_COST x STATION_MERGE_CONSTRUCTION_COST_FRACTION. "Within reach" is the
-# same distance at which a station counts as on a line's route (0.5 grid units).
-STATION_LINE_EXPANSION_RANGE_GRID = 0.5
+# Expanding an existing station to one of your lines that passes right by it costs
+# STATION_ADDITIONAL_LINE_COST x STATION_MERGE_CONSTRUCTION_COST_FRACTION. A line can share a station
+# only when its track is at most this far away from it.
+STATION_SHARE_MAX_DISTANCE_M = 10.0
 # AI lines must not come back to where they started: once a line is at least
 # AI_LINE_RETURN_CHECK_MIN_LENGTH_GRID long, its two ends must be at least this share of its
 # length apart (loops and U-turns back toward the start are refused).
@@ -353,8 +367,11 @@ AI_ROUTE_CANDIDATE_COUNT_DEFAULT = 8
 # (Train operating costs are fuel plus flat crew and upkeep rates per train-hour: RESOURCE_* and
 # TRAIN_HOUR_FLAT_RATES below.)
 
-# Applied to all construction costs (line creation, extension, stations, upgrades, ferries).
-CONSTRUCTION_COST_MULTIPLIER = 2.0
+# Applied to all construction costs (line creation, extension, stations, upgrades, ferries): the
+# game setting (1.00 = the normal price) times what the normal price is built on. (Until 24
+# December 2026 the setting was 2.0 by default and its 4.0 was today's 1.00.)
+CONSTRUCTION_COST_MULTIPLIER = 1.0
+BASE_CONSTRUCTION_COST_FACTOR = 4.0
 # Loans (loans.py): base yearly interest (set per game in Game Settings), plus up to
 # LOAN_MAX_RISK_PREMIUM for borrowers unlikely to repay. Repaid in equal instalments over a
 # term the borrower picks (LOAN_MIN_TERM_YEARS-LOAN_MAX_TERM_YEARS); each year past the minimum
@@ -387,6 +404,28 @@ AI_LOAN_DISTRESS_RUNWAY_YEARS = 2
 AI_LOAN_DISTRESS_MIN_REPAYMENT_CHANCE = 0.15
 # Below this much cash (1830 money) an AI company counts as almost broke and borrows.
 AI_LOAN_ALMOST_BROKE_CASH = 5000
+# An AI company also borrows, on the longest term, to build a line it is sure will pay when its own
+# money does not reach: when the line's cautiously estimated profit (after costs and tax,
+# AI_EARLY_NEAR_YEARS years on) covers the yearly payment AI_BUILD_LOAN_COVER times and earns the
+# price back within AI_BUILD_LOAN_PAYBACK_YEARS years, and lenders rate repayment at least
+# AI_BUILD_LOAN_MIN_REPAYMENT_CHANCE. A company stagnating in the first AI_EARLY_LOAN_YEARS years (no
+# new line for AI_STAGNATION_YEARS) is bolder: the STAGNATING values. The loan also covers
+# the vehicles its profit counts on (AI_BUILD_LOAN_VEHICLE_MONEY each when none is for sale) and AI_BUILD_LOAN_YEARS_HELD years of
+# losses and payments. A search takes up to AI_BUILD_LOAN_SEARCH_SECONDS of the turn clock; after one
+# that found nothing it waits AI_BUILD_LOAN_RETRY_YEARS.
+AI_BUILD_LOAN_COVER = 2.0
+AI_BUILD_LOAN_PAYBACK_YEARS = 10
+AI_BUILD_LOAN_MIN_REPAYMENT_CHANCE = 0.4
+AI_BUILD_LOAN_STAGNATING_COVER = 1.25
+AI_BUILD_LOAN_STAGNATING_REPAYMENT_CHANCE = 0.15
+AI_STAGNATION_YEARS = 2
+AI_BUILD_LOAN_VEHICLE_MONEY = 3000
+AI_BUILD_LOAN_YEARS_HELD = 2
+AI_BUILD_LOAN_SEARCH_SECONDS = 40.0
+AI_BUILD_LOAN_RETRY_YEARS = 2
+# A company past its first years with cash for this many years of last year's loss invests as if it
+# had made money (its idle cash, through the wealth tax, is usually what costs it).
+AI_SMALL_LOSS_YEARS = 20
 # When lenders refuse the whole amount an AI wants, it asks again for this share of it (down to
 # the smallest loan offered) instead of borrowing nothing.
 AI_LOAN_SHRINK_FACTOR = 0.7
@@ -412,11 +451,31 @@ GOVERNMENT_RELIEF_GRANT_CHANCE_TIERS = (
 AI_CASH_EXPANSION_RESERVE = 30000
 AI_CASH_EXPANSION_MONEY_PER_LINE = 15000
 AI_CASH_EXPANSION_MAX_LINES_PER_TURN = 10
+# A company's first years (from the start, or from when it joined): it keeps back less and opens
+# more lines, before the best places are taken.
+AI_EARLY_EXPANSION_YEARS = 6
+AI_EARLY_EXPANSION_RESERVE = 12000
+AI_EARLY_EXPANSION_MONEY_PER_LINE = 8000
+# Fares take years to build up: each line that does not yet earn holds back this much more of the
+# company's money (a train costs far more a year to keep than a coach).
+AI_EARLY_HOLD_PER_RAIL_LINE = 22000
+AI_EARLY_HOLD_PER_ROAD_LINE = 9000
+AI_EARLY_LINES_AT_ONCE = 2      # lines a new company may have on the way before it makes money
+# (once a line has a full year behind it: this many years of what it lost instead, if less)
+AI_EARLY_HOLD_LOSS_YEARS = 3
+# A new line must leave a new company this many years of its losses (all its lines, workers and
+# taxes together) and of what the line itself should lose in its first years (as fares are
+# AI_EARLY_NEAR_YEARS on); half as many for a line that should earn by then, as it cuts them.
+AI_EARLY_LOSS_YEARS_HELD = 4
+AI_EARLY_NEAR_YEARS = 3
+# Longest new line, in miles, of a company with idle cash (its specialty's longest if that is more):
+# once the centre is full of lines, the places left without one are further out.
+AI_RICH_LINE_MAX_MILES = 9.0
 # The cash expansion (and help for full lines) gets its own time on top of the normal turn: a line
 # search on a large street map can take a minute, so it would otherwise never run. Seconds per
 # extra line it may open, and the most extra time one turn can take.
 AI_CASH_EXPANSION_SECONDS_PER_LINE = 20.0
-AI_CASH_EXPANSION_MAX_EXTRA_SECONDS = 100.0
+AI_CASH_EXPANSION_MAX_EXTRA_SECONDS = 45.0   # (was 100)
 # AI searches for new lines and extensions stop once they have found enough, instead of running
 # until the turn clock is out: this many good new lines/extensions a turn (plus the extra lines
 # a cash-rich company may open), a line search given up after this many misses in a row, and
@@ -426,6 +485,10 @@ AI_SEARCH_ENOUGH_GOOD_BUILDS = 2
 # money: {years since the game started: lawyers}. Lobbying-focused companies keep more.
 AI_BASE_LAWYERS_BY_YEARS = {5: 1, 20: 2}
 AI_SEARCH_MAX_FAILED_LINE_SEARCHES = 2
+# One search for a new line draws places at random up to this many times, until it has this many
+# pairs of them worth joining; the best are tried first.
+AI_NEW_LINE_SEARCH_DRAWS = 5
+AI_NEW_LINE_ENOUGH_PAIRS = 12
 AI_SEARCH_MAX_FAILED_EXTENSIONS_PER_LINE = 1
 # During the cash expansion a new line only has to pay back its cost within this many years.
 AI_CASH_EXPANSION_PAYBACK_YEARS = 40
@@ -436,6 +499,17 @@ AI_CASH_EXPANSION_PAYBACK_YEARS = 40
 GOVERNMENT_WINNER_SEAT_WEIGHT_MIN = 0.2
 GOVERNMENT_WINNER_RETENTION_PENALTY = 0.6
 GOVERNMENT_POOR_SEAT_WEIGHT_BONUS = 0.5
+# Every seat of the National Congress but the leader's has a district (districts.py). A company
+# serves it with a station there on a line that runs vehicles. Its representative leans slightly
+# toward such a company: when the seat changes hands at an election the company's chance counts
+# 1 + DISTRICT_SERVICE_SEAT_WEIGHT_BONUS times, a seat it holds is kept that much more often
+# (DISTRICT_SERVICE_RETENTION_BONUS) and lobbying the seat succeeds more often
+# (DISTRICT_SERVICE_LOBBY_BONUS). The districts are drawn again after an election once the largest
+# has more than DISTRICT_REDRAW_UNEVENNESS times the average number of people.
+DISTRICT_SERVICE_SEAT_WEIGHT_BONUS = 0.25
+DISTRICT_SERVICE_RETENTION_BONUS = 0.05
+DISTRICT_SERVICE_LOBBY_BONUS = 0.05
+DISTRICT_REDRAW_UNEVENNESS = 1.5
 # Natural disasters pick lines and stations of the richer half of the companies this much more
 # often (1.25 = 25% more likely).
 DISASTER_TOP_HALF_TARGET_WEIGHT = 1.25
@@ -559,6 +633,21 @@ RARE_DISASTER_TYPES = {
         'infrastructure_damage': 0.10,
         'description': "Riots break out across the city; rioters wreck stations and tear up track",
     },
+    # Strikes one small area (hostile_attack.py): all track within radius_miles is wrecked, and
+    # area_population_loss of the people at its centre leave (half that share at its rim). It
+    # hits a special location (an airport, a landmark) with special_location_chance for each one
+    # open, at most special_location_max_chance.
+    'Hostile Attack': {
+        'years': (1830, None), 'chance': 0.012, 'min_gap': 12,
+        # While a war is on: this chance each year (not raised by the random event multiplier),
+        # however lately the last one was.
+        'war_chance': 0.10,
+        'population_reduction': (), 'profit_reduction': (),
+        'infrastructure_damage': 0.0, 'local': True,
+        'radius_miles': 0.6, 'area_population_loss': 0.4, 'special_location_chance': 0.15,
+        'special_location_max_chance': 0.6,
+        'description': "A hostile attack wrecks everything within a small area, and people flee it",
+    },
 }
 
 
@@ -647,6 +736,13 @@ LOAN_BASE_CREDIT = 40000
 LOAN_NET_YEARS = 8
 LOAN_SEIZURE_DEBT_YEARS = 3
 # Yearly line maintenance (upkeep) is this share of the line's base cost.
+# Rent (line_rent.py): a train line built on top of another company's, at the same level, pays that
+# company this share of the shared stretches' upkeep on top of its own; a line that stops at a
+# station of the Public Transit Authority pays it this share of the station's upkeep and no other.
+TRACK_RENT_SHARE = 0.5
+STATION_RENT_SHARE = 0.5
+PUBLIC_TA_STATION_SPACING_MILES = 1.0   # (stations the Authority opens on its train lines)
+TRACK_UPKEEP_PER_UNIT = 50   # yearly upkeep of a grid unit of track, before the multiplier below
 LINE_MAINTENANCE_COST_MULTIPLIER = 3.5 * 0.85 * 1.2 * 0.9 * 1.05 * 0.9 * 1.1 * 0.9 * 1.1 * 1.4 * 1.2 * 1.5 * 1.3 * 1.2 * 1.5 * 0.5   # 9.75 (halved later on 20 December 2026) (19.5 after recurring costs x1.2, then x1.5, on 20 December 2026; was 10.83) (recurring costs x1.3 on 18 December 2026) (recurring costs x1.5 on 16 December 2026; recurring costs raised 20% on 13 December 2026, after 40% earlier that day; raised 10% on 13 December 2026; recurring costs cut 10% on 12 December 2026; raised 10% on 11 December 2026; cut 10% on 7 December 2026, night; raised 5% later on 7 December 2026; cut 10% on 7 December 2026; raised 20% on 6 December 2026; was 2.975x, 5x, 3x, 2x, 4.56x, 2.28x, 4.5x and 3.5x)
 # Building a line or extension costs this many times the base construction cost.
 LINE_CONSTRUCTION_COST_MULTIPLIER = 1.575  # +40%, x1.5, then 3/4
@@ -825,6 +921,27 @@ TAX_AUDIT_MIN_INCREASE = 0.05
 # in empty country, rising to full price at the map's busiest places (the top
 # TRACK_COST_FULL_PRICE_TOP_FRACTION of populated cells).
 TRACK_COST_MIN_POPULATION_FACTOR = 0.5
+# Ground-level track (train lines, anywhere on land): its price is a factor of what track on a
+# street costs at the same place, rising with the population of the map cell when it is built:
+# 0.5 in empty country, 0.6 at 200 people, about 2 at 2,000 and 20 at 20,000 (and on upwards).
+GROUND_COST_BASE_FACTOR = 0.5
+GROUND_COST_REFERENCE_POPULATION = 200
+GROUND_COST_REFERENCE_INCREASE = 0.1
+GROUND_COST_POPULATION_EXPONENT = 1.145
+# Each street that ground-level track crosses when it is built, in 1830 dollars (inflated): once,
+# and in upkeep every year. Streets built across it later cost nothing.
+GROUND_STREET_CROSSING_COST = 500
+GROUND_STREET_CROSSING_UPKEEP_PER_YEAR = 50
+# The upkeep of ground-level track is the same factor (ground_cost_factor) of what track on a street
+# costs to maintain, by the people who lived there when it was built, however the place grows since.
+
+
+def ground_cost_factor(population: float) -> float:
+    """Price of ground-level track where this many people live, as a factor of the street price."""
+    return GROUND_COST_BASE_FACTOR + GROUND_COST_REFERENCE_INCREASE * (
+        max(0.0, float(population)) / GROUND_COST_REFERENCE_POPULATION) ** GROUND_COST_POPULATION_EXPONENT
+
+
 TRACK_COST_FULL_PRICE_TOP_FRACTION = 0.10
 # Ferry route cost per grid unit of length (before the line-cost and construction multipliers).
 # One fifth of the original 32 (40 x 0.8): ferries need no track, only landings.
@@ -860,6 +977,13 @@ COMMUTE_OUT_HOURS = {6: 0.15, 7: 0.35, 8: 0.35, 9: 0.15}
 COMMUTE_HOME_HOURS = {15: 0.10, 16: 0.20, 17: 0.35, 18: 0.25, 19: 0.10}
 OTHER_TRIPS_PER_COMMUTER_HOUR = {'peak': 0.026, 'off_peak': 0.026, 'night': 0.0043}
 WEEKEND_OTHER_TRIPS_PER_COMMUTER_HOUR = {'off_peak': 0.0217, 'night': 0.0043}
+# Special locations (airports, landmark offices, the navy yard, amusement parks): everyone counted
+# there travels in and home again EVERY day of the year, whatever share of the city commutes, from
+# homes all over the map in proportion to their people, at the commute's hours. A stadium's crowd
+# comes only on its event days (EVENT_DAYS_PER_YEAR, workday evenings), at these hours.
+EVENT_DAYS_PER_YEAR = 5
+EVENT_OUT_HOURS = {17: 0.35, 18: 0.45, 19: 0.20}
+EVENT_HOME_HOURS = {21: 0.25, 22: 0.50, 23: 0.25}
 WEEKDAYS_PER_YEAR = 261
 WEEKEND_DAYS_PER_YEAR = 104
 # Before the Worker Protection Act there are no weekends: all 365 days are workdays.
@@ -888,6 +1012,26 @@ def daily_trips_by_hour(commuters: float, weekend: bool = False) -> list:
     return [commuters * (OTHER_TRIPS_PER_COMMUTER_HOUR.get(p, 0.0) + COMMUTE_OUT_HOURS.get(h, 0.0)
                          + COMMUTE_HOME_HOURS.get(h, 0.0))
             for h, p in enumerate(HOUR_PERIODS)]
+
+
+def special_trip_hours(event: bool) -> dict:
+    """{hour: trips} a day of each person at a special location: there and home again (2 in all)."""
+    out, home = (EVENT_OUT_HOURS, EVENT_HOME_HOURS) if event else (COMMUTE_OUT_HOURS, COMMUTE_HOME_HOURS)
+    return {h: out.get(h, 0.0) + home.get(h, 0.0) for h in sorted({*out, *home})}
+
+
+def special_trips_by_period(year: int, event_days: int = 0) -> dict:
+    """Trips a year in each timetable period of each person at a special location visited every day,
+    or on ``event_days`` days."""
+    out = {p: 0.0 for p in SCHEDULE_PERIODS}
+    workdays, weekend_days = workdays_per_year(year)
+    for h, trips in special_trip_hours(bool(event_days)).items():
+        if event_days:
+            out[HOUR_PERIODS[h]] += trips * event_days
+        else:
+            out[HOUR_PERIODS[h]] += trips * workdays
+            out[WEEKEND_HOUR_PERIODS[h]] += trips * weekend_days
+    return out
 
 
 def yearly_hour_slots(commuters: float, year: int = None) -> list:
@@ -927,13 +1071,13 @@ CAPACITY_PERIOD = 'peak'
 # Riders on longer lines accept higher fares: up to LONG_DISTANCE_FARE_MAX_MULTIPLIER times the
 # year's fare cap on a line of LONG_DISTANCE_FARE_FULL_MILES or more, rising evenly from 1x at
 # LONG_DISTANCE_FARE_START_MILES.
-LONG_DISTANCE_FARE_MAX_MULTIPLIER = 5.0
+LONG_DISTANCE_FARE_MAX_MULTIPLIER = 3.0
 LONG_DISTANCE_FARE_START_MILES = 3.0
 LONG_DISTANCE_FARE_FULL_MILES = 20.0
 
 
 def long_distance_fare_multiplier(route_miles: float) -> float:
-    """How many times the year's fare cap riders accept on a line this long (1x to 5x)."""
+    """How many times the year's fare cap riders accept on a line this long (1x to 3x)."""
     miles = float(route_miles or 0.0)
     span = max(1e-6, LONG_DISTANCE_FARE_FULL_MILES - LONG_DISTANCE_FARE_START_MILES)
     share = max(0.0, min(1.0, (miles - LONG_DISTANCE_FARE_START_MILES) / span))
@@ -1507,6 +1651,60 @@ ECONOMY_HISTORY = {
 AI_FERRY_CANDIDATES = 30
 AI_FERRY_MAIN_TERMINAL_RADIUS_GRID = 1.5
 AI_FERRY_EXPECTED_SERVICE_HOURS = 4500
+# The same for a planned train or bus line (Operations.estimate_planned_line_yearly_costs).
+AI_LINE_EXPECTED_SERVICE_HOURS = 4500
+# AI companies judge a planned line by what it should earn this many years on: it takes a while to
+# build, and fares and travel grow.
+AI_PROFIT_LOOKAHEAD_YEARS = 4
+# (a new company, AI_EARLY_EXPANSION_YEARS, builds for the riders and fares of later years)
+AI_EARLY_PROFIT_LOOKAHEAD_YEARS = 10
+# They judge it with one vehicle; a company that made money last year and can pay for the vehicles
+# also with these many (their engineers, running, upkeep and price counted), as frequent service
+# brings many more riders.
+AI_PLANNED_FLEETS = (3, 6)
+# An AI company looks every AI_EXPRESS_CHECK_YEARS years at whether an express version (a duplicate
+# line stopping at about every AI_EXPRESS_STOP_EVERYth station) of a paying line with at least
+# AI_EXPRESS_MIN_STATIONS stations would pay: the fares it adds, less those its other lines lose to it,
+# must beat its costs by AI_EXPRESS_MARGIN. It is judged with AI_EXPRESS_VEHICLES new vehicles, and
+# with AI_EXPRESS_MOVED_SHARES of the line's own vehicles moved to it.
+AI_EXPRESS_CHECK_YEARS = 3
+AI_EXPRESS_STOP_EVERY = 3
+AI_EXPRESS_MIN_STATIONS = 6
+AI_EXPRESS_MARGIN = 1.2
+AI_EXPRESS_VEHICLES = (2, 4)
+AI_EXPRESS_MOVED_SHARES = (0.33, 0.5)
+# An AI company hires maintenance workers for a line while the extra fares each should bring
+# (better quality: more riders, who also accept a higher fare) repay the hiring price within this
+# many years, keeping AI_MAINTENANCE_CASH_RESERVE (1830 dollars, inflated) in hand.
+AI_MAINTENANCE_PAYBACK_YEARS = 3
+AI_MAINTENANCE_CASH_RESERVE = 5000
+# An AI company hires enough construction workers to finish the lines it builds in about this many years.
+AI_LINE_BUILD_YEARS = 1.5
+# AI companies check their estimates of planned lines against what running lines really earn (every
+# company's lines of that kind, up to AI_EXPERIENCE_LINES of them): the estimates are corrected by
+# real / estimated fares of a line a little below the middle, less a margin, within these limits.
+AI_EXPERIENCE_LINES = 5
+AI_EXPERIENCE_MARGIN = 0.9
+AI_EXPERIENCE_LIMITS = (0.7, 2.0)
+AI_PLANNED_MAINTENANCE_WORKERS = 3   # (what its estimates for a line not yet built count on)
+# Lawfare (lawyers, law drafts, lawsuits and lobbies): the more an AI company earned last year, the
+# larger the share of it that it spends on this in a year, from the first share at a small profit to
+# the second at AI_LAWFARE_FULL_PROFIT (1830 dollars, inflated) or more. A company losing money spends nothing.
+AI_LAWFARE_PROFIT_SHARES = (0.25, 0.60)
+AI_LAWFARE_FULL_PROFIT = 100000
+AI_LAWFARE_LAWYER_SHARE = 0.4    # (of that money: a year's pay of the lawyers it keeps)
+AI_LAWFARE_MAX_LAWYERS = 12
+AI_LAWFARE_MOST_LOBBIES = 4      # lobbies a turn at the full profit (1 at a small one)
+AI_LAWFARE_MOST_LAWSUITS = 3     # lawsuits a turn at the full profit (none at a small one)
+AI_LAWFARE_CASH_RESERVE = 10000  # (1830 dollars, inflated, kept in hand)
+# Commuter rail companies join a city to a town outside it, best where the line can run a long way
+# at ground level: a pair of places is worth 1 + AI_COMMUTER_OPEN_COUNTRY_BONUS x the share of the
+# way between them with fewer than AI_COMMUTER_OPEN_POPULATION people a map cell. Ground level
+# counts at AI_COMMUTER_GROUND_COST_SHARE of its cost when they choose between it and the street.
+AI_COMMUTER_OPEN_COUNTRY_BONUS = 1.0
+AI_COMMUTER_OPEN_POPULATION = 800
+AI_COMMUTER_GROUND_COST_SHARE = 0.5
+AI_COMMUTER_OUTER_TOWN_FRACTION = 0.20   # outer ends: from the most populous fifth of the places
 
 
 # Lobbying an unaffiliated seat (a bankrupt company's, until the next election) takes this share of
@@ -1541,8 +1739,12 @@ RIDERSHIP_WAIT_TIME_WEIGHT = 2.0
 # do not change, so on a short trip quality matters little and on a long one it matters a lot.
 QUALITY_RIDE_TIME_REFERENCE = 1.5
 QUALITY_RIDE_TIME_WEIGHT = 0.2
-# The quality of a line still being planned (a new line's).
-PLANNED_LINE_QUALITY = 1.0
+# A line's quality before its maintenance workers and vehicles add to it.
+TRAIN_LINE_BASE_QUALITY = 1.05
+FERRY_LINE_BASE_QUALITY = 1.1
+BUS_LINE_BASE_QUALITY = 1.0
+# The quality of a line still being planned (a new train line's).
+PLANNED_LINE_QUALITY = TRAIN_LINE_BASE_QUALITY
 
 
 def quality_ride_time_factor(quality) -> float:
@@ -1564,11 +1766,14 @@ def quality_ride_time_factor(quality) -> float:
 # - 1960: workers about 36% of the population, about 1 in 6 walking or working at home; the rest
 #   commute, by car or transit (cars compete with transit here).
 # A smooth curve through these years; flat after the last.
-# (Flattened early on 9 December 2026: it was 1830 1.5%, 1860 4%, so riders rose too steeply.)
+# (24 December 2026: one curve that rises every year. Multipliers on top of it, 1.5x to 1844, half
+# in 1850-1869 and three quarters in 1870-1889, had made it start at 2.25%, drop by half around
+# 1850 and jump around 1870 and 1890. The second era (1850-1899) was then lowered by about a third.)
 TRIP_MAKING_SHARE_BY_YEAR = {
-    1830: 0.015,
-    1845: 0.018,
-    1870: 0.04,
+    1830: 0.012,
+    1850: 0.013,
+    1870: 0.018,
+    1885: 0.036,
     1900: 0.10,
     1930: 0.20,
     1960: 0.30,
@@ -1680,61 +1885,7 @@ def early_rides_multiplier(year: int) -> float:
     return boost + (1.0 - boost) * (y - start) / float(last - start)
 
 
-# Early commuters: in the first EARLY_COMMUTER_YEARS years of the game (1830 to 1844) this many
-# times as many people plan to commute as the curve below gives (1.5x since 9 December 2026).
-EARLY_COMMUTER_MULTIPLIER = 1.5
-EARLY_COMMUTER_START_YEAR = 1830
-EARLY_COMMUTER_YEARS = 15
-
-
-# Commuters in later eras (first year, last year, multiplier), on top of the curve below: half
-# as many in the second 20-year era (1850-1869) and three quarters in the third (1870-1889)
-# (9 December 2026).
-COMMUTER_ERA_MULTIPLIERS = (
-    (1850, 1869, 0.5),
-    (1870, 1889, 0.75),
-)
-
-
-def early_commuter_multiplier(year: int) -> float:
-    """EARLY_COMMUTER_MULTIPLIER in the game's first EARLY_COMMUTER_YEARS years, 1 after."""
-    if int(year) < int(EARLY_COMMUTER_START_YEAR) + int(EARLY_COMMUTER_YEARS):
-        return float(EARLY_COMMUTER_MULTIPLIER)
-    return 1.0
-
-
-def commuter_era_multiplier(year: int) -> float:
-    """The COMMUTER_ERA_MULTIPLIERS entry covering ``year`` (1 outside them)."""
-    y = int(year)
-    for first, last, mult in COMMUTER_ERA_MULTIPLIERS:
-        if int(first) <= y <= int(last):
-            return float(mult)
-    return 1.0
-
-
-# The early doubling and the era multipliers change gradually: each year uses their average
-# over this many years centred on it (an odd number), so a step is spread over the years
-# around it instead of coming all at once.
-COMMUTER_MULTIPLIER_BLEND_YEARS = 5
-
-
-def commuter_multiplier(year: int) -> float:
-    """early_commuter_multiplier x commuter_era_multiplier, averaged over the
-    COMMUTER_MULTIPLIER_BLEND_YEARS years centred on ``year``."""
-    half = max(0, int(COMMUTER_MULTIPLIER_BLEND_YEARS) // 2)
-    y = int(year)
-    years = range(y - half, y + half + 1)
-    return sum(early_commuter_multiplier(k) * commuter_era_multiplier(k) for k in years) / len(years)
-
-
 def trip_making_share(year: int) -> float:
-    """Share of the population that commutes in ``year``: the curve through
-    TRIP_MAKING_SHARE_BY_YEAR, times commuter_multiplier (doubled to 1844, halved 1850-1869,
-    three quarters 1870-1889, each change blended over a few years)."""
-    return _trip_making_share_curve(year) * commuter_multiplier(year)
-
-
-def _trip_making_share_curve(year: int) -> float:
     """Share of the population that commutes (to work and home each workday, by whatever mode) in
     ``year``: a smooth curve through
     TRIP_MAKING_SHARE_BY_YEAR (monotone cubic: through every milestone, never overshooting
@@ -1789,4 +1940,4 @@ AI_EXTENSION_DIRECTION_LOOKBACK_GRID = 3.0
 
 # AI line scoring ranks candidate pairs with a cheap population formula, then re-scores this many
 # of the best with the trip matrix (the real ridership's), which decides among them.
-AI_MATRIX_SHORTLIST = 5
+AI_MATRIX_SHORTLIST = 12

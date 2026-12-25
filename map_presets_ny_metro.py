@@ -5,13 +5,14 @@ Follows standardized preset format for easy customization."""
 
 # Map identification
 MAP_NAME = "New York Metropolitan Zone"
+REPLACED_BY = "ny_metro_historic"   # (new games get the streets of their year; this one stays for old saves)
 # The NYC street data covers only the five boroughs: the streets of the rest of the map (Long
 # Island, Westchester, New Jersey, Connecticut) come from this file, made by
 # generate_ny_metro_outer_roads_from_osm.py from OpenStreetMap.
 EXTRA_ROAD_DATA_FILES = ('ny_metro_outer_roads_osm.json.gz',)
 MAP_ID = "ny_metro"
 # Preselected in the new-game dialog
-NEW_GAME_DEFAULT = True
+NEW_GAME_DEFAULT = False
 # The map view opens (and re-centers on refresh) over Midtown Manhattan
 MAP_VIEW_CENTER = (40.758, -73.9855)
 
@@ -913,6 +914,12 @@ AREA_BOXES = _CITY_AREA_BOXES + (
 def get_place_names() -> tuple:
     """Neighbourhood / town centres used to name stations and lines on this map."""
     return PLACE_NAMES
+
+
+def get_borough_labels() -> tuple:
+    """The boroughs' names written on the map: (name, lat, lon)."""
+    from nyc_city_data import BOROUGH_LABELS
+    return BOROUGH_LABELS
 
 
 def get_area_boxes() -> tuple:

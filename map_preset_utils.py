@@ -70,7 +70,9 @@ def get_preset_file_info(game_map) -> tuple[str, str] | None:
     preset_file = None
 
     if hasattr(game_map, 'map_preset_name') and game_map.map_preset_name:
-        map_id = game_map.map_preset_name
+        from map_preset_loader import _preset_hook
+        # (a map with another map's land cells names it and uses its file)
+        map_id = _preset_hook(game_map.map_preset_name, 'SAME_GEOGRAPHY_AS', game_map.map_preset_name)
         preset_file = f"map_presets_{map_id}.py"
 
     if not map_id or not preset_file:

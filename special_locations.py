@@ -16,6 +16,10 @@ Both come from the map's preset file (read through map_preset_loader), never fro
   between the listed years, to the population cells within ``radius_km`` of it, so it draws
   riders like any other population point. It appears on the map with its ``symbol``.
 
+  The people of a special location are not residents: each travels there and home again every day
+  (special_crowds, ridership_matrix). Those of a ``'kind': 'stadium'`` come only on
+  ``event_days`` days a year (default game_presets.EVENT_DAYS_PER_YEAR); any place may set it.
+
 * ``UNINHABITED_AREAS``: land where almost nobody lives (airfields, landfills, swamps, port and
   rail land). Dicts with a ``polygon`` of (lat, lon) points and an optional ``max_population``
   per cell (default UNINHABITED_MAX_POPULATION). Cells inside are held at that level.
@@ -176,6 +180,7 @@ def remove_special_location_population(game_map) -> None:
         if cell in population:
             population[cell] = max(0, int(population[cell]) - int(share))
     game_map._special_location_shares = {}
+    game_map._special_location_crowds = []
 
 
 def add_special_location_population(game_map, year: int) -> None:
@@ -185,7 +190,10 @@ def add_special_location_population(game_map, year: int) -> None:
         return
     deleted = getattr(game_map, '_deleted_population_points', set()) or set()
     shares: dict = {}
+    crowds: dict = {}
+    from hostile_attack import remaining_share
     for loc, pop in active_locations(game_map, year):
+        pop = int(pop * remaining_share(game_map, loc, year))
         cells = [c for c in footprint_cells(game_map, loc) if c not in deleted]
         if not cells:
             continue
@@ -194,10 +202,32 @@ def add_special_location_population(game_map, year: int) -> None:
             add = each + (1 if k < extra else 0)
             if add > 0:
                 shares[cell] = shares.get(cell, 0) + add
+                days = event_days(loc)
+                there = crowds.setdefault((loc.get('name') if days else None, days), {})
+                there[cell] = there.get(cell, 0) + add
     for cell, add in shares.items():
         population[cell] = int(population.get(cell, 0)) + add
     game_map._special_location_shares = shares
+    game_map._special_location_crowds = [(days, there) for (_name, days), there in crowds.items()]
     game_map._special_locations_year = int(year)
+
+
+def event_days(loc: dict) -> int:
+    """Days a year the location's crowd comes (stadiums); 0: every day."""
+    if loc.get('event_days') is not None:
+        return max(0, int(loc['event_days']))
+    from game_presets import EVENT_DAYS_PER_YEAR
+    return int(EVENT_DAYS_PER_YEAR) if loc.get('kind') == 'stadium' else 0
+
+
+def special_crowds(game_map) -> list:
+    """[(event days a year or 0 for every day, {cell: people})]: the crowds of the special locations
+    in the map's population now (all daily ones together, each stadium on its own)."""
+    crowds = getattr(game_map, '_special_location_crowds', None)
+    if crowds is None:   # (a game saved before they were kept: one daily crowd until the year ends)
+        shares = getattr(game_map, '_special_location_shares', None) or {}
+        crowds = [(0, dict(shares))] if shares else []
+    return crowds
 
 
 def uninhabited_checker(game_map):
@@ -287,6 +317,7 @@ def map_markers(game_map, year: int) -> list:
             'lon': float(loc['lon']),
             'radius_m': float(loc.get('radius_km') or DEFAULT_RADIUS_KM) * 1000.0,
             'pop': int(pop),
+            'event_days': event_days(loc),
         }
         for loc, pop in active_locations(game_map, year)
     ]

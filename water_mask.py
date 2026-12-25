@@ -1,4 +1,4 @@
-"""Offline land/water test built from OpenStreetMap extracts (no network, pure Python).
+"""Offline land/water test built from OpenStreetMap extracts (no network).
 
 A ``WaterMask`` is created by a map's own files, which say where the data is:
 
@@ -15,6 +15,8 @@ from __future__ import annotations
 import json
 import math
 import os
+
+import numpy as np
 
 _CELL_DEG = 0.01
 _MAX_SEARCH_CELLS = 40          # ~40 km: farther from any coastline counts as land
@@ -115,31 +117,45 @@ class WaterMask:
             return None
         k = math.cos(math.radians(lat))  # metric-ish x scale
         cx0, cy0 = int(math.floor(lon / _CELL_DEG)), int(math.floor(lat / _CELL_DEG))
-        best = None  # (dist2, side_value)
+        arrays = self._load().setdefault('seg_arrays', {})   # cell -> its segments as an array
+        best = None  # (dist2, side, squared length) of the nearest segment
         for r in range(_MAX_SEARCH_CELLS + 1):
             # Any segment in ring r is at least (r-1) cells away; stop once that exceeds the best.
             if best is not None and ((r - 1) * _CELL_DEG) ** 2 * min(1.0, k * k) > best[0]:
                 break
+            ring = []
             for cx in range(cx0 - r, cx0 + r + 1):
-                for cy in range(cy0 - r, cy0 + r + 1):
-                    if max(abs(cx - cx0), abs(cy - cy0)) != r:
+                step = 1 if abs(cx - cx0) == r else max(1, 2 * r)
+                for cy in range(cy0 - r, cy0 + r + 1, step):
+                    cell = (cx, cy)
+                    if cell not in segs:
                         continue
-                    for x1, y1, x2, y2 in segs.get((cx, cy), ()):
-                        ax, ay = (x1 - lon) * k, y1 - lat
-                        bx, by = (x2 - lon) * k, y2 - lat
-                        dx, dy = bx - ax, by - ay
-                        den = dx * dx + dy * dy
-                        t = 0.0 if den <= 0 else max(0.0, min(1.0, -(ax * dx + ay * dy) / den))
-                        qx, qy = ax + t * dx, ay + t * dy
-                        d2 = qx * qx + qy * qy
-                        # cross(segment, point - segment_start): > 0 => point on the left (land).
-                        cross = dx * (0 - ay) - dy * (0 - ax)
-                        if best is None or d2 < best[0] - 1e-18:
-                            best = (d2, cross, den)
-                        elif abs(d2 - best[0]) <= 1e-18:
-                            # Shared vertex: let the segment the point is more clearly beside decide.
-                            if abs(cross) / math.sqrt(den or 1e-30) > abs(best[1]) / math.sqrt(best[2] or 1e-30):
-                                best = (d2, cross, den)
+                    part = arrays.get(cell)
+                    if part is None:
+                        part = arrays[cell] = np.array(segs[cell], dtype=np.float64)
+                    ring.append(part)
+            if not ring:
+                continue
+            seg = ring[0] if len(ring) == 1 else np.concatenate(ring)
+            ax, ay = (seg[:, 0] - lon) * k, seg[:, 1] - lat
+            dx, dy = (seg[:, 2] - lon) * k - ax, seg[:, 3] - lat - ay
+            den = dx * dx + dy * dy
+            t = np.clip(-(ax * dx + ay * dy) / np.where(den > 0, den, 1.0), 0.0, 1.0)
+            t[den <= 0] = 0.0
+            qx, qy = ax + t * dx, ay + t * dy
+            d2 = qx * qx + qy * qy
+            nearest = float(d2.min())
+            if best is not None and nearest > best[0] + 1e-18:
+                continue
+            # cross(segment, point - segment_start): > 0 => point on the left (land). At a shared
+            # vertex the segment the point is more clearly beside decides.
+            tied = np.flatnonzero(d2 <= nearest + 1e-18)
+            cross = dy[tied] * ax[tied] - dx[tied] * ay[tied]
+            size = den[tied]
+            clear = np.abs(cross) / np.sqrt(np.where(size > 0, size, 1e-30))
+            i = int(np.argmax(clear))
+            if best is None or nearest < best[0] - 1e-18 or clear[i] > abs(best[1]) / math.sqrt(best[2] or 1e-30):
+                best = (nearest, float(cross[i]), float(size[i]))
         if best is None:
             return None
         return best[1] < 0

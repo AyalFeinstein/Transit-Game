@@ -27,6 +27,9 @@ _joined: dict = {}           # (preset, width, height, crossings) -> label -> jo
 
 
 def _raster_path(preset_name: str, width: int, height: int) -> str:
+    from map_preset_loader import _preset_hook
+    # (a map with another map's land and water names it and shares its raster)
+    preset_name = _preset_hook(preset_name, 'SAME_GEOGRAPHY_AS', preset_name)
     return os.path.join(_RASTER_DIR, f'{preset_name}_{width}x{height}_{RASTER_STEP}_v{_RASTER_VERSION}.npz')
 
 

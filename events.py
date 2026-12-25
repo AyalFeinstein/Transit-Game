@@ -349,7 +349,7 @@ class EventSystem:
         
         return None
     
-    def check_and_create_natural_disaster(self, current_year: int) -> 'NaturalDisasterEvent':
+    def check_and_create_natural_disaster(self, current_year: int, at_war: bool = False) -> 'NaturalDisasterEvent':
         """Check if a random natural disaster should occur.
         Frequency is adjusted by natural_disaster_frequency parameter.
         Base frequency: every 40-60 years on average (1.0 frequency).
@@ -388,7 +388,7 @@ class EventSystem:
         # the physical disasters' clock is left as it was. None in the game's first years either.
         from game_presets import FIRST_DISASTER_EARLIEST_YEARS
         if int(current_year) - int(self.first_disaster_check_year) >= int(FIRST_DISASTER_EARLIEST_YEARS):
-            rare = self.check_and_create_rare_disaster(current_year)
+            rare = self.check_and_create_rare_disaster(current_year, at_war=at_war)
             if rare is not None:
                 return rare
 
@@ -422,10 +422,11 @@ class EventSystem:
             m *= 1.0 + event.ridership_change(current_year)
         return max(0.0, m)
 
-    def check_and_create_rare_disaster(self, current_year: int, rng=None) -> 'RareDisasterEvent':
+    def check_and_create_rare_disaster(self, current_year: int, rng=None, at_war: bool = False) -> 'RareDisasterEvent':
         """Roll the rare disasters (game_presets.RARE_DISASTER_TYPES) for ``current_year``: each
         type whose years include it, and that has not struck within its fewest years between,
-        strikes with its chance (times natural_disaster_frequency). At most one a year."""
+        strikes with its chance (times natural_disaster_frequency). At most one a year. ``at_war``:
+        types with a ``war_chance`` are rolled first, with that chance."""
         import random
         from game_presets import RARE_DISASTER_TYPES
         rng = rng or random
@@ -435,9 +436,17 @@ class EventSystem:
             last = self.last_rare_disaster_years = {}
         from game_presets import random_event_chance_multiplier
         frequency = max(0.0, float(getattr(self, 'natural_disaster_frequency', 1.0) or 0.0))
+        if at_war:
+            for name, spec in RARE_DISASTER_TYPES.items():
+                if (spec.get('war_chance') and rare_disaster_possible(name, year)
+                        and rng.random() < float(spec['war_chance']) * frequency):
+                    event = RareDisasterEvent(year, name)
+                    self.events.append(event)
+                    last[name] = year
+                    return event
         frequency *= random_event_chance_multiplier(year)
         for name, spec in RARE_DISASTER_TYPES.items():
-            if not rare_disaster_possible(name, year):
+            if not rare_disaster_possible(name, year) or (at_war and spec.get('war_chance')):
                 continue
             if name in last and year - int(last[name]) < int(spec.get('min_gap', 0) or 0):
                 continue
