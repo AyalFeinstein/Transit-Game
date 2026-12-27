@@ -109,6 +109,7 @@ class _Roads:
             lats.append(lat)
             lons.append(lon)
         year = self.year
+        wanted = []     # (the new segments, added together below)
         for clat in range(int(min(lats) / cs) - 1, int(max(lats) / cs) + 2):
             for clon in range(int(min(lons) / cs) - 1, int(max(lons) / cs) + 2):
                 if (clat, clon) in self.loaded_cells:
@@ -125,42 +126,54 @@ class _Roads:
                     removed = road.get('removed_year')
                     if removed is not None and removed <= year:
                         continue
-                    self._add_road_segment(road, i)
+                    self._want_road_segment(wanted, road, i)
+        self._add_all(wanted)
 
-    def _add_road_segment(self, road, i: int) -> None:
+    def _want_road_segment(self, wanted: list, road, i: int) -> None:
         poly = self.polys.get(id(road))
         if poly is None:
             poly = self.polys[id(road)] = self.ru._road_grid_polyline(road, self.game_map, self.bounds)
         if i + 1 < len(poly):
-            (ax, ay), (bx, by) = poly[i], poly[i + 1]
-            self._add(float(ax), float(ay), float(bx), float(by))
+            wanted.append(tuple(poly[i]) + tuple(poly[i + 1]))
 
     def advance_to(self, year: int) -> None:
         """(Dated streets) add the streets that opened since ``self.year`` in the areas loaded."""
         since, self.year = self.year, int(year)
         self.ru._build_road_spatial_index(self.game_map, self.year)
+        wanted = []
         for cell in self.loaded_cells:
             for _name, road, (first, end) in getattr(self.index.get(cell), 'runs', ()):
                 if since < road['year'] <= self.year:
                     for i in range(first, end):
                         if (id(road), i) not in self.seen:
                             self.seen.add((id(road), i))
-                            self._add_road_segment(road, i)
+                            self._want_road_segment(wanted, road, i)
+        self._add_all(wanted)
         self._density.clear()
 
     def _bucket(self, x: float, y: float) -> tuple[int, int]:
         return int(x * self.mx // _SEG_BUCKET_M), int(y * self.my // _SEG_BUCKET_M)
 
-    def _add(self, ax, ay, bx, by) -> None:
-        length_m = math.hypot((bx - ax) * self.mx, (by - ay) * self.my)
-        if length_m <= 0.0 or length_m > MAX_STREET_SEGMENT_M:
-            return  # longer "segments" are data jumps, not streets (as in the street graph)
-        sid = len(self.segs)
-        self.segs.append((ax, ay, bx, by))
-        (cx0, cy0), (cx1, cy1) = self._bucket(ax, ay), self._bucket(bx, by)
-        for cx in range(min(cx0, cx1), max(cx0, cx1) + 1):
-            for cy in range(min(cy0, cy1), max(cy0, cy1) + 1):
-                self.buckets.setdefault((cx, cy), []).append(sid)
+    def _add_all(self, wanted: list) -> None:
+        """Add street segments (grid ax, ay, bx, by), each to every bucket it may pass through."""
+        if not wanted:
+            return
+        ends = np.array(wanted, dtype=np.float64)
+        length_m = np.hypot((ends[:, 2] - ends[:, 0]) * self.mx, (ends[:, 3] - ends[:, 1]) * self.my)
+        # (longer "segments" are data jumps, not streets, as in the street graph)
+        ends = ends[(length_m > 0.0) & (length_m <= MAX_STREET_SEGMENT_M)]
+        at = np.floor_divide(ends * (self.mx, self.my, self.mx, self.my), _SEG_BUCKET_M).astype(np.int64)
+        low, high = np.minimum(at[:, :2], at[:, 2:]), np.maximum(at[:, :2], at[:, 2:])
+        buckets = self.buckets
+        first = len(self.segs)
+        self.segs.extend(map(tuple, ends.tolist()))
+        for sid, ((cx0, cy0), (cx1, cy1)) in enumerate(zip(low.tolist(), high.tolist()), first):
+            if cx0 == cx1 and cy0 == cy1:
+                buckets.setdefault((cx0, cy0), []).append(sid)
+                continue
+            for cx in range(cx0, cx1 + 1):
+                for cy in range(cy0, cy1 + 1):
+                    buckets.setdefault((cx, cy), []).append(sid)
 
     def _segments_along(self, ax, ay, bx, by):
         length_m = math.hypot((bx - ax) * self.mx, (by - ay) * self.my)
@@ -516,7 +529,7 @@ def find_ai_commuter_route(
         y0, y1 = max(0.0, y0), min(float(h), y1)
     checker = _Checker(game_map, current_year, (x0, y0, x1, y1))
     # (loading the area's streets, once per area, does not count against the search)
-    give_up_at = time.monotonic() + max(1.0, float(time_budget_sec))
+    give_up_at = ai_clock.now() + max(1.0, float(time_budget_sec))
     ni, nj = int((x1 - x0) / sx) + 1, int((y1 - y0) / sy) + 1
 
     def node_xy(n):
@@ -571,7 +584,7 @@ def find_ai_commuter_route(
             if u in done:
                 continue
             done.add(u)
-            if len(done) % 256 == 0 and time.monotonic() > give_up_at:
+            if len(done) % 256 == 0 and ai_clock.now() > give_up_at:
                 return None
             if u == 'B':
                 break
@@ -635,7 +648,7 @@ def find_ai_commuter_route(
 
     blocked_nodes = set()
     for _attempt in range(MAX_SEARCH_ATTEMPTS):
-        if time.monotonic() > give_up_at:
+        if ai_clock.now() > give_up_at:
             return []
         found = search()
         if found is None:
@@ -675,7 +688,7 @@ def find_ai_commuter_route(
         if len(out) < 2:
             return []
         bad = commuter_route_violations(game_map, out, current_year)
-        if bad and time.monotonic() < give_up_at:
+        if bad and ai_clock.now() < give_up_at:
             # A section that breaks the rules (often where streets were joined on) follows the
             # streets instead, when they join its ends.
             repaired = _with_street_sections(out, bad, game_map, current_year)

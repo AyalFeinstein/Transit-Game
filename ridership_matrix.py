@@ -323,67 +323,91 @@ def _board_alight(walk: np.ndarray, ride: np.ndarray, spot_pairs=None) -> tuple:
     ride-and-walk to each spot (places x 9 x stations, hours). ``spot_pairs``: only the origin
     and destination spots these use are worked out (the rest stay out of reach)."""
     board, alight = np.full(walk.shape, np.inf), np.full(walk.shape, np.inf)
-    origins = range(9) if spot_pairs is None else sorted({o for o, _d in spot_pairs})
-    dests = range(9) if spot_pairs is None else sorted({d for _o, d in spot_pairs})
+    m, _nine, k = walk.shape
+    origins = list(range(9)) if spot_pairs is None else sorted({o for o, _d in spot_pairs})
+    dests = list(range(9)) if spot_pairs is None else sorted({d for _o, d in spot_pairs})
     for out, spots, times in ((board, origins, ride), (alight, dests, ride.T)):
-        for spot in spots:
-            from_spot = walk[:, spot, :]                     # places x stations
-            best = out[:, spot, :]
-            for s in range(walk.shape[2]):
-                near = np.flatnonzero(np.isfinite(from_spot[:, s]))
-                if near.size:
-                    best[near] = np.minimum(best[near], from_spot[near, s, None] + times[None, s, :])
+        from_spots = walk[:, spots, :].reshape(m * len(spots), k)
+        who, station = np.nonzero(np.isfinite(from_spots))      # (every walk there is, by spot)
+        if not who.size:
+            continue
+        first = np.flatnonzero(np.concatenate(([True], who[1:] != who[:-1])))
+        best = np.full((m * len(spots), k), np.inf)
+        best[who[first]] = np.minimum.reduceat(from_spots[who, station][:, None] + times[station], first, axis=0)
+        out[:, spots, :] = best.reshape(m, len(spots), k)
     return board, alight
 
 
-def _prepare_lines(ops, coords: np.ndarray, exclude_names=(), region=None, spot_scale=None, spot_pairs=None) -> tuple:
+def _running_lines(ops, exclude_names=()) -> list:
+    """(line, its name's own line, stations, their places, felt station-to-station hours, trains/hour)
+    of every line something runs on. A line cut by damage counts as one line per piece
+    (Operations.line_service_parts)."""
+    from game_presets import quality_ride_time_factor
+    out = []
+    for whole in (ops.game.get_map().get_lines_by_name() or {}).values():
+        if exclude_names and whole.name in exclude_names:
+            continue
+        for line in (ops.line_service_parts(whole) if hasattr(ops, 'line_service_parts') else [whole]):
+            stations = list(line.get_stations() or [])
+            if len(stations) < 2:
+                continue
+            ride = _station_times(ops, line, stations)
+            if not np.isfinite(ride[~np.eye(len(stations), dtype=bool)]).any():
+                continue  # nothing runs on it
+            # Riders weigh the ride by the line's quality (longer rides: quality counts for more).
+            ride = ride * quality_ride_time_factor(getattr(line, 'quality', 1.0))
+            xy = np.array([(float(s.get_x()), float(s.get_y())) for s in stations], dtype=np.float64)
+            out.append((line, whole.name, stations, xy, ride, _line_trains_per_hour(ops, line)))
+    return out
+
+
+def _prepare_lines(ops, coords: np.ndarray, exclude_names=(), region=None, spot_scale=None, spot_pairs=None,
+                   running=None) -> tuple:
     """Per line: the points that can walk to it, and from each of the nine spots in such a point
     the walk to each station (walk), the fastest walk-and-ride to each station (board) and the
     fastest ride-and-walk from each station (alight). Ride times are as riders feel them: times
     game_presets.quality_ride_time_factor of the line's quality.
     A line cut by damage counts as one line per piece (Operations.line_service_parts): riders
     cannot ride through the cut, and each piece has its own vehicles and trains/hour. The
-    pieces keep the line's name, so their riders add up to the line's."""
-    from game_presets import quality_ride_time_factor
+    pieces keep the line's name, so their riders add up to the line's.
+    ``running``: the lines (_running_lines) when they are already known."""
     lines = []
     by_position = {}  # station position -> [(line number, station number)]
-    every = []
-    for whole in (ops.game.get_map().get_lines_by_name() or {}).values():
-        if exclude_names and whole.name in exclude_names:
+    if running is None:
+        running = _running_lines(ops, exclude_names)
+    elif exclude_names:
+        running = [r for r in running if r[1] not in exclude_names]
+    reach = MAX_WALK_DISTANCE + CELL_SPOT_REACH * (1.0 if spot_scale is None else float(np.max(spot_scale)))
+    if len(coords):
+        low, high = coords.min(axis=0) - reach - 1e-6, coords.max(axis=0) + reach + 1e-6
+    for line, _name, stations, xy, ride, tph in running:
+        # (only the stations the places can walk to matter for getting on and off)
+        by = np.flatnonzero(((xy >= low) & (xy <= high)).all(axis=1)) if len(coords) else ()
+        if not len(by):
             continue
-        parts = ops.line_service_parts(whole) if hasattr(ops, 'line_service_parts') else [whole]
-        every.extend(parts)
-    for line in every:
-        stations = list(line.get_stations() or [])
-        if len(stations) < 2:
-            continue
-        ride = _station_times(ops, line, stations)
-        if not np.isfinite(ride[~np.eye(len(stations), dtype=bool)]).any():
-            continue  # nothing runs on it
-        # Riders weigh the ride by the line's quality (longer rides: quality counts for more).
-        ride = ride * quality_ride_time_factor(getattr(line, 'quality', 1.0))
-        xy = np.array([(float(s.get_x()), float(s.get_y())) for s in stations], dtype=np.float64)
-        delta = coords[:, None, :] - xy[None, :, :]                 # n x k x 2
-        centre = np.hypot(delta[:, :, 0], delta[:, :, 1])
-        reach = MAX_WALK_DISTANCE + CELL_SPOT_REACH * (1.0 if spot_scale is None else float(np.max(spot_scale)))
-        close = np.flatnonzero((centre <= reach + 1e-9).any(axis=1))
+        around = np.flatnonzero(((coords >= xy[by].min(axis=0) - reach - 1e-6)
+                                 & (coords <= xy[by].max(axis=0) + reach + 1e-6)).all(axis=1))
+        delta = coords[around][:, None, :] - xy[None, by, :]        # n x k x 2
+        near = (np.hypot(delta[:, :, 0], delta[:, :, 1]) <= reach + 1e-9).any(axis=1)
+        close, delta = around[near], delta[near]
         if close.size == 0:
             continue
         # People live all over a cell: from each of nine spots, the walk to every station
         # within MAX_WALK_DISTANCE of the spot.
         cell = _cell_spots(None if spot_scale is None else np.asarray(spot_scale)[close])
         offsets = cell[None, :, None, :] if cell.ndim == 2 else cell[:, :, None, :]
-        spots = delta[close][:, None, :, :] + offsets                         # c x 9 x k x 2
-        dist = np.hypot(spots[..., 0], spots[..., 1])                         # c x 9 x k
-        dist[dist > MAX_WALK_DISTANCE] = np.inf
+        spots = delta[:, None, :, :] + offsets                                # c x 9 x k x 2
+        near = np.hypot(spots[..., 0], spots[..., 1])                         # c x 9 x k
+        near[near > MAX_WALK_DISTANCE] = np.inf
         if region is not None:
-            _cut_walks_across_water(ops, dist, region[close], xy)
-        some = np.isfinite(dist).any(axis=(1, 2))
+            _cut_walks_across_water(ops, near, region[close], xy[by])
+        some = np.isfinite(near).any(axis=(1, 2))
         if not some.any():
             continue
         idx = close[some]
-        walk = dist[some] / WALKING_SPEED_MPH                                 # m x 9 x k
         k = len(stations)
+        walk = np.full((idx.size, 9, k), np.inf)                              # m x 9 x k
+        walk[:, :, by] = near[some] / WALKING_SPEED_MPH
         board, alight = _board_alight(walk, ride, spot_pairs)
         data = _LineData()
         data.line, data.name, data.idx = line, line.name, idx
@@ -391,8 +415,8 @@ def _prepare_lines(ops, coords: np.ndarray, exclude_names=(), region=None, spot_
         data.board = board.astype(np.float32)
         data.alight = alight.astype(np.float32)
         data.fare_score = float(line.fare if hasattr(line, 'fare') else 10) * _COST_FACTOR
-        data.used_stops = [t for t in range(k) if np.isfinite(board[:, :, t]).any() and np.isfinite(walk[:, :, t]).any()]
-        data.tph = _line_trains_per_hour(ops, line)
+        data.used_stops = np.flatnonzero(np.isfinite(board).any(axis=(0, 1)) & np.isfinite(walk).any(axis=(0, 1))).tolist()
+        data.tph = tph
         number = len(lines)
         lines.append(data)
         seen = set()
@@ -1079,24 +1103,494 @@ def estimate_planned_route_riders(ops, route_points: list, current_year: int, *,
            tuple(tuple(p) for p in stops) if stops else None, seats, quality)
     if key in cache:
         return cache[key]
+    import ai_clock
+    started = ai_clock.now()
     # (the same line at another fare or with another fleet: only the choices are worked out again)
     setting = key[:4] + key[6:8] + (quality,)
-    prepared = cache.get('prepared')
-    if prepared is None or prepared[0] != setting:
-        prepared = cache['prepared'] = (setting, _prepare_planned_route(
+    kept = cache.setdefault('prepared', {})
+    if setting not in kept:
+        while len(kept) >= PREPARED_ROUTES_KEPT:
+            kept.pop(next(iter(kept)))
+        kept[setting] = _prepare_planned_route(
             ops, route_points, current_year, speed_mph=speed_mph, stop_spacing=stop_spacing,
-            exclude_lines=exclude_lines, stops=stops, cache=cache, quality=quality))
-    value = (_planned_route_riders(ops, prepared[1], current_year, fare, vehicles, seats)
-             if prepared[1] is not None else 0.0)
+            exclude_lines=exclude_lines, stops=stops, cache=cache, quality=quality, shared=True)
+    prepared = kept[setting]
+    value = (_planned_route_riders(ops, prepared, current_year, fare, vehicles, seats, choices=_PlannedChoices)
+             if prepared is not None else 0.0)
+    ai_clock.count(started, ESTIMATE_CLOCK_SECONDS
+                   + (prepared[0].n ** 2 * ESTIMATE_CLOCK_SECONDS_PER_PAIR if prepared is not None else 0.0))
     if len(cache) > 5000:
         cache.clear()
     cache[key] = value
     return value
 
 
+# What an estimate counts for on the AI turn clock (ai_clock), and for each pair of places in it.
+ESTIMATE_CLOCK_SECONDS = 0.015
+ESTIMATE_CLOCK_SECONDS_PER_PAIR = 3.5e-6
+
+# Routes whose preparation is kept (an extension is compared with the line as it is, at several fares).
+PREPARED_ROUTES_KEPT = 4
+
+
+class _Ways:
+    """What going without a line (walking, driving, a taxi) costs between places, for every spot pair of
+    ESTIMATE_SPOT_PAIRS, as scores (time and fare)."""
+
+    def __init__(self, ops, coords, year: int, region=None, scale=None, router=None):
+        """``router``: takes the terms of cars and taxis from it."""
+        if router is None:
+            router = _Router.__new__(_Router)
+            _setup_cars(router, ops.game, year, coords)
+            router.taxi = taxi_terms(year)
+        self.car, self.slow, self.cab, self.region = router.car, router.car_slow, router.taxi, region
+        self.taxi = None if self.cab is None else 1 + (self.car is not None)      # (its number among the ways)
+        wide = 1.0 if scale is None else scale[:, None]
+        self.start = np.stack([coords + wide * _CELL_SPOTS[o] for o, _d in ESTIMATE_SPOT_PAIRS])
+        self.end = np.stack([coords + wide * _CELL_SPOTS[d] for _o, d in ESTIMATE_SPOT_PAIRS])
+
+    def _costs(self, start, end, origins, dests) -> list:
+        """The ways between places (their numbers, shaped to be paired, and their spots)."""
+        dist = np.hypot(start[..., 0] - end[..., 0], start[..., 1] - end[..., 1]).astype(np.float32)
+        out = [dist * np.float32(TIME_WEIGHT / WALKING_SPEED_MPH)]
+        if self.car is not None:
+            felt = np.float32(self.car[0])
+            if self.slow is not None:
+                felt = (self.slow[origins] + self.slow[dests]) * np.float32(0.5) * felt
+            out.append(dist * (felt + np.float32(self.car[1])) + np.float32(self.car[2]))
+        if self.cab is not None:
+            out.append(dist * np.float32(self.cab[0]) + np.float32(self.cab[1]))
+        if self.region is not None:      # (as land_regions.apart: no way between landmasses not joined)
+            a, b = self.region[origins], self.region[dests]
+            cut = np.broadcast_to((a != b) & (a >= 0) & (b >= 0), dist.shape)
+            if cut.any():
+                for way in out:
+                    way[cut] = np.inf
+        return out
+
+    def between(self, rows, cols) -> list:
+        """Each way: spot pairs x ``rows`` x ``cols``."""
+        return self._costs(self.start[:, rows, None], self.end[:, None, cols], rows[:, None], cols[None, :])
+
+    def at(self, spot, origin, dest) -> np.ndarray:
+        """Ways x pairs."""
+        return np.stack(self._costs(self.start[spot, origin], self.end[spot, dest], origin, dest))
+
+
+def _worth_a_thought(ways: list):
+    """The score from which nobody takes a route, so much worse is it than going without a line
+    (None: everybody considers every route)."""
+    from game_presets import RIDERSHIP_ROUTE_SPLIT_RANGE
+    split = float(RIDERSHIP_ROUTE_SPLIT_RANGE)
+    return np.minimum.reduce(ways) * np.float32((1.0 + split) * 1.00001) if split > 0 else None
+
+
+def _best_routes(found):
+    """Every pair's ROUTE_CHOICES best of the routes ``found`` (of equals the lowest number):
+    (pairs, scores, routes), the last two ROUTE_CHOICES x pairs (inf, -1: no more)."""
+    found = [f for f in found if f[0].size]
+    if not found:
+        return (np.zeros(0, dtype=np.int64), np.zeros((ROUTE_CHOICES, 0), dtype=np.float32),
+                np.zeros((ROUTE_CHOICES, 0), dtype=np.int64))
+    pair, score, route = (np.concatenate(part) for part in zip(*found))
+    low = int(route.max()).bit_length()
+    high = low + 31
+    if int(pair.max()).bit_length() + high < 64:
+        # (all three in one whole number, which sorts much faster: a positive float's bits sort as it does)
+        packed = np.sort((pair << high) | (score.view(np.int32).astype(np.int64) << low) | route)
+        pair, route = packed >> high, packed & ((1 << low) - 1)
+        score = ((packed >> low) & 0x7FFFFFFF).astype(np.int32).view(np.float32)
+    else:
+        order = np.lexsort((route, score, pair))
+        pair, score, route = pair[order], score[order], route[order]
+    first = np.flatnonzero(np.concatenate(([True], pair[1:] != pair[:-1])))
+    column = np.repeat(np.arange(first.size), np.diff(np.append(first, pair.size)))
+    rank = np.arange(pair.size) - first[column]
+    kept = rank < ROUTE_CHOICES
+    best_s = np.full((ROUTE_CHOICES, first.size), np.inf, dtype=np.float32)
+    best_r = np.full((ROUTE_CHOICES, first.size), -1, dtype=np.int64)
+    best_s[rank[kept], column[kept]] = score[kept]
+    best_r[rank[kept], column[kept]] = route[kept]
+    return pair[first], best_s, best_r
+
+def _route_shares(others, best_s, best_r, waits, taxi=None, uses_planned=None) -> dict:
+    """{period: (share of each pair's riders on the planned line, share who would be if no taxi came,
+    share taking taxis)} for pairs with these ``others`` (ways without a line: ways x pairs) and best
+    routes. ``waits``: period -> route_waits. ``taxi``: which of the others is the taxi (None: not asked)."""
+    from game_presets import RIDERSHIP_ROUTE_SPLIT_RANGE
+    split = float(RIDERSHIP_ROUTE_SPLIT_RANGE)
+    extra, planned = len(others), uses_planned is not None
+    one = np.float32(1.0)
+    out = {p: tuple(np.zeros(best_s.shape[1], dtype=np.float32) for _ in range(3)) for p in waits}
+    choices = np.count_nonzero(best_r >= 0, axis=0)
+    # (pairs with as many routes to choose from together: most have one)
+    for count in range(1, ROUTE_CHOICES + 1):
+        at = np.flatnonzero(choices == count)
+        if not at.size:
+            continue
+        routes = best_r[:count].take(at, axis=1)
+        fixed = np.concatenate([others.take(at, axis=1), best_s[:count].take(at, axis=1)], axis=0)
+        on_planned = uses_planned.take(routes) if planned else None
+        used = np.flatnonzero(np.bincount(routes.reshape(-1), minlength=1))
+        done = {}
+        for p in waits:
+            table = waits[p] * np.float32(TIME_WEIGHT)
+            known = table[:, used].tobytes()
+            part = done.get(known)
+            if part is None:   # (otherwise: the same service as in another period)
+                use, moved, cabs = (np.zeros(at.size, dtype=np.float32) for _ in range(3))
+                for wait in table:
+                    options = fixed.copy()
+                    options[extra:] += wait.take(routes)
+                    if split > 0:      # _split_shares, in place
+                        best = options.min(axis=0)
+                        np.maximum(best, np.float32(1e-6), out=best)
+                        best *= np.float32(split)
+                        with np.errstate(invalid='ignore'):
+                            options /= best
+                        np.subtract(np.float32(1.0 + 1.0 / split), options, out=options)
+                        np.fmax(options, np.float32(0.0), out=options)     # (out of reach: nothing)
+                        np.minimum(options, one, out=options)
+                        options *= options
+                        total = options.sum(axis=0)
+                        options /= np.maximum(total, np.float32(1e-12), out=total)
+                    else:
+                        options = _split_shares(options)
+                    if planned:
+                        mine = options[extra] * on_planned[0]
+                        for k in range(1, count):
+                            mine += options[extra + k] * on_planned[k]
+                        use += mine
+                    if taxi is not None:
+                        ride_taxi = options[taxi]
+                        cabs += ride_taxi
+                        if planned:
+                            left = one - ride_taxi
+                            ride_taxi /= np.maximum(left, np.float32(1e-6))
+                            ride_taxi[left <= np.float32(0.001)] = 0.0
+                            mine *= ride_taxi
+                            moved += mine
+                part = done[known] = tuple(x / np.float32(len(table)) for x in (use, moved, cabs))
+            for whole, x in zip(out[p], part):
+                whole[at] = x
+    return out
+
+class _Network:
+    """The running lines as every estimate needs them, worked out once for all inhabited places until
+    the network changes: who can walk to each line, every pair of places with a line worth taking,
+    its best routes and who takes them (``choices``). A planned route takes the pairs of its own
+    places out of them."""
+
+    # Networks with more times between places than this are looked at around each planned route only.
+    MAX_TIMES = 150_000_000
+
+    def __init__(self, ops, places, region, running):
+        self.lines, self.transfers = _prepare_lines(ops, places, region=region, spot_pairs=ESTIMATE_SPOT_PAIRS,
+                                                    running=running)
+        self.routes = [(i,) for i in range(len(self.lines))] + [t[:2] for t in self.transfers]
+        self.total, self.places, self.region = len(places), places, region
+        served = np.unique(np.concatenate([data.idx for data in self.lines])) if self.lines else np.zeros(0, dtype=np.int64)
+        self.served = served                         # (places near a line; the pairs number these)
+        self.number = np.full(len(places), -1, dtype=np.int64)
+        self.number[served] = np.arange(served.size)
+        self.small = sum(self.lines[r[0]].idx.size * self.lines[r[-1]].idx.size for r in self.routes) * len(
+            ESTIMATE_SPOT_PAIRS) <= self.MAX_TIMES
+        self._years: dict = {}
+        self._waits: dict = {}
+        # Station position -> [(line number, its first station there)].
+        self.at: dict = {}
+        for number, data in enumerate(self.lines):
+            seen = set()
+            for k, station in enumerate(data.line.get_stations() or []):
+                pos = (round(float(station.get_x()), 6), round(float(station.get_y()), 6))
+                if pos not in seen:
+                    seen.add(pos)
+                    self.at.setdefault(pos, []).append((number, k))
+
+    def waits(self, period) -> np.ndarray:
+        """_Router.route_waits of every route, without its last column."""
+        if period not in self._waits:
+            router = _Router.__new__(_Router)
+            router.lines, router.route_lines = self.lines, self.routes
+            self._waits[period] = router.route_waits(period)[:, :-1]
+        return self._waits[period]
+
+    def part(self, number: int, local: np.ndarray) -> _LineData:
+        """Line ``number`` for some places only (``local``: every place's number there, or -1)."""
+        data = self.lines[number]
+        idx = local[data.idx]
+        mine = np.flatnonzero(idx >= 0)
+        out = _LineData()
+        out.line, out.name, out.fare_score, out.tph = data.line, data.name, data.fare_score, data.tph
+        out.idx = idx[mine]
+        out.walk, out.board, out.alight = data.walk[mine], data.board[mine], data.alight[mine]
+        out.used_stops = data.used_stops
+        return out
+
+    def entries(self, ops, year: int) -> dict:
+        """Every pair of places and every route worth thinking of between them in ``year``: 'pair' (spot
+        pair x served x served), 'score', 'route'; and the ways without a line ('ways')."""
+        known = self._years.get(int(year))
+        if known is None:
+            ways = _Ways(ops, self.places[self.served], int(year), None if self.region is None else self.region[self.served])
+            n, parts = self.served.size, []
+            for k, members in enumerate(self.routes):
+                first, second = self.lines[members[0]], self.lines[members[-1]]
+                hours, rows, cols = _route_hours(first, second, self.transfers[k - len(self.lines)][2:]
+                                                 if len(members) == 2 else None)
+                if hours is None:
+                    continue
+                rows, cols = self.number[rows], self.number[cols]
+                scores = hours * np.float32(TIME_WEIGHT) + np.float32(sum(self.lines[i].fare_score for i in members))
+                limit = _worth_a_thought(ways.between(rows, cols))
+                s, i, j = np.nonzero(np.isfinite(scores) if limit is None else scores < limit)
+                parts.append((s * (n * n) + rows[i] * n + cols[j], scores[s, i, j], np.full(s.size, k, dtype=np.int64)))
+            known = self._years[int(year)] = {'ways': ways, 'all': None, 'found': tuple(
+                np.concatenate(part) for part in zip(*parts)) if parts else (
+                np.zeros(0, dtype=np.int64), np.zeros(0, dtype=np.float32), np.zeros(0, dtype=np.int64))}
+        return known
+
+    def choices(self, ops, year: int, local, excluded, n: int, periods) -> tuple:
+        """(pairs, best scores, best routes, {period: share taking taxis}) for the ``n`` places with a
+        number in ``local`` (every place's, or -1), without the lines ``excluded``; pairs and
+        routes numbered as in _PlannedChoices."""
+        known = self.entries(ops, year)
+        ways, count, m = known['ways'], len(self.lines), self.served.size
+        waits = {p: self.waits(p) for p in periods}
+        of = local[self.served]
+
+        def split(pair):
+            rest, dest = np.divmod(pair, m)
+            return (*np.divmod(rest, m), dest)
+
+        def mine(spot, origin, dest):
+            """(which of the pairs join two of the places, their numbers there)"""
+            a = of.take(origin)
+            at = np.flatnonzero(a >= 0)
+            b = of.take(dest.take(at))
+            both = np.flatnonzero(b >= 0)
+            at = at.take(both)
+            return at, spot.take(at) * (n * n) + a.take(at) * n + b.take(both)
+
+        def shares(places, best_s, best_r):
+            if ways.taxi is None:
+                return {}
+            return {p: x[2] for p, x in _route_shares(ways.at(*places), best_s, best_r, waits, ways.taxi).items()}
+        if excluded:
+            pair, score, route = known['found']
+            if 'places' not in known:
+                known['places'] = split(pair)
+            keep = np.array([not any(self.lines[i].name in excluded for i in members) for members in self.routes] or [False])
+            at, pairs = mine(*known['places'])
+            left = keep.take(route.take(at))
+            at, pairs = at[left], pairs[left]
+            back = np.flatnonzero(of >= 0)       # (this estimate's place -> the network's)
+            home = np.zeros(n, dtype=np.int64)
+            home[of[back]] = back
+            pairs, best_s, best_r = _best_routes([(pairs, score.take(at), route.take(at))])
+            taxi = shares((pairs // (n * n), home.take(pairs // n % n), home.take(pairs % n)), best_s, best_r)
+        else:
+            if known['all'] is None:
+                pair, best_s, best_r = _best_routes([known['found']])
+                places = split(pair)
+                known['all'] = places, best_s, best_r, shares(places, best_s, best_r)
+            places, best_s, best_r, taxi = known['all']
+            at, pairs = mine(*places)
+            best_s, best_r = best_s.take(at, axis=1), best_r.take(at, axis=1)
+            taxi = {p: x.take(at) for p, x in taxi.items()}
+        return pairs, best_s, np.where(best_r >= count, best_r + 1, best_r), taxi
+
+
+def _network(ops, cache, year) -> _Network:
+    """The running lines with the landmasses of ``year`` (kept in ``cache``, with 'places', the regions
+    and 'running' already there)."""
+    known = cache.setdefault('networks', [])
+    region = cache[('regions', int(year))][0]
+    for net_region, net in known:
+        if net_region is region or (net_region is not None and region is not None and np.array_equal(net_region, region)):
+            return net
+    net = _Network(ops, cache['places'][0], region, cache['running'])
+    known.append((region, net))
+    return net
+
+
+def _route_hours(first, second, stops=None):
+    """(hours on ``first``, then ``second`` when it is another line met at ``stops`` (their station
+    numbers on each), for every spot pair x origin x destination, those origins, those destinations),
+    without fares and waits; three times None when nobody can take it."""
+    origins, dests = [o for o, _d in ESTIMATE_SPOT_PAIRS], [d for _o, d in ESTIMATE_SPOT_PAIRS]
+    if stops is None:
+        on, off, extra, to_dest = first.used_stops, first.used_stops, 0.0, first.walk
+    else:
+        (on, off), extra, to_dest = stops, TRANSFER_PENALTY_HOURS, second.alight
+    if not len(on):
+        return None, None, None
+    there = np.stack([first.board[:, o][:, on] for o in origins])          # spot pairs x origins x stops
+    rest = np.stack([to_dest[:, d][:, off] for d in dests])
+    rows, cols = np.isfinite(there).any(axis=(0, 2)), np.isfinite(rest).any(axis=(0, 2))
+    there, rest = there[:, rows], rest[:, cols]
+    rows, cols = first.idx[rows], second.idx[cols]
+    if not rows.size or not cols.size:
+        return None, None, None
+    if there.shape[1] * rest.size <= 2_000_000:
+        hours = (there[:, :, None, :] + rest[:, None, :, :]).min(axis=3)
+    else:
+        hours = np.full((len(origins), rows.size, cols.size), np.inf, dtype=np.float32)
+        for t in range(there.shape[2]):
+            np.minimum(hours, there[:, :, None, t] + rest[:, None, :, t], out=hours)
+    return hours + np.float32(extra), rows, cols
+
+
+class _PlannedChoices:
+    """What _Router.block gives a planned line's estimate, for all ESTIMATE_SPOT_PAIRS in one go and for
+    the pairs of places the planned line can serve only. Everything that does not depend on the
+    planned line's fare or fleet (the other lines' best routes for every pair, everyone's choices
+    without the planned line) is worked out once and kept with the router; ``judge`` then takes a
+    fare and a fleet. A "pair" is spot pair x n x n + origin x n + destination."""
+
+    def __init__(self, router, uses_planned, trips, periods, room):
+        n, spots = router.n, ESTIMATE_SPOT_PAIRS
+        self.router, self.periods, self.uses_planned = router, periods, uses_planned
+        self.planned_routes = np.flatnonzero(uses_planned[:-1])
+        self.trips = np.tile(trips.reshape(-1), len(spots))
+        self.all_trips = float(trips.sum())
+        self._to_crowd = None
+        self.spot = np.repeat(np.arange(len(spots)), n * n)
+        ways = _Ways(None, router.coords, 0, router.region, router.spot_scale, router)
+        self.taxi = ways.taxi
+        others = ways.between(np.arange(n), np.arange(n))
+        self.limit = _worth_a_thought(others)
+        self.others = np.stack([o.reshape(-1) for o in others])
+        number = len(router.lines) - 1
+        network = getattr(router, 'network', None)
+        # Everyone's taxis with no line at all. (Lines only ever take riders from taxis: when there are
+        # cabs for everyone even so, nobody is turned away.)
+        self.taxi_share, self.taxi_total, self.taxis_limited = {}, {}, False
+        if self.taxi is not None:
+            alone = _split_shares(self.others)[self.taxi].astype(np.float32)
+            most = (self.trips * alone).reshape(len(spots), -1).sum(axis=1)
+            self.taxis_limited = bool((most * (1.0 + 1e-6) > room * self.all_trips).any())
+        # Each pair's best routes without the planned line; the planned line's own (without fares).
+        found, self.planned = [], {}
+        for r, members in enumerate(router.route_lines):
+            if network is not None and number not in members:
+                continue
+            hours, rows, cols = self._hours(r, members)
+            if hours is None:
+                continue
+            if number in members:
+                self.planned[r] = (hours * np.float32(TIME_WEIGHT), rows, cols)
+            else:
+                found.append(self._useful(r, hours * np.float32(TIME_WEIGHT), rows, cols))
+        if network is not None:
+            net, ops, year, local, excluded = network
+            self.pairs, self.best_s, self.best_r, taxis = net.choices(ops, year, local, excluded, n, periods)
+            # (the waits of the running lines, the planned one, transfers, the planned line's, none)
+            count = len(net.lines)
+            self.waits = {}
+            for p in periods:
+                known = net.waits(p)
+                table = np.zeros((len(known), len(router.route_lines) + 1), dtype=np.float32)
+                table[:, :count], table[:, count + 1:known.shape[1] + 1] = known[:, :count], known[:, count:]
+                self.waits[p] = table
+        else:
+            self.pairs, self.best_s, self.best_r = _best_routes(found)
+            self.waits = {p: router.route_waits(p).copy() for p in periods}
+            taxis = {} if not self.taxis_limited else {p: x[2] for p, x in _route_shares(
+                self.others.take(self.pairs, axis=1), self.best_s, self.best_r, self.waits, self.taxi).items()}
+        self.place = np.full(len(spots) * n * n, -1, dtype=np.int64)      # pair -> its column in best_s, best_r
+        self.place[self.pairs] = np.arange(self.pairs.size)
+        if self.taxis_limited:       # everyone's taxis without the planned line
+            for p, taxi in taxis.items():
+                share = alone.copy()
+                share[self.pairs] = taxi
+                self.taxi_share[p] = share
+                self.taxi_total[p] = (self.trips * share).reshape(len(spots), -1).sum(axis=1)
+
+    def _hours(self, r, members):
+        """_route_hours of route ``r`` between this estimate's places."""
+        router = self.router
+        stops = router.transfers[r - len(router.lines)][2:] if len(members) == 2 else None
+        return _route_hours(router.lines[members[0]], router.lines[members[-1]], stops)
+
+    def _useful(self, r, scores, rows, cols):
+        """(pairs, scores, route) of the pairs that would think of taking route ``r``."""
+        n = self.router.n
+        scores = scores + np.float32(sum(self.router.lines[i].fare_score for i in self.router.route_lines[r]))
+        if self.limit is None:
+            good = np.isfinite(scores)
+        else:
+            good = scores < self.limit[:, rows[:, None], cols[None, :]]
+        s, i, j = np.nonzero(good)
+        return s * (n * n) + rows[i] * n + cols[j], scores[s, i, j], np.full(s.size, r, dtype=np.int64)
+
+    def to_crowd(self, crowds) -> np.ndarray:
+        """Which pairs go to a special location."""
+        if self._to_crowd is None:
+            there = np.zeros(self.router.n, dtype=bool)
+            for _days, at, _people in crowds:
+                there[at] = True
+            self._to_crowd = np.tile(there, self.trips.size // self.router.n)
+        return self._to_crowd
+
+    def judge(self):
+        """The planned line at the fare and trains/hour it has now: (pairs it can serve,
+        {period: (use, moved, taxi trips wanted by everyone, per spot pair)})."""
+        found = [self._useful(r, *route) for r, route in self.planned.items()]
+        found = [f for f in found if f[0].size]
+        if not found:
+            return np.zeros(0, dtype=np.int64), {}
+        if len(found) == 1:
+            pairs, score, route = found[0]
+            alone = self.place.take(pairs) < 0
+            only, found = (pairs[alone], score[alone], route[alone]), [tuple(x[~alone] for x in found[0])]
+            pairs = found[0][0]
+        else:
+            served = np.zeros(self.place.size, dtype=bool)
+            for f in found:
+                served[f[0]] = True
+            pairs, only = np.flatnonzero(served), None
+        at = self.place.take(pairs)
+        at = at[at >= 0]
+        rank, column = np.nonzero(self.best_r.take(at, axis=1) >= 0)
+        had = at[column]
+        others = (self.pairs[had], self.best_s[rank, had], self.best_r[rank, had])
+        pairs, best_s, best_r = _best_routes([others] + found)
+        if only is not None and only[0].size:      # (pairs with no other line to take)
+            more_s = np.full((ROUTE_CHOICES, only[0].size), np.inf, dtype=np.float32)
+            more_r = np.full((ROUTE_CHOICES, only[0].size), -1, dtype=np.int64)
+            more_s[0], more_r[0] = only[1], only[2]
+            pairs = np.concatenate([pairs, only[0]])
+            best_s, best_r = np.concatenate([best_s, more_s], axis=1), np.concatenate([best_r, more_r], axis=1)
+        for p in self.periods:
+            self.waits[p][:, self.planned_routes] = np.stack(
+                [self._wait(self.router, r, p) for r in self.planned_routes], axis=1)
+        out = {}
+        spot = self.spot.take(pairs)
+        trips = self.trips.take(pairs)
+        for p, (use, moved, taxi) in _route_shares(self.others.take(pairs, axis=1), best_s, best_r, self.waits,
+                                                      self.taxi if self.taxis_limited else None, self.uses_planned).items():
+            wanted = None
+            if self.taxis_limited:
+                change = np.bincount(spot, weights=trips * (taxi - self.taxi_share[p].take(pairs)),
+                                     minlength=len(ESTIMATE_SPOT_PAIRS))
+                wanted = self.taxi_total[p] + change
+            out[p] = (use, moved, wanted)
+        return pairs, out
+
+    @staticmethod
+    def _wait(router, route, period):
+        from game_presets import RIDERSHIP_WAIT_TIME_WEIGHT
+        members = router.route_lines[route]
+        col = wait_samples_hours((getattr(router.lines[members[0]], 'tph', None) or {}).get(period, 0))
+        for other in members[1:]:
+            col = col + float(np.mean(wait_samples_hours((getattr(router.lines[other], 'tph', None) or {}).get(period, 0))))
+        return col * float(RIDERSHIP_WAIT_TIME_WEIGHT)
+
+
 # A planned-line estimate covering more places than this merges nearby ones into small blocks
 # (people weighted): the work grows with the square of the number of places.
-ESTIMATE_MAX_POINTS = 300
+ESTIMATE_MAX_POINTS = 200
 
 
 def _coarsen_points(coords: np.ndarray, pops: np.ndarray, max_points: int, regions=None,
@@ -1150,10 +1644,11 @@ def _stops_along(ops, route_points, stops) -> tuple:
 
 
 def _prepare_planned_route(ops, route_points, current_year, *, speed_mph, stop_spacing,
-                           exclude_lines, stops, cache, quality=None):
+                           exclude_lines, stops, cache, quality=None, shared=False):
     """All of a planned line's estimate that does not depend on its fare or fleet, for
     _planned_route_riders: (router, the planned line, which routes use it, people of each place,
-    all people, its length in miles, hours of a vehicle's round trip), or None when nobody can use it."""
+    all people, its length in miles, hours of a vehicle's round trip), or None when nobody can use it.
+    ``shared``: for _PlannedChoices, which takes the running lines from the _Network in ``cache``."""
     from game_presets import SCHEDULE_PERIODS, TERMINAL_TURNAROUND_MINUTES, STATION_DWELL_MINUTES_PER_STOP
     game_map = ops.game.get_map()
     places = cache.get('places')    # (every inhabited place, its people, all people)
@@ -1183,12 +1678,16 @@ def _prepare_planned_route(ops, route_points, current_year, *, speed_mph, stop_s
     # to them at a shared stop).
     stop_keys = {(round(float(x), 6), round(float(y), 6)) for x, y in sxy}
     reach = [sxy]
-    for line in (game_map.get_lines_by_name() or {}).values():
-        if exclude_lines and line.name in exclude_lines:
-            continue
-        line_xy = [(float(st.get_x()), float(st.get_y())) for st in (line.get_stations() or [])]
-        if any((round(x, 6), round(y, 6)) in stop_keys for x, y in line_xy):
-            reach.append(np.array(line_xy, dtype=np.float64))
+    if 'meeting' not in cache:       # (station position -> names of the lines there; every line's stations)
+        cache['meeting'], cache['stations'] = {}, {}
+        for line in (game_map.get_lines_by_name() or {}).values():
+            line_xy = [(float(st.get_x()), float(st.get_y())) for st in (line.get_stations() or [])]
+            if line_xy:
+                cache['stations'][line.name] = np.array(line_xy, dtype=np.float64)
+            for x, y in line_xy:
+                cache['meeting'].setdefault((round(x, 6), round(y, 6)), set()).add(line.name)
+    met = {name for pos in stop_keys for name in cache['meeting'].get(pos, ())} - set(exclude_lines or ())
+    reach.extend(xy for name, xy in cache['stations'].items() if name in met)
     reach = np.concatenate(reach, axis=0)
     far = MAX_WALK_DISTANCE + 0.5
     idx = np.flatnonzero((all_xy >= reach.min(axis=0) - far).all(axis=1) & (all_xy <= reach.max(axis=0) + far).all(axis=1))
@@ -1199,7 +1698,10 @@ def _prepare_planned_route(ops, route_points, current_year, *, speed_mph, stop_s
         return None
     coords, pops = all_xy[idx], all_pops[idx]
     near = {(x, y) for x, y in coords.tolist()} if crowded else None
-    regions = _regions(ops, coords, current_year)
+    known = cache.get(('regions', int(current_year)))      # (every place's landmass)
+    if known is None:
+        known = cache[('regions', int(current_year))] = (_regions(ops, all_xy, current_year),)
+    regions = known[0][idx] if known[0] is not None else None
     if regions is not None:
         coords, pops, regions, scale = _coarsen_points(coords, pops, ESTIMATE_MAX_POINTS, regions, with_scale=True)
     else:
@@ -1240,8 +1742,19 @@ def _prepare_planned_route(ops, route_points, current_year, *, speed_mph, stop_s
     router.taxi = taxi_terms(int(current_year))
     router.region = regions
     router.spot_scale = scale
-    lines, transfers = _prepare_lines(ops, coords, exclude_names=set(exclude_lines or ()), region=regions,
-                                      spot_scale=scale, spot_pairs=ESTIMATE_SPOT_PAIRS)
+    if 'running' not in cache:
+        cache['running'] = _running_lines(ops)
+    # (places as they are: their part of the whole network's matrices)
+    router.network = None
+    net = _network(ops, cache, current_year) if shared and scale is None else None
+    if net is not None and net.small:
+        local = np.full(net.total, -1, dtype=np.int64)
+        local[idx] = np.arange(idx.size)
+        router.network = (net, ops, int(current_year), local, set(exclude_lines or ()))
+        lines, transfers = list(net.lines), list(net.transfers)
+    else:
+        lines, transfers = _prepare_lines(ops, coords, exclude_names=set(exclude_lines or ()), region=regions,
+                                          spot_scale=scale, spot_pairs=ESTIMATE_SPOT_PAIRS, running=cache['running'])
     planned = _planned_line_data(coords, sxy, felt_ride, 0.0, ops=ops, region=regions, year=current_year, spot_scale=scale)
     if planned is None:
         return None
@@ -1253,7 +1766,20 @@ def _prepare_planned_route(ops, route_points, current_year, *, speed_mph, stop_s
     stop_at = {}
     for t, (x, y) in enumerate(sxy):
         stop_at.setdefault((round(float(x), 6), round(float(y), 6)), t)
-    for number, data in enumerate(lines):
+    if router.network is not None:
+        net, _ops, _year, local, excluded = router.network
+        meet = {}
+        for pos, t in stop_at.items():
+            for number, k in net.at.get(pos, ()):
+                if net.lines[number].name not in excluded:
+                    meet.setdefault(number, []).append((k, t))
+        for number, pairs in sorted(meet.items()):
+            data = net.part(number, local)
+            if data.idx.size:
+                router.lines[number] = data
+                theirs, mine = [k for k, _t in sorted(pairs)], [t for _k, t in sorted(pairs)]
+                transfers = transfers + [(planned_number, number, mine, theirs), (number, planned_number, theirs, mine)]
+    for number, data in enumerate(lines) if router.network is None else ():
         mine, theirs, seen = [], [], set()
         for s_, station in enumerate(data.line.get_stations() or []):
             pos = (round(float(station.get_x()), 6), round(float(station.get_y()), 6))
@@ -1271,7 +1797,7 @@ def _prepare_planned_route(ops, route_points, current_year, *, speed_mph, stop_s
     return router, planned, uses_planned, (pops, crowds), total_population, float(arc[-1] * mpg), round_trip
 
 
-def _planned_route_riders(ops, prepared, current_year, fare, vehicles=1, seats=None) -> float:
+def _planned_route_riders(ops, prepared, current_year, fare, vehicles=1, seats=None, choices=None) -> float:
     """Riders a year on the planned line of _prepare_planned_route at ``fare`` (None: the year's)
     with ``vehicles`` vehicles (of ``seats`` seats: no more riders in the peak than those hold)."""
     import game_presets
@@ -1290,17 +1816,57 @@ def _planned_route_riders(ops, prepared, current_year, fare, vehicles=1, seats=N
     total_trips = 1.0   # route shares per trip; scaled by each period's trips below
     riders = dict.fromkeys(SCHEDULE_PERIODS, 0.0)
     pi = pops / total_population
-    trips = total_trips * pi[:, None] * pi[None, :]
-    np.fill_diagonal(trips, 0.0)
+    judge = router.__dict__.get('_planned_choices') if choices is not None else None
+    if judge is None:
+        trips = total_trips * pi[:, None] * pi[None, :]
+        np.fill_diagonal(trips, 0.0)
     # The trips of the people at special locations, there and home, each period of the year; an
     # event's at most what the fleet can carry on its evenings.
-    special = [(days, at, pi[:, None] * people[None, :], game_presets.special_trips_by_period(int(current_year), days))
+    special = [(days, at, pi[:, None] * people[None, :] if choices is None else None, game_presets.special_trips_by_period(int(current_year), days))
                for days, at, people in crowds]
     event_riders = [0.0] * len(special)
     # (taxis are limited as in the real ridership: riders who find no cab take their other options)
     room = game_presets.taxi_max_trip_share(int(current_year))
-    for sp in ESTIMATE_SPOT_PAIRS:
-        routes, shares, taxi = router.block(0, router.n, frozenset(), sp, periods=SCHEDULE_PERIODS, with_taxi=True)
+    if choices is not None:
+        # (only the pairs the planned line can serve: the same numbers as below, much faster)
+        if judge is None:
+            judge = router._planned_choices = choices(router, uses_planned, trips, SCHEDULE_PERIODS, room)
+        pairs, shares = judge.judge()
+        if pairs.size:
+            spot = judge.spot.take(pairs)
+            near = judge.trips.take(pairs)
+            all_trips = judge.all_trips
+            # (the trips to special locations: a row per crowd)
+            crowd = np.zeros((len(special), router.n))
+            for k, (_days, at, people) in enumerate(crowds):
+                crowd[k, at] = people
+            visiting = np.flatnonzero(judge.to_crowd(crowds).take(pairs)) if crowds else np.zeros(0, dtype=np.int64)
+            there = pairs[visiting] % (router.n * router.n)
+            coming = pi[there // router.n] * crowd[:, there % router.n]
+            for p in SCHEDULE_PERIODS:
+                use, moved, wanted = shares[p]
+                riding = use
+                if wanted is not None:
+                    available = np.where(wanted > 0, np.minimum(1.0, room * all_trips / np.maximum(wanted, 1e-300)), 1.0)
+                    riding = use + (1.0 - available).take(spot) * moved
+                riding = np.asarray(riding, dtype=np.float64)
+                riders[p] += float(period_trips[p]) * float(np.einsum('i,i->', near, riding)) / len(ESTIMATE_SPOT_PAIRS)
+                for k, (days, _at, _coming, by_period) in enumerate(special):
+                    if by_period[p] <= 0:
+                        continue
+                    visits = float(np.einsum('i,i->', coming[k], riding[visiting])) * by_period[p] / len(ESTIMATE_SPOT_PAIRS)
+                    if days:
+                        event_riders[k] += visits
+                    else:
+                        riders[p] += visits
+    for sp in ESTIMATE_SPOT_PAIRS if choices is None else ():
+        blocks = router.__dict__.get('_blocks')     # (asked for by estimate_duplicate_line_riders)
+        block = blocks.get(sp) if blocks is not None else None
+        if block is None:
+            block = router.block(0, router.n, frozenset(), sp, periods=SCHEDULE_PERIODS, with_taxi=True)
+            if blocks is not None:
+                blocks[sp] = block
+        routes, shares, taxi = block
         for p in SCHEDULE_PERIODS:
             on_planned = uses_planned[routes]
             mine = float((trips * shares[p] * on_planned).sum())
@@ -1362,6 +1928,7 @@ def estimate_duplicate_line_riders(ops, line, stops: list, current_year: int, ow
             if data.name == line.name:
                 router.lines[i] = data = copy.copy(data)
                 data.tph = {p: f * kept_service for p, f in (data.tph or {}).items()}
+    router._blocks = {}     # (everyone's choices are the same for the company's riders and the duplicate's)
     after = _planned_route_riders(ops, (router, planned, own(router), *rest), current_year, fare, vehicles) / 0.5
     before = _planned_route_riders(ops, (alone, planned, own(alone), *rest), current_year, fare, vehicles) / 0.5
     take = min(1.0, max(0.0, 0.5 + (float(quality) - 1.0) * 0.15))

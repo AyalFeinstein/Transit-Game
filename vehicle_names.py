@@ -3,6 +3,8 @@
 Saved games and older rulesets still hold the old names: vehicle.Vehicle renames a vehicle as it is loaded, and
 lookups by name go through canonical_vehicle_name so either name finds the vehicle.
 """
+import functools
+import re
 
 VEHICLE_NAME_ALIASES = {
     # Steam locomotives
@@ -134,3 +136,22 @@ def renamed_vehicle_name(name, associated_railcar_name=None):
     """The current name of a vehicle saved as ``name`` (with the car it came with, if any)."""
     special = _RENAME_BY_ASSOCIATED_CAR.get((name, associated_railcar_name))
     return special or canonical_vehicle_name(name)
+
+
+STARTING_CAR_NAME = "Standard Passenger"   # what the car of a company's starting trainsets is called
+
+
+def railcar_model_name(name: str) -> str:
+    """The catalog name of a railcar. The cars of a ready-made trainset are numbered ("Imlay Coach
+    Car_0", "Imlay Coach Car_1"...): the number is left off. A starting trainset's car is the
+    catalog's earliest one under a name of its own."""
+    if name == STARTING_CAR_NAME:
+        from vehicle_presets import get_vehicle_registry
+        earliest = get_vehicle_registry().get_earliest_railcar()
+        return earliest.name if earliest else name
+    return _unnumbered_car_name(name)
+
+
+@functools.lru_cache(maxsize=None)
+def _unnumbered_car_name(name: str) -> str:
+    return canonical_car_name(re.sub(r'_\d+$', '', name))

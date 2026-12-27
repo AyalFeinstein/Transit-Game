@@ -1,7 +1,8 @@
 """Rent a company pays for building on what belongs to others.
 
 Track: a train line built on top of another company's train line, at the same level, pays that
-company TRACK_RENT_SHARE of the upkeep of the stretches they share, on top of its own upkeep.
+company TRACK_RENT_SHARE of the upkeep of the stretches they share for every train it has on the
+line, on top of its own upkeep. A line without trains pays none.
 Each stretch is rented from the owner of the oldest train line still there, so nobody pays twice
 for it, nor for track laid along their own older line. What was built on what is kept on the line
 (``rented_track``) as it is built: a line does not pay for what others build over it later.
@@ -196,20 +197,33 @@ def _station_upkeep(line, year: int) -> float:
     return float(each) * get_inflation_factor(int(year), max_factor=5.5)
 
 
-def line_rents(game_map, line, year: int) -> list:
-    """[(company, dollars)] of the rent the line pays in a year, for track and stations."""
-    from game_presets import STATION_RENT_SHARE, TRACK_RENT_SHARE
+def train_rents(game_map, line, year: int) -> list:
+    """[(company, dollars, not rounded)] each train on the line pays in a year for the track it shares
+    with other companies' lines. (The whole of it for each train: lines of its own company on the same
+    track, which split its upkeep, each have their own trains.)"""
+    from game_presets import TRACK_RENT_SHARE
     if line is None or line.get_owner() is None or getattr(line.get_owner(), 'is_public_ta', False):
         return []
-    due = {}
     shared = _shared_edges(game_map, line)
-    if shared:
-        from line_duplicates import refresh_upkeep_shares
-        refresh_upkeep_shares(game_map, line)
-        unit = _unit_upkeep(game_map, line, int(year)) * float(TRACK_RENT_SHARE)
-        for landlord, edge, length in shared:
-            known = due.setdefault(id(landlord), [landlord, 0.0])
-            known[1] += length * line.track_upkeep_factor(edge) * unit
+    if not shared:
+        return []
+    due = {}
+    unit = _unit_upkeep(game_map, line, int(year)) * float(TRACK_RENT_SHARE)
+    for landlord, edge, length in shared:
+        known = due.setdefault(id(landlord), [landlord, 0.0])
+        known[1] += length * line.ground_upkeep_factor(edge) * unit
+    return [(landlord, dollars) for landlord, dollars in due.values()]
+
+
+def line_rents(game_map, line, year: int) -> list:
+    """[(company, dollars)] of the rent paid for the line in a year: by its trains for track
+    (train_rents) and by the line for stations."""
+    from game_presets import STATION_RENT_SHARE
+    if line is None or line.get_owner() is None or getattr(line.get_owner(), 'is_public_ta', False):
+        return []
+    trains = len(getattr(line, 'vehicles', None) or [])
+    due = {id(landlord): [landlord, dollars * trains]
+           for landlord, dollars in (train_rents(game_map, line, year) if trains else ())}
     for station in rented_stations(game_map, line):
         first = next(n for n in station.line_names if n in game_map.get_lines_by_name())
         landlord = game_map.get_lines_by_name()[first].get_owner()
@@ -224,7 +238,7 @@ def line_rent(game_map, line, year: int) -> int:
 
 def planned_track_rents(game_map, player, edges: list, metres_per_unit: float, year: int,
                         line_name: str = None) -> list:
-    """[(company, dollars a year)] a train line of ``player`` would pay for the new track ``edges``."""
+    """[(company, dollars a year)] each train on a line of ``player`` would pay for the new track ``edges``."""
     from game_presets import LINE_MAINTENANCE_COST_MULTIPLIER, TRACK_RENT_SHARE, TRACK_UPKEEP_PER_UNIT
     from operations import _ground_track_upkeep, _normalize_route_edge
     by_name = game_map.get_lines_by_name() or {}

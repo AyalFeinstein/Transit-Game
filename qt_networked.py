@@ -1907,7 +1907,7 @@ class MainWindow(QMainWindow):
         self.set_all_ai_difficulty_combo = QComboBox()
         self.set_all_ai_difficulty_combo.addItems(["Easy", "Medium", "Hard", "Challenge"])
         from game_presets import AI_DEFAULT_DIFFICULTY
-        self.set_all_ai_difficulty_combo.setCurrentText(AI_DEFAULT_DIFFICULTY.capitalize())  # Easy
+        self.set_all_ai_difficulty_combo.setCurrentText(AI_DEFAULT_DIFFICULTY.capitalize())
         self.set_all_ai_difficulty_combo.setToolTip(
             "Applies to every AI player below and sets the default for random AI spawns."
         )
@@ -2602,7 +2602,7 @@ class MainWindow(QMainWindow):
         default_diff = default_ai_difficulty_for_spawns
         if default_diff is None and hasattr(self, 'set_all_ai_difficulty_combo'):
             t = self.set_all_ai_difficulty_combo.currentText()
-            default_diff = {'Easy': 'easy', 'Medium': 'medium', 'Hard': 'hard', 'Challenge': 'challenge'}.get(t, 'easy')
+            default_diff = {'Easy': 'easy', 'Medium': 'medium', 'Hard': 'hard', 'Challenge': 'challenge'}.get(t)
         from ruleset_loader import get_active_ruleset
         ruleset_name = (
             self.game_ruleset_combo.currentText()
@@ -2634,7 +2634,7 @@ class MainWindow(QMainWindow):
             merge_ai_human_enabled=merge_ai_human_enabled,
             merge_human_human_enabled=merge_human_human_enabled,
             inflation_rate=inflation_rate,
-            default_ai_difficulty_for_spawns=default_diff or 'easy',
+            default_ai_difficulty_for_spawns=default_diff,
             ai_min_population=ai_min_population,
             ai_route_candidate_count=ai_route_candidate_count,
             merge_ai_healthy_profit_threshold_pct=merge_ai_healthy_profit_threshold_pct,
@@ -4407,8 +4407,8 @@ class MainWindow(QMainWindow):
         # (each point keeps the setting it was clicked with; snapped points show green).
         snap_streets_check = QCheckBox("Snap points to streets")
         snap_streets_check.setToolTip(
-            "When on, each point you click moves to the nearest street, and between two snapped points "
-            "the route follows the streets. You can switch it on and off while drawing.")
+            "When on, each point you click moves to the nearest street or existing line, and between two "
+            "snapped points the route follows the streets and lines. You can switch it on and off while drawing.")
         snap_streets_check.toggled.connect(lambda on, pid=player_id: self._set_map_snap_to_streets(pid, on))
         map_sidebar_layout.addWidget(snap_streets_check)
         player_tabs_dict['snap_streets_check'] = snap_streets_check
@@ -6092,7 +6092,7 @@ class MainWindow(QMainWindow):
         if not rents:
             return ''
         who = ' and '.join(f"${fmt_money(dollars)} a year to {self.operations.get_player_name(p)}" for p, dollars in rents)
-        return f"It runs on top of another company's track, so it will also pay rent: about {who}. "
+        return f"It runs on top of another company's track, so each train on it will also pay rent: about {who}. "
 
     @staticmethod
     def _ground_crossings_text(cost_info: dict) -> str:
@@ -7265,6 +7265,77 @@ class MainWindow(QMainWindow):
             QMessageBox.information(self, "Purchase Complete", msg)
         elif error:
             QMessageBox.warning(self, "Purchase Failed", error)
+
+    def _add_favorite_trainsets(self, layout, player) -> None:
+        """'Favorite Trainsets' in the marketplace's Trainsets tab: every kind of trainset the
+        company owns, to buy another copy of, assembled, while the marketplace has the parts."""
+        heading = QLabel("Favorite Trainsets:")
+        heading.setToolTip("The kinds of trainset you own. A new copy is bought already assembled, "
+                           "from the locomotives and railcars in the marketplace.")
+        layout.addWidget(heading)
+        favorites = self.operations.get_favorite_trainsets(player)
+        if not favorites:
+            layout.addWidget(QLabel("None yet: every kind of trainset you own is listed here"))
+        for favorite in favorites:
+            cars = ' + '.join(f"{n} × {name}" for name, n in favorite['cars'])
+            text = (f"• {favorite['locomotive_name']}{' + ' + cars if cars else ''} "
+                    f"(cap={favorite['capacity']}, you own {favorite['owned']}): ")
+            if favorite['missing']:
+                text += f"not in stock (needs {favorite['missing']})"
+            else:
+                text += f"${fmt_money(favorite['price'])} (Qty: {favorite['available']})"
+            label = QLabel(text)
+            label.setTextFormat(Qt.TextFormat.PlainText)
+            row = QHBoxLayout()
+            row.addWidget(label)
+            if not favorite['missing']:
+                qty_spin = QSpinBox()
+                qty_spin.setRange(1, max(1, favorite['available']))
+                qty_spin.setToolTip("How many to buy (the price goes up as the marketplace's stock goes down)")
+                buy_button = QPushButton("Buy")
+                buy_button.clicked.connect(
+                    lambda _=False, kind=favorite['type'], spin=qty_spin: self.buy_favorite_trainsets(kind, spin.value()))
+                row.addWidget(QLabel("Qty:"))
+                row.addWidget(qty_spin)
+                row.addWidget(buy_button)
+            row.addStretch()
+            row_widget = QWidget()
+            row_widget.setLayout(row)
+            layout.addWidget(row_widget)
+
+    def buy_favorite_trainsets(self, kind: tuple, quantity: int) -> None:
+        """Buy ``quantity`` new copies of a kind of trainset the company owns."""
+        self._ensure_correct_player()
+        player = self.operations.get_current_player(self.current_player_index)
+        if not player:
+            QMessageBox.warning(self, "No Active Players", "No active players remaining.")
+            return
+        bought = []
+        error = None
+        for _ in range(max(1, int(quantity))):
+            owned = next((f['trainset'] for f in self.operations.get_favorite_trainsets(player) if f['type'] == kind), None)
+            if owned is None:
+                error = "You no longer own a trainset of this kind."
+                break
+            try:
+                bought.append(self.operations.submit_move(player, 'buy_favorite_trainset', trainset=owned))
+            except ValueError as e:
+                error = str(e)
+                break
+        self.DisplayMarketplaceInfo()
+        if not bought:
+            QMessageBox.warning(self, "Purchase Failed", error)
+            return
+        self.update_status_bar()
+        self.DisplayRollingStockInfo(player)
+        self.check_and_eliminate_player(player)
+        total = fmt_money(sum(b['price'] for b in bought))
+        name = f"{kind[0]} trainset" + (f" ({len(kind[1])} cars)" if kind[1] else "")
+        self.add_message(f"Purchased {len(bought)} × {name} for ${total}.")
+        text = f"Bought {len(bought)} × {name} for ${total}, assembled and ready to assign to a line."
+        if error:
+            text += f"\n\nStopped after {len(bought)} of {quantity}: {error}"
+        QMessageBox.information(self, "Trainsets Purchased", text)
 
     def buy_trainset_from_marketplace(self, sale_item):
         self._ensure_correct_player()
@@ -9271,6 +9342,9 @@ class MainWindow(QMainWindow):
             
                 marketplace_lines_layout.addStretch()
             
+                if player is not None and not for_other_player:
+                    self._add_favorite_trainsets(marketplace_trainsets_layout, player)
+
                 trainset_label = QLabel("Available Trainsets:")
                 marketplace_trainsets_layout.addWidget(trainset_label)
             
@@ -9278,10 +9352,8 @@ class MainWindow(QMainWindow):
                         for (loco_name, num_cars, capacity, seller), sale_items in trainset_groups.items():
                             total_qty = sum(si.get_quantity_available() for si in sale_items)
                             sale_item = sale_items[0]
-                            price = sale_item.get_price(current_year)  # This already includes sale discount
-                            sale_text = marketplace_sale_html_suffix(
-                                sale_item, current_year, max_inflation_factor=10.0,
-                            )
+                            price = self.operations.vehicle_purchase_price(sale_item, player, current_year)
+                            sale_text = marketplace_sale_html_suffix(sale_item, current_year)
                             item_layout = QHBoxLayout()
                             trainset_item = sale_item.get_item()
                             quality_info = ""
@@ -9324,7 +9396,7 @@ class MainWindow(QMainWindow):
                     for (item_name, seller), sale_items in loco_groups.items():
                         total_qty = sum(si.get_quantity_available() for si in sale_items)
                         sale_item = sale_items[0]
-                        price = sale_item.get_price(current_year)  # This already includes sale discount
+                        price = self.operations.vehicle_purchase_price(sale_item, player, current_year)
                         sale_text = marketplace_sale_html_suffix(sale_item, current_year)
                         item_layout = QHBoxLayout()
                         from qt_auxilliary import multiple_unit_listing_text
@@ -9356,7 +9428,7 @@ class MainWindow(QMainWindow):
                     for (item_name, seller), sale_items in ferry_groups.items():
                         total_qty = sum(si.get_quantity_available() for si in sale_items)
                         sale_item = sale_items[0]
-                        price = sale_item.get_price(current_year)  # This already includes sale discount
+                        price = self.operations.vehicle_purchase_price(sale_item, player, current_year)
                         sale_text = marketplace_sale_html_suffix(sale_item, current_year)
                         item_layout = QHBoxLayout()
                         from qt_auxilliary import marketplace_fuel_text
@@ -9382,7 +9454,7 @@ class MainWindow(QMainWindow):
                     for (item_name, seller), sale_items in horses_trolleys_groups.items():
                         total_qty = sum(si.get_quantity_available() for si in sale_items)
                         sale_item = sale_items[0]
-                        price = sale_item.get_price(current_year)  # This already includes sale discount
+                        price = self.operations.vehicle_purchase_price(sale_item, player, current_year)
                         sale_text = marketplace_sale_html_suffix(sale_item, current_year)
                         item_layout = QHBoxLayout()
                         from qt_auxilliary import marketplace_fuel_text
@@ -9408,7 +9480,7 @@ class MainWindow(QMainWindow):
                         for (item_name, capacity, seller), sale_items in railcar_groups.items():
                             total_qty = sum(si.get_quantity_available() for si in sale_items)
                             sale_item = sale_items[0]
-                            price = sale_item.get_price(current_year)
+                            price = self.operations.vehicle_purchase_price(sale_item, player, current_year)
                             sale_text = marketplace_sale_html_suffix(sale_item, current_year)
                             item_layout = QHBoxLayout()
                             item_info = QLabel(f"• Railcar ({item_name}, cap={capacity}): ${fmt_money(price)} (Qty: {total_qty}) | Seller: {seller}{sale_text}")
@@ -10135,7 +10207,8 @@ class MainWindow(QMainWindow):
             try:
                 point = ops.convert_latlon_points_to_grid([[req['lat'], req['lng']]])[0]
                 prev = ops.convert_latlon_points_to_grid([req['prev']])[0] if req.get('prev') else None
-                answer = ops.snap_point_to_street(point, prev=prev, prev_snapped=bool(req.get('prevSnapped')))
+                answer = ops.snap_point_to_street(point, prev=prev, prev_snapped=bool(req.get('prevSnapped')),
+                                                  extending=req.get('extending') or None)
                 lat, lon = self._grid_point_to_map_latlon(answer['point'][0], answer['point'][1], game_map)
                 path = [self._grid_point_to_map_latlon(x, y, game_map) for x, y in answer['path']]
             except Exception:
@@ -11158,7 +11231,7 @@ class MainWindow(QMainWindow):
                                 ends = self.operations.get_extension_attach_endpoints(selected_line)
                                 anchor = ends[1] if extend_from_end else ends[0]
                                 grid_points = self.operations.snap_route_points_to_streets(
-                                    grid_points, snap_flags, anchor=anchor)
+                                    grid_points, snap_flags, anchor=anchor, extending=selected_line)
                             if map_choice is not None and bool(map_choice) != bool(extend_from_end):
                                 logger.info("Extension of %s: map chose the %s end, game chose the %s end",
                                             selected_line, 'end' if map_choice else 'start',
