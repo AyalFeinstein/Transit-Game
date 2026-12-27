@@ -12,6 +12,10 @@ Both come from the map's preset file (read through map_preset_loader), never fro
   An optional ``names`` dict ({year: name}) gives the name shown from each year on (a place
   renamed during the game); ``name`` stays its identity and the name before the first entry.
 
+  ``kinds`` ({year: kind}) does the same for its kind. A place with ``reopens`` opens again in that
+  year after closing in ``closes``; with ``'abandoned': True`` it stays on the map between the two (or
+  for good), grey and without people.
+
   From ``opens`` (until ``closes``, if given) the place adds its population, interpolated
   between the listed years, to the population cells within ``radius_km`` of it, so it draws
   riders like any other population point. It appears on the map with its ``symbol``.
@@ -61,7 +65,8 @@ def location_population(loc: dict, year: int) -> int:
     closes = loc.get('closes')
     if opens is not None and year < int(opens):
         return 0
-    if closes is not None and year >= int(closes):
+    reopens = loc.get('reopens')
+    if closes is not None and year >= int(closes) and (reopens is None or year < int(reopens)):
         return 0
     schedule = loc.get('population') or {}
     if isinstance(schedule, (int, float)):
@@ -76,6 +81,13 @@ def location_population(loc: dict, year: int) -> int:
             t = (year - y0) / float(y1 - y0)
             return max(0, int(p0 + (p1 - p0) * t))
     return max(0, int(points[-1][1]))
+
+
+def is_abandoned(loc: dict, year: int) -> bool:
+    """Whether the place stands deserted in ``year`` (``'abandoned': True``, after ``closes``, before ``reopens``)."""
+    if not loc.get('abandoned') or loc.get('closes') is None or int(year) < int(loc['closes']):
+        return False
+    return loc.get('reopens') is None or int(year) < int(loc['reopens'])
 
 
 def active_locations(game_map, year: int) -> list:
@@ -306,18 +318,31 @@ def location_name(loc: dict, year: int) -> str:
     return name
 
 
+def location_kind(loc: dict, year: int) -> str:
+    """The place's kind in ``year``: the latest entry of its ``kinds`` ({year: kind}), else its ``kind``."""
+    kind = str(loc.get('kind') or '')
+    kinds = loc.get('kinds') or {}
+    for since in sorted(kinds):
+        if not kind or int(since) <= int(year):
+            kind = str(kinds[since])
+    return kind
+
+
 def map_markers(game_map, year: int) -> list:
-    """Special locations open in ``year`` for drawing: name, symbol, kind, lat, lon, radius, people."""
+    """Special locations open (or standing abandoned) in ``year`` for drawing: name, symbol, kind, lat,
+    lon, radius, people."""
+    abandoned = [(loc, 0) for loc in map_special_locations(game_map) if is_abandoned(loc, year)]
     return [
         {
             'name': location_name(loc, year),
             'symbol': str(loc.get('symbol') or DEFAULT_SYMBOL),
-            'kind': str(loc.get('kind') or ''),
+            'kind': location_kind(loc, year),
+            'abandoned': is_abandoned(loc, year),
             'lat': float(loc['lat']),
             'lon': float(loc['lon']),
             'radius_m': float(loc.get('radius_km') or DEFAULT_RADIUS_KM) * 1000.0,
             'pop': int(pop),
             'event_days': event_days(loc),
         }
-        for loc, pop in active_locations(game_map, year)
+        for loc, pop in active_locations(game_map, year) + abandoned
     ]

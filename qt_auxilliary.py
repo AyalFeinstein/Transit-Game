@@ -509,24 +509,20 @@ def marketplace_fuel_text(vehicle) -> str:
     return f" | Fuel: {name}" if name else ''
 
 
-def marketplace_sale_html_suffix(sale_item, current_year: int, *, max_inflation_factor: float | None = None) -> str:
-    """Rich-text HTML fragment for an active marketplace sale discount, or empty string."""
-    if not (
-        hasattr(sale_item, 'discount_percent')
-        and sale_item.discount_percent > 0
-        and hasattr(sale_item, 'sale_year')
-        and sale_item.sale_year == current_year
-    ):
+def marketplace_sale_html_suffix(sale_item, current_year: int) -> str:
+    """Rich-text HTML fragment for an active marketplace sale discount, or empty string. (A sale
+    lowers what lines and multiple units cost; single vehicles are charged without it.)"""
+    from line import Line
+    from vehicle import is_multiple_unit
+    discount = getattr(sale_item, 'discount_percent', 0) or 0
+    item = sale_item.get_item()
+    if (discount <= 0 or getattr(sale_item, 'sale_year', None) != current_year
+            or not (isinstance(item, Line) or is_multiple_unit(item))):
         return ""
-    from inflation_utils import get_inflation_factor
-    original_base_price = getattr(sale_item, 'original_price', sale_item.price)
-    if max_inflation_factor is not None:
-        original_price = int(get_inflation_factor(current_year, max_factor=max_inflation_factor) * original_base_price)
-    else:
-        original_price = int(get_inflation_factor(current_year) * original_base_price)
+    usual_price = round(sale_item.get_price(current_year) / (1.0 - discount / 100.0))
     return (
         f" <span style='color: red; font-weight: bold;'>"
-        f"SALE: {sale_item.discount_percent}% OFF (was ${fmt_money(original_price)})</span>"
+        f"SALE: {discount}% OFF (was ${fmt_money(usual_price)})</span>"
     )
 
 
@@ -1119,20 +1115,13 @@ def build_osm_map_html(
                 .openOn(mapInstance);
         }};
         function renderMapLinesOntoMap(linesToRender, layerBucket) {{
-        // Names of lines that end at the same place are written under each other.
-        // (Lines are drawn one at a time: the names already on the map say which row is free.)
-        function lineNameMarker(p, html, opts) {{
-            var place = Number(p[0]).toFixed(4) + ',' + Number(p[1]).toFixed(4);
-            var shown = window._lineNameMarkers = (window._lineNameMarkers || []).filter(function(m) {{ return m._map !== null; }});
-            var taken = {{}};
-            shown.forEach(function(m) {{ if (m._namePlace === place) taken[m._nameRow] = true; }});
-            var row = 0;
-            while (taken[row]) row++;
+        function lineNameMarker(p, name, html, opts) {{
             var marker = L.marker([p[0], p[1]], Object.assign({{ icon: L.divIcon({{
-                className: 'line-end-label', html: html, iconSize: null, iconAnchor: [0, -11 * row] }}) }}, opts));
-            marker._namePlace = place;
-            marker._nameRow = row;
-            shown.push(marker);
+                className: 'line-end-label', html: html, iconSize: null, iconAnchor: [0, 0] }}) }}, opts));
+            marker._tagName = name;
+            marker._tagHtml = html;
+            marker._tagRow = 0;
+            window._lineNameMarkers = (window._lineNameMarkers || []).concat([marker]);
             return marker;
         }}
         linesToRender.forEach(function(line) {{
@@ -1251,8 +1240,8 @@ def build_osm_map_html(
                         mapInstance.getPane('lineLabels').style.pointerEvents = 'none';
                     }}
                     var labelOpts = {{ pane: 'lineLabels', interactive: false, keyboard: false }};
-                    var mk1 = lineNameMarker(first, labelHtml, labelOpts);
-                    var mk2 = lineNameMarker(last, labelHtml, labelOpts);
+                    var mk1 = lineNameMarker(first, line.name, labelHtml, labelOpts);
+                    var mk2 = lineNameMarker(last, line.name, labelHtml, labelOpts);
                     mk1._ownerId = ownerId;
                     mk2._ownerId = ownerId;
                     window._ownedLineLayers = (window._ownedLineLayers || []).concat([mk1, mk2]);
@@ -1267,6 +1256,29 @@ def build_osm_map_html(
                 }}
             }});
         }}
+        // The name tags at the current zoom. A line has a tag at both ends of each piece it is drawn in
+        // (it is drawn in pieces where it is damaged or being built): where two tags of the same line
+        // would meet, one is written. Different lines' names at the same place go under each other.
+        window.layoutLineNames = function() {{
+            if (typeof mapInstance === 'undefined' || !mapInstance) return;
+            var tags = window._lineNameMarkers = (window._lineNameMarkers || []).filter(function(m) {{ return !m._stale; }});
+            var zoom = mapInstance.getZoom(), written = {{}}, rows = {{}};
+            tags.forEach(function(m) {{
+                if (!mapInstance.hasLayer(m)) return;      // (its company's lines are switched off)
+                var at = mapInstance.project(m.getLatLng(), zoom);
+                var wide = 6 * m._tagName.length + 22, same = written['=' + m._tagName] = written['=' + m._tagName] || [];
+                var shown = !same.some(function(q) {{ return Math.abs(q.x - at.x) < wide && Math.abs(q.y - at.y) < 16; }});
+                if ((m._icon && m._icon.style.display === 'none') === shown) m._icon.style.display = shown ? '' : 'none';
+                if (!shown) return;
+                same.push(at);
+                var place = m.getLatLng().lat.toFixed(4) + ',' + m.getLatLng().lng.toFixed(4);
+                var row = rows[place] = (rows[place] === undefined ? 0 : rows[place] + 1);
+                if (row !== m._tagRow) {{
+                    m._tagRow = row;
+                    m.setIcon(L.divIcon({{ className: 'line-end-label', html: m._tagHtml, iconSize: null, iconAnchor: [0, -11 * row] }}));
+                }}
+            }});
+        }};
         // Overlay updates change only what changed: items are keyed by their data, unchanged
         // ones keep their layers (and open popups), new ones are drawn, gone ones removed.
         window._diffMapLayers = function(store, items, render) {{
@@ -1291,10 +1303,13 @@ def build_osm_map_html(
             return next;
         }};
         window._mapLineStore = window._diffMapLayers({{}}, linesData, renderMapLinesOntoMap);
+        window.layoutLineNames();
+        mapInstance.on('zoomend', window.layoutLineNames);
         window.refreshMapLines = function(newLinesData) {{
             if (!mapInstance) return;
             window._mapLineStore = window._diffMapLayers(
                 window._mapLineStore || {{}}, newLinesData, renderMapLinesOntoMap);
+            window.layoutLineNames();
             if (window.renderMapKey) window.renderMapKey();
         }};
         
@@ -1431,11 +1446,12 @@ def build_osm_map_html(
                 var labelPx = Math.max(6, Math.min(10, Math.round(px * 0.4)));
                 var html = '<div class="special-location-icon" style="width:' + px + 'px;height:' + px + 'px;" title="' + escapeSpecialHtml(loc.name) + '">' +
                     '<span class="special-location-symbol" style="width:' + px + 'px;height:' + px + 'px;line-height:' + px +
-                    'px;font-size:' + Math.round(px * 0.62) + 'px;border-width:' + Math.max(1, Math.round(px / 13)) + 'px;">' +
+                    'px;font-size:' + Math.round(px * 0.62) + 'px;border-width:' + Math.max(1, Math.round(px / 13)) + 'px;' +
+                    (loc.abandoned ? 'color:#777;border-color:#8a8a8a;background:#dcdcdc;' : '') + '">' +
                     escapeSpecialHtml(loc.symbol) + '</span>' +
                     (showLabel ? '<span class="special-location-name" style="left:' + (px + 2) + 'px;top:' +
                         Math.round(px / 2 - labelPx * 0.75) + 'px;font-size:' + labelPx + 'px;padding:0 ' +
-                        Math.max(1, Math.round(labelPx / 4)) + 'px;">' + escapeSpecialHtml(loc.name) + '</span>' : '') + '</div>';
+                        Math.max(1, Math.round(labelPx / 4)) + 'px;' + (loc.abandoned ? 'color:#777;' : '') + '">' + escapeSpecialHtml(loc.name) + '</span>' : '') + '</div>';
                 return L.divIcon({{ className: 'special-location', html: html, iconSize: [px, px], iconAnchor: [px / 2, px / 2] }});
             }}
             mapInstance.on('zoomend', function() {{
@@ -1445,8 +1461,8 @@ def build_osm_map_html(
             function renderSpecialLocationsOntoMap(items, layers) {{
                 (items || []).forEach(function(loc) {{
                     var area = L.circle([loc.lat, loc.lon], {{
-                        radius: loc.radius_m || 1000, color: '#d4145a', weight: 2, dashArray: '6 4',
-                        fillColor: '#d4145a', fillOpacity: 0.08, interactive: false
+                        radius: loc.radius_m || 1000, color: loc.abandoned ? '#8a8a8a' : '#d4145a', weight: 2, dashArray: '6 4',
+                        fillColor: loc.abandoned ? '#8a8a8a' : '#d4145a', fillOpacity: loc.abandoned ? 0.3 : 0.08, interactive: false
                     }});
                     window._specialAreas = (window._specialAreas || []).concat([area]);
                     if (!window.mapHideSpecial) {{
@@ -1459,8 +1475,8 @@ def build_osm_map_html(
                     marker._specialLoc = loc;
                     window._specialMarkers.push(marker);
                     marker.bindPopup('<div><b>' + escapeSpecialHtml(loc.symbol + ' ' + loc.name) + '</b><br>' +
-                        escapeSpecialHtml(loc.kind) + '<br>People: ' + Math.round(loc.pop || 0).toLocaleString('en-US') +
-                        '<br>They come and go home ' + (loc.event_days ? 'on ' + loc.event_days + ' event days a year' : 'every day') + '</div>');
+                        (loc.abandoned ? 'Abandoned: nobody travels here</div>' : escapeSpecialHtml(loc.kind) + '<br>People: ' + Math.round(loc.pop || 0).toLocaleString('en-US') +
+                        '<br>They come and go home ' + (loc.event_days ? 'on ' + loc.event_days + ' event days a year' : 'every day') + '</div>'));
                     marker.addTo(mapInstance);
                     layers.push(marker);
                 }});
@@ -1552,6 +1568,7 @@ def build_osm_map_html(
                         l._keyHidden = true;
                     }}
                 }});
+                window.layoutLineNames();
                 refreshStationIcons();  // a station goes when every line using it is hidden
             }}
             window.renderMapKey = function() {{
@@ -1816,7 +1833,8 @@ def build_osm_map_html(
                 window._snapPointsById[pt.snapId] = pt;
                 window.pendingSnapRequests.push({{
                     id: pt.snapId, lat: pt.rawLat, lng: pt.rawLng,
-                    prev: prev ? [prev[0], prev[1]] : null, prevSnapped: prevSnapped
+                    prev: prev ? [prev[0], prev[1]] : null, prevSnapped: prevSnapped,
+                    extending: kind === 'extend' ? (extendingLineName || null) : null
                 }});
             }}
             // The game's answer: the point's place on the street and the street route to it.
@@ -1859,7 +1877,7 @@ def build_osm_map_html(
                 var marker = L.marker([lat, lng], {{
                     icon: L.divIcon({{
                         className: 'line-point-marker',
-                        html: '<div style="background-color: ' + (snap ? '#1a9b3c' : '#0066ff') + '; width: 10px; height: 10px; border-radius: 50%; border: 2px solid white;" title="' + (snap ? 'Snapped to the nearest street' : '') + '"></div>',
+                        html: '<div style="background-color: ' + (snap ? '#1a9b3c' : '#0066ff') + '; width: 10px; height: 10px; border-radius: 50%; border: 2px solid white;" title="' + (snap ? 'Snapped to the nearest street or line' : '') + '"></div>',
                         iconSize: [10, 10]
                     }})
                 }}).addTo(mapInstance);
@@ -1903,7 +1921,7 @@ def build_osm_map_html(
                 var marker = L.marker([lat, lng], {{
                     icon: L.divIcon({{
                         className: 'extend-point-marker',
-                        html: '<div style="background-color: ' + (snap ? '#1a9b3c' : '#ff6600') + '; width: 10px; height: 10px; border-radius: 50%; border: 2px solid white;" title="' + (snap ? 'Snapped to the nearest street' : '') + '"></div>',
+                        html: '<div style="background-color: ' + (snap ? '#1a9b3c' : '#ff6600') + '; width: 10px; height: 10px; border-radius: 50%; border: 2px solid white;" title="' + (snap ? 'Snapped to the nearest street or line' : '') + '"></div>',
                         iconSize: [10, 10]
                     }})
                 }}).addTo(mapInstance);

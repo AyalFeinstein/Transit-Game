@@ -86,6 +86,53 @@ def grid_metric_scale(game_map, bounds=None) -> tuple[float, float]:
     return (mx or 1.0, my or 1.0)
 
 
+class _Places:
+    """Points (n x 2) sorted by the ``tol``-wide cells they lie in, to find those near others at once."""
+
+    def __init__(self, places: np.ndarray, tol: float, around: np.ndarray = None):
+        """``around``: only the places near these points will be asked for."""
+        self.tol = tol
+        self.numbers = np.arange(len(places))
+        if around is not None and len(around) and len(places):
+            low, high = around.min(axis=0) - 2 * tol, around.max(axis=0) + 2 * tol
+            self.numbers = np.flatnonzero(((places >= low) & (places <= high)).all(axis=1))
+            places = places[self.numbers]
+        if not len(places):
+            self.keys = np.zeros(0, dtype=np.int64)
+            return
+        cells = np.floor_divide(places, tol).astype(np.int64)
+        self.corner = cells.min(axis=0) - 2
+        self.wide = int(cells[:, 1].max() - self.corner[1]) + 4
+        keys = (cells[:, 0] - self.corner[0]) * self.wide + cells[:, 1] - self.corner[1]
+        order = np.argsort(keys, kind='stable')
+        self.keys, self.numbers, self.places = keys[order], self.numbers[order], places[order]
+
+    def near(self, points: np.ndarray) -> tuple:
+        """Which places lie within ``tol`` of which of ``points``: (point numbers, place numbers,
+        which of the 3 x 3 cells around the point the place is in, 0-8)."""
+        none = np.zeros(0, dtype=np.int64)
+        if not len(points) or not len(self.keys):
+            return none, none, none
+        cells = np.floor_divide(points, self.tol).astype(np.int64) - self.corner
+        x, y = cells[:, 0], cells[:, 1]
+        inside = np.flatnonzero((y >= 1) & (y < self.wide - 1) & (x >= 0))
+        out = []
+        for column in range(3):      # (the three cells of a column follow each other in the order)
+            key = (x[inside] + column - 1) * self.wide + y[inside]
+            first = np.searchsorted(self.keys, key - 1, side='left')
+            many = np.searchsorted(self.keys, key + 1, side='right') - first
+            who = np.repeat(inside, many)
+            if not who.size:
+                continue
+            which = np.arange(who.size) - np.repeat(np.cumsum(many) - many, many) + np.repeat(first, many)
+            gap = self.places[which] - points[who]
+            close = np.flatnonzero(gap[:, 0] ** 2 + gap[:, 1] ** 2 <= self.tol * self.tol)
+            who, which = who[close], which[close]
+            row = self.keys[which] - ((x[who] + column - 1) * self.wide + y[who]) + 1
+            out.append((who, self.numbers[which], column * 3 + row))
+        return tuple(np.concatenate(part) for part in zip(*out)) if out else (none, none, none)
+
+
 class StreetGraph:
     """Street network in grid coordinates, grown incrementally one spatial-index cell at a time."""
 
@@ -123,15 +170,18 @@ class StreetGraph:
         key = (int(round(x * self.mx * 2.0)), int(round(y * self.my * 2.0)))  # 0.5 m
         nid = self._node_ids.get(key)
         if nid is None:
-            nid = len(self.nodes)
-            self._node_ids[key] = nid
-            self.nodes.append((x, y))
-            self.adj.append([])
-            self._uf_parent.append(nid)
-            self._uf_size.append(1)
-            hk = (int(x * self.mx // MAX_CONNECTOR_M), int(y * self.my // MAX_CONNECTOR_M))
-            self._node_hash.setdefault(hk, []).append(nid)
-            self._new_nodes.append(nid)
+            nid = self._new_node(x, y, key, (int(x * self.mx // MAX_CONNECTOR_M), int(y * self.my // MAX_CONNECTOR_M)))
+        return nid
+
+    def _new_node(self, x: float, y: float, key: tuple, cell: tuple) -> int:
+        nid = len(self.nodes)
+        self._node_ids[key] = nid
+        self.nodes.append((x, y))
+        self.adj.append([])
+        self._uf_parent.append(nid)
+        self._uf_size.append(1)
+        self._node_hash.setdefault(cell, []).append(nid)
+        self._new_nodes.append(nid)
         return nid
 
     def _add_edge(self, a: int, b: int, extra: float = 0.0) -> None:
@@ -190,16 +240,31 @@ class StreetGraph:
 
     def _hash_segment(self, pair: tuple[int, int]) -> None:
         (x1, y1), (x2, y2) = self.nodes[pair[0]], self.nodes[pair[1]]
-        cx1, cx2 = sorted((int(x1 * self.mx // _SEG_HASH_M), int(x2 * self.mx // _SEG_HASH_M)))
-        cy1, cy2 = sorted((int(y1 * self.my // _SEG_HASH_M), int(y2 * self.my // _SEG_HASH_M)))
+        mx, my = self.mx, self.my
+        cx1, cx2 = int(x1 * mx // _SEG_HASH_M), int(x2 * mx // _SEG_HASH_M)
+        cy1, cy2 = int(y1 * my // _SEG_HASH_M), int(y2 * my // _SEG_HASH_M)
+        cells = self._seg_hash
+        if cx1 == cx2 and cy1 == cy2:
+            cells.setdefault((cx1, cy1), []).append(pair)
+            return
+        if cx1 > cx2:
+            cx1, cx2 = cx2, cx1
+        if cy1 > cy2:
+            cy1, cy2 = cy2, cy1
         for cx in range(cx1, cx2 + 1):
             for cy in range(cy1, cy2 + 1):
-                self._seg_hash.setdefault((cx, cy), []).append(pair)
+                cells.setdefault((cx, cy), []).append(pair)
 
     def _nodes_within(self, x: float, y: float, radius_m: float) -> list[tuple[float, int]]:
         hx = int(x * self.mx // MAX_CONNECTOR_M)
         hy = int(y * self.my // MAX_CONNECTOR_M)
         r = max(1, int(math.ceil(radius_m / MAX_CONNECTOR_M)))
+        if r > 5:      # (a wide search: all the vertices at once)
+            xy = self._node_array()
+            gap_x, gap_y = np.abs(xy[:, 0] - x) * self.mx, np.abs(xy[:, 1] - y) * self.my
+            box = np.flatnonzero((gap_x <= radius_m) & (gap_y <= radius_m))
+            d = np.hypot(gap_x[box], gap_y[box])
+            return [(d_, n) for d_, n in zip(d.tolist(), box.tolist()) if d_ <= radius_m]
         out = []
         for cx in range(hx - r, hx + r + 1):
             for cy in range(hy - r, hy + r + 1):
@@ -223,6 +288,62 @@ class StreetGraph:
                         seen.add(pair)
                         yield pair
 
+    def _node_array(self) -> np.ndarray:
+        """The vertices as an (n, 2) array (grid units), extended with those added since."""
+        known = self.__dict__.get('_node_xy')
+        if known is None:
+            known = np.zeros((0, 2))
+        if len(known) < len(self.nodes):
+            known = np.concatenate([known, np.array(self.nodes[len(known):], dtype=np.float64).reshape(-1, 2)])
+            self._node_xy = known
+        return known
+
+    def _places(self, tol: float) -> _Places:
+        """The vertices (metres) sorted for searches within ``tol``, until the graph grows."""
+        known = self.__dict__.setdefault('_sorted_places', {})
+        if tol not in known or known[tol][0] != len(self.nodes):
+            known[tol] = (len(self.nodes), _Places(self._node_array() * (self.mx, self.my), tol))
+        return known[tol][1]
+
+    def streets_within(self, points, limit_m: float) -> np.ndarray:
+        """For each of the grid points, whether a street segment lies within ``limit_m`` of it
+        (distance_to_street_m for many points at once)."""
+        at = np.asarray(points, dtype=np.float64).reshape(-1, 2) * (self.mx, self.my)
+        out = np.zeros(len(at), dtype=bool)
+        if not len(at):
+            return out
+        cells = np.floor_divide(at, _SEG_HASH_M).astype(np.int64)
+        cells, of = np.unique(cells, axis=0, return_inverse=True)
+        of = of.reshape(-1)
+        r = max(1, int(math.ceil(limit_m / _SEG_HASH_M)))
+        found, count, seg_hash = [], [], self._seg_hash
+        for cx, cy in cells.tolist():
+            pairs = set()
+            for hx in range(cx - r, cx + r + 1):
+                for hy in range(cy - r, cy + r + 1):
+                    here = seg_hash.get((hx, hy))
+                    if here:
+                        pairs.update(here)
+            found.extend(pairs)
+            count.append(len(pairs))
+        if not found:
+            return out
+        nodes = self.nodes
+        seg = np.array([nodes[a] + nodes[b] for a, b in found], dtype=np.float64)
+        ax, ay = seg[:, 0] * self.mx, seg[:, 1] * self.my
+        dx, dy = seg[:, 2] * self.mx - ax, seg[:, 3] * self.my - ay
+        den = dx * dx + dy * dy
+        count = np.array(count)
+        first = np.cumsum(count) - count
+        # (every point with every segment of its cell's surroundings)
+        many = count[of]
+        who = np.repeat(np.arange(len(at)), many)
+        which = np.arange(who.size) - np.repeat(np.cumsum(many) - many, many) + first[of[who]]
+        px, py = at[who, 0] - ax[which], at[who, 1] - ay[which]
+        t = np.clip((px * dx[which] + py * dy[which]) / np.where(den > 0, den, 1.0)[which], 0.0, 1.0)
+        out[who[np.hypot(px - t * dx[which], py - t * dy[which]) <= limit_m]] = True
+        return out
+
     def finalize(self) -> None:
         """Link the streets added since the last call to each other and to the existing graph.
 
@@ -241,59 +362,59 @@ class StreetGraph:
         recheck, self._recheck_pairs = self._recheck_pairs, []
         new_pairs = new_pairs + [p for p in recheck if p in self._street_pairs]
         # New segments: sample along them and add a junction wherever any vertex is close.
-        for a, b in new_pairs:
-            if (a, b) in self._spans:
-                continue
-            ax, ay = nodes[a]
-            bx, by = nodes[b]
-            length_m = math.hypot((bx - ax) * mx, (by - ay) * my)
-            if length_m <= 2.0 * tol:
-                continue
-            n = int(length_m // tol)
-            for k in range(1, n):
-                t = k / n
-                px, py = ax + (bx - ax) * t, ay + (by - ay) * t
-                pxm, pym = px * mx, py * my
-                hx, hy = int(pxm // tol), int(pym // tol)
-                hit = False
-                for cx in (hx - 1, hx, hx + 1):
-                    for cy in (hy - 1, hy, hy + 1):
-                        for nid in node_hash.get((cx, cy), ()):
-                            if nid == a or nid == b:
-                                continue
-                            nx, ny = nodes[nid]
-                            if (nx * mx - pxm) ** 2 + (ny * my - pym) ** 2 <= tol_sq:
-                                hit = True
-                                break
-                        if hit:
-                            break
-                    if hit:
-                        break
-                if not hit:
-                    continue
+        ends = np.array([p for p in new_pairs if p not in self._spans], dtype=np.int64).reshape(-1, 2)
+        if len(ends):
+            xy = self._node_array()
+            start, end = xy[ends[:, 0]], xy[ends[:, 1]]
+            length_m = np.hypot((end[:, 0] - start[:, 0]) * mx, (end[:, 1] - start[:, 1]) * my)
+            pieces = np.where(length_m > 2.0 * tol, length_m // tol, 1).astype(np.int64)
+            of = np.repeat(np.arange(len(ends)), pieces - 1)
+            k = np.arange(of.size) - np.repeat(np.cumsum(pieces - 1) - (pieces - 1), pieces - 1) + 1
+            t = k / pieces[of]
+            points = start[of] + (end[of] - start[of]) * t[:, None]
+            points_m = points * (mx, my)
+            near, vertex, _place = _Places(xy * (mx, my), tol, points_m).near(points_m)
+            vertex_ok = (vertex != ends[of[near], 0]) & (vertex != ends[of[near], 1])
+            hit = np.zeros(of.size, dtype=bool)
+            hit[near[vertex_ok]] = True
+            # Samples close to a junction that will be made may get one too, and so on.
+            maybe, more = hit.copy(), np.flatnonzero(hit)
+            every = _Places(points_m, tol + 1.0)
+            while more.size:
+                _other, beside, _place = every.near(points_m[more])
+                fresh = np.unique(beside[~maybe[beside]])
+                maybe[fresh] = True
+                more = fresh
+            chosen = np.flatnonzero(maybe)
+            for (a, b), (px, py), sure in zip(ends[of[chosen]].tolist(), points[chosen].tolist(), hit[chosen].tolist()):
+                if not sure:
+                    pxm, pym = px * mx, py * my
+                    hx, hy = int(pxm // tol), int(pym // tol)
+                    if not any(
+                            nid != a and nid != b
+                            and (nodes[nid][0] * mx - pxm) ** 2 + (nodes[nid][1] * my - pym) ** 2 <= tol_sq
+                            for cx in (hx - 1, hx, hx + 1) for cy in (hy - 1, hy, hy + 1)
+                            for nid in node_hash.get((cx, cy), ())):
+                        continue
                 p = self._node(px, py)
                 if p not in (a, b):
                     self._add_street_pair(a, p)
                     self._add_street_pair(p, b)
         new_nodes, self._new_nodes = self._new_nodes, []
         # Vertex to vertex connectors for every vertex added in this batch.
-        for u in new_nodes:
-            ux, uy = nodes[u]
-            uxm, uym = ux * mx, uy * my
-            hx, hy = int(uxm // tol), int(uym // tol)
-            for cx in (hx - 1, hx, hx + 1):
-                for cy in (hy - 1, hy, hy + 1):
-                    for v in node_hash.get((cx, cy), ()):
-                        if v == u:
-                            continue
-                        vx, vy = nodes[v]
-                        if (vx * mx - uxm) ** 2 + (vy * my - uym) ** 2 > tol_sq:
-                            continue
-                        pair = (u, v) if u < v else (v, u)
-                        if pair in self._street_pairs or pair in self._linked:
-                            continue
-                        self._linked.add(pair)
-                        self._add_edge(u, v, CONNECTOR_PENALTY_GRID)
+        if new_nodes:
+            new = np.array(new_nodes, dtype=np.int64)
+            xy_m = self._node_array() * (mx, my)
+            i, v, place = _Places(xy_m, tol, xy_m[new]).near(xy_m[new])
+            apart = v != new[i]
+            i, v, place = i[apart], v[apart], place[apart]
+            order = np.lexsort((v, place, i))
+            for u, v in zip(new[i[order]].tolist(), v[order].tolist()):
+                pair = (u, v) if u < v else (v, u)
+                if pair in self._street_pairs or pair in self._linked:
+                    continue
+                self._linked.add(pair)
+                self._add_edge(u, v, CONNECTOR_PENALTY_GRID)
         self._comp = None
 
     # -- queries ------------------------------------------------------------
@@ -325,12 +446,9 @@ class StreetGraph:
         """Nearest vertex that belongs to a usable street network (not an isolated scrap)."""
         radius = MAX_CONNECTOR_M * 4.0
         while True:
-            found = [
-                (d, nid) for d, nid in self._nodes_within(x, y, min(radius, max_m))
-                if self.component_size(nid) >= min_component
-            ]
-            if found:
-                return min(found)[1]
+            for _d, nid in sorted(self._nodes_within(x, y, min(radius, max_m))):
+                if self.component_size(nid) >= min_component:
+                    return nid
             if radius >= max_m:
                 return None
             radius *= 3.0
@@ -540,20 +658,45 @@ def get_street_graph(game_map, points, current_year: int, bounds=None, margin_ce
         return graph
     seen = graph.loaded_segments
     polys: dict = {}
+    wanted = []       # (road name, road, segment number, segment ends), added together below
 
     def add_segment(name, road, i):
         poly = polys.get(id(road))
         if poly is None:
             poly = polys[id(road)] = ru._road_grid_polyline(road, game_map, b)
-        if i + 1 >= len(poly):
+        if i + 1 < len(poly):
+            wanted.append((name, road, i, poly[i] + poly[i + 1]))
+
+    def add_wanted():
+        if not wanted:
             return
-        (x1, y1), (x2, y2) = poly[i], poly[i + 1]
-        pair = graph.add_street_segment(x1, y1, x2, y2)
-        if (pair is None and graph._dist_m(x1, y1, x2, y2) > MAX_STREET_SEGMENT_M
-                and _is_open_bridge_span(graph, name, x1, y1, x2, y2, crossings)):
-            pair = graph.add_bridge_span(x1, y1, x2, y2)
-        if pair is not None:
-            graph._seg_pairs[(id(road), i)] = pair
+        ends = np.array([w[3] for w in wanted], dtype=np.float64)
+        length_m = np.hypot((ends[:, 2] - ends[:, 0]) * graph.mx, (ends[:, 3] - ends[:, 1]) * graph.my)
+        scaled = ends * (graph.mx, graph.my, graph.mx, graph.my)
+        keys = np.rint(ends * (graph.mx * 2.0, graph.my * 2.0, graph.mx * 2.0, graph.my * 2.0))
+        keys = np.where(np.abs(keys) < 2 ** 52, keys, 0).astype(np.int64).tolist()
+        cells = np.trunc(np.floor_divide(scaled, MAX_CONNECTOR_M)).astype(np.int64).tolist()
+        node_ids, seg_pairs = graph._node_ids, graph._seg_pairs
+        for (name, road, i, (x1, y1, x2, y2)), length, key, cell in zip(wanted, length_m.tolist(), keys, cells):
+            if length > MAX_STREET_SEGMENT_M:
+                if not _is_open_bridge_span(graph, name, x1, y1, x2, y2, crossings):
+                    continue
+                pair = graph.add_bridge_span(x1, y1, x2, y2)
+            elif length <= 0.0:
+                continue
+            else:
+                u = node_ids.get((key[0], key[1]))
+                if u is None:
+                    u = graph._new_node(x1, y1, (key[0], key[1]), (cell[0], cell[1]))
+                v = node_ids.get((key[2], key[3]))
+                if v is None:
+                    v = graph._new_node(x2, y2, (key[2], key[3]), (cell[2], cell[3]))
+                pair = graph._add_street_pair(u, v)
+                if pair is not None:
+                    graph._new_pairs.append(pair)
+            if pair is not None:
+                seg_pairs[(id(road), i)] = pair
+        wanted.clear()
 
     if opened_since is not None:
         # Streets that opened since the graph was last used, in the areas it has.
@@ -564,20 +707,20 @@ def get_street_graph(game_map, points, current_year: int, bounds=None, margin_ce
                         if (id(road), i) not in seen:
                             seen.add((id(road), i))
                             add_segment(name, road, i)
+        add_wanted()
         # Older streets the new ones meet or cross get their junctions.
         near = set()
         for nid in graph._new_nodes:
             near.update(graph._segments_near(*graph.nodes[nid], MAX_CONNECTOR_M))
         near.difference_update(graph._new_pairs)
         graph._recheck_pairs.extend(near)
+    again = []
     for cell in missing:
         graph.loaded_cells.add(cell)
         for name, road, i in index.get(cell, ()):
             seg_key = (id(road), i)
             if seg_key in seen:
-                pair = graph._seg_pairs.get(seg_key)
-                if pair is not None:
-                    graph._recheck_pairs.append(pair)
+                again.append(seg_key)
                 continue
             if road.get('year', 1800) > year:
                 continue
@@ -586,6 +729,8 @@ def get_street_graph(game_map, points, current_year: int, bounds=None, margin_ce
             if removed is not None and removed <= year:
                 continue
             add_segment(name, road, i)
+    add_wanted()
+    graph._recheck_pairs.extend(pair for pair in map(graph._seg_pairs.get, again) if pair is not None)
     graph.finalize()
     return graph
 
@@ -740,23 +885,22 @@ def find_ai_street_route(
         if not allow_water_crossing:
             return []
         dist_g, prev_g = graph.shortest_paths(goal, max_dist=limit, blocked=blocked)
-        gx, gy = graph.nodes[goal]
-        sx, sy = graph.nodes[start]
         nodes = graph.nodes
         # Alternating refinement over all reachable nodes finds the short shore-to-shore chord.
         f = WATER_CROSSING_COST_FACTOR
         u, v = start, goal
+        ids_s, ids_g = (np.fromiter(d.keys(), dtype=np.int64, count=len(d)) for d in (dist_s, dist_g))
+        far_s, far_g = (np.fromiter(d.values(), dtype=np.float64, count=len(d)) for d in (dist_s, dist_g))
+        xy = graph._node_array()
+        xy_s, xy_g = xy[ids_s], xy[ids_g]
+
+        def reach(far, places, n):   # (each place's route length and the crossing from it to n)
+            return far + f * np.hypot(places[:, 0] - nodes[n][0], places[:, 1] - nodes[n][1])
         for _round in range(4):
-            vx, vy = nodes[v]
-            u = min(dist_s, key=lambda n: dist_s[n] + f * math.hypot(nodes[n][0] - vx, nodes[n][1] - vy))
-            ux, uy = nodes[u]
-            v = min(dist_g, key=lambda n: dist_g[n] + f * math.hypot(nodes[n][0] - ux, nodes[n][1] - uy))
-        ux, uy = nodes[u]
-        vx, vy = nodes[v]
-        cand_s = heapq.nsmallest(
-            60, dist_s, key=lambda n: dist_s[n] + f * math.hypot(nodes[n][0] - vx, nodes[n][1] - vy))
-        cand_g = heapq.nsmallest(
-            60, dist_g, key=lambda n: dist_g[n] + f * math.hypot(nodes[n][0] - ux, nodes[n][1] - uy))
+            u = int(ids_s[np.argmin(reach(far_s, xy_s, v))])
+            v = int(ids_g[np.argmin(reach(far_g, xy_g, u))])
+        cand_s = ids_s[np.argsort(reach(far_s, xy_s, v), kind='stable')[:60]].tolist()
+        cand_g = ids_g[np.argsort(reach(far_g, xy_g, u), kind='stable')[:60]].tolist()
         pairs = []
         for cu in cand_s[::3] + [u]:
             cux, cuy = nodes[cu]
@@ -793,7 +937,194 @@ SNAP_SEARCH_RADII_M = (60.0, 250.0, 1000.0, 3000.0)   # how far a clicked point 
 SNAP_MAX_DETOUR = 3.0                                 # longest snapped street route vs the straight line
 SNAP_WATER_CROSSING_PENALTY = 4.0   # a straight water crossing counts this many times its length,
                                     # so a bridge that is a longer way round is still preferred
+SNAP_LINES_NEAR_GRID = 0.5          # lines this near a point are looked at first, others when nothing is
+SNAP_LINES_TILE_GRID = 2.0
 SNAP_BRIDGE_MAX_DETOUR = 6.0        # farthest street route searched when only water lies between
+
+
+class _Joined:
+    """Two sequences as one, without copying the first (the street graph's, which can be very long)."""
+    __slots__ = ('first', 'second', 'count')
+
+    def __init__(self, first, second):
+        self.first, self.second, self.count = first, second, len(first)
+
+    def __len__(self) -> int:
+        return self.count + len(self.second)
+
+    def __getitem__(self, i: int):
+        return self.first[i] if i < self.count else self.second[i - self.count]
+
+
+class _Links(_Joined):
+    """The streets' neighbours of each vertex, with those the lines add to them (``more``)."""
+    __slots__ = ('more',)
+
+    def __init__(self, first, second, more: dict):
+        super().__init__(first, second)
+        self.more = more
+
+    def __getitem__(self, i: int):
+        if i >= self.count:
+            return self.second[i - self.count]
+        more = self.more.get(i)
+        return self.first[i] + more if more else self.first[i]
+
+
+class StreetsAndLines(StreetGraph):
+    """The street graph with transit lines' routes added as if they were streets, for snapping the
+    points a player clicks. The street graph itself, which the AIs share, is not changed. A line is
+    joined to the streets (and to the other lines) where it crosses them and wherever a street
+    vertex lies within MAX_CONNECTOR_M of it."""
+
+    def __init__(self, streets: StreetGraph, routes: list):
+        self.streets, self.mx, self.my = streets, streets.mx, streets.my
+        self._own_nodes: list = []
+        self._own_adj: list = []
+        self._more: dict = {}
+        self.nodes = _Joined(streets.nodes, self._own_nodes)
+        self.adj = _Links(streets.adj, self._own_adj, self._more)
+        self._own_ids: dict = {}
+        self._seg_hash: dict = {}          # (of the lines' pieces only)
+        self._add_routes(routes)
+
+    def component_size(self, nid: int) -> int:
+        if nid >= len(self.streets.nodes):
+            return MIN_ROUTABLE_COMPONENT      # (a line is never a scrap)
+        return self.streets.component_size(nid)
+
+    def _segments_near(self, x: float, y: float, radius_m: float):
+        yield from self.streets._segments_near(x, y, radius_m)
+        yield from super()._segments_near(x, y, radius_m)
+
+    def _own_node(self, x: float, y: float) -> int:
+        key = (int(round(x * self.mx * 2.0)), int(round(y * self.my * 2.0)))  # 0.5 m
+        nid = self._own_ids.get(key)
+        if nid is None:
+            nid = self._own_ids[key] = len(self.streets.nodes) + len(self._own_nodes)
+            self._own_nodes.append((x, y))
+            self._own_adj.append([])
+        return nid
+
+    def _link(self, a: int, b: int, extra: float = 0.0) -> None:
+        (ax, ay), (bx, by) = self.nodes[a], self.nodes[b]
+        w = math.hypot(bx - ax, by - ay) + extra
+        first = len(self.streets.nodes)
+        for u, v in ((a, b), (b, a)):
+            (self._own_adj[u - first] if u >= first else self._more.setdefault(u, [])).append((v, w))
+
+    def _add_routes(self, routes: list) -> None:
+        streets, scale = self.streets, np.array([self.mx, self.my])
+        parts = [np.array([(p[0], p[1]) for p in route], dtype=np.float64) for route in routes if len(route or []) > 1]
+        if not parts:
+            return
+        a, b = np.concatenate([p[:-1] for p in parts]), np.concatenate([p[1:] for p in parts])
+        there = (a != b).any(axis=1)
+        a, b = a[there] * scale, b[there] * scale       # (metres)
+        d = b - a
+        length = np.hypot(d[:, 0], d[:, 1])
+        # What each segment meets: (how far along it, 0-1; the street vertices joined to it there).
+        meets: list = [[(0.0, ()), (1.0, ())] for _ in range(len(a))]
+        many = np.maximum(1, np.ceil(length / _SEG_HASH_M)).astype(np.int64)
+        of = np.repeat(np.arange(len(a)), many + 1)
+        k = np.arange(of.size) - np.repeat(np.cumsum(many + 1) - (many + 1), many + 1)
+        points = a[of] + d[of] * (k / many[of])[:, None]
+        if streets.nodes:
+            # Street vertices beside it.
+            xy = streets._node_array() * scale
+            reach = MAX_CONNECTOR_M + _SEG_HASH_M / 2
+            who, vertex, _place = _Places(xy, reach, points).near(points)
+            pairs = np.unique(of[who] * len(xy) + vertex)
+            i, vertex = pairs // len(xy), pairs % len(xy)
+            t = np.clip(((xy[vertex] - a[i]) * d[i]).sum(axis=1) / (length[i] ** 2), 0.0, 1.0)
+            beside = np.hypot(*(xy[vertex] - a[i] - t[:, None] * d[i]).T) <= MAX_CONNECTOR_M
+            for i_, t_, v in zip(i[beside].tolist(), t[beside].tolist(), vertex[beside].tolist()):
+                meets[i_].append((t_, (v,)))
+        # Streets and other lines that cross it.
+        cells = np.floor_divide(points, _SEG_HASH_M).astype(np.int64)
+        near_cells: dict = {}
+        for i, (cx, cy) in zip(of.tolist(), cells.tolist()):
+            near_cells.setdefault(i, set()).add((cx, cy))
+        line_cells: dict = {}
+        for i, own in near_cells.items():
+            own.update([(cx + x, cy + y) for cx, cy in own for x in (-1, 0, 1) for y in (-1, 0, 1)])
+            for cell in own:
+                line_cells.setdefault(cell, []).append(i)
+        nodes, street_hash = streets.nodes, streets._seg_hash
+        for i, own in near_cells.items():
+            pairs = {pair for cell in own for pair in street_hash.get(cell, ())}
+            lines = {j for cell in own for j in line_cells[cell] if j != i}
+            if pairs:
+                pairs = list(pairs)
+                ends = np.array([nodes[u] + nodes[v] for u, v in pairs], dtype=np.float64).reshape(-1, 2, 2) * scale
+                for t, n in self._crossings(a[i], d[i], ends[:, 0], ends[:, 1] - ends[:, 0]):
+                    meets[i].append((t, pairs[n]))
+            if lines:
+                lines = np.array(sorted(lines))
+                meets[i].extend((t, ()) for t, _n in self._crossings(a[i], d[i], a[lines], d[lines]))
+        linked = set()
+        for i, here in enumerate(meets):
+            before = None
+            for t, joined in sorted(here):
+                x, y = ((a[i] + d[i] * t) / scale).tolist()
+                node = self._own_node(x, y)
+                if before is not None and node != before:
+                    pair = (before, node) if before < node else (node, before)
+                    if pair not in linked:
+                        linked.add(pair)
+                        self._link(*pair)
+                        self._hash_segment(pair)
+                before = node
+                for vertex in joined:
+                    if (vertex, node) not in linked:
+                        linked.add((vertex, node))
+                        # (beside the line: a short step across; crossing it: along the street)
+                        self._link(vertex, node, CONNECTOR_PENALTY_GRID if len(joined) == 1 else 0.0)
+
+    @staticmethod
+    def _crossings(start, along, starts, alongs) -> list:
+        """[(how far along the segment, 0-1; which of the others it crosses there)]."""
+        den = along[0] * alongs[:, 1] - along[1] * alongs[:, 0]
+        ok = np.flatnonzero(np.abs(den) > 1e-9)
+        gap, den, others = starts[ok] - start, den[ok], alongs[ok]
+        t = (gap[:, 0] * others[:, 1] - gap[:, 1] * others[:, 0]) / den
+        u = (gap[:, 0] * along[1] - gap[:, 1] * along[0]) / den
+        hit = np.flatnonzero((t >= -1e-9) & (t <= 1 + 1e-9) & (u >= -1e-9) & (u <= 1 + 1e-9))
+        return list(zip(np.clip(t[hit], 0.0, 1.0).tolist(), ok[hit].tolist()))
+
+
+def _line_pieces_near(lines, points: list, reach: float) -> list:
+    """The segments of the lines' routes that a route between the grid ``points`` might use, each
+    once: those within ``reach`` of the points, and as far again as the points are apart (to whole
+    SNAP_LINES_TILE_GRID tiles, so that the next click nearby finds the same ones)."""
+    xs, ys = [p[0] for p in points], [p[1] for p in points]
+    reach += math.hypot(max(xs) - min(xs), max(ys) - min(ys))
+    tile = SNAP_LINES_TILE_GRID
+    x0, y0 = ((v - reach) // tile * tile for v in (min(xs), min(ys)))
+    x1, y1 = (-(-(v + reach) // tile) * tile for v in (max(xs), max(ys)))
+    out = {}
+    for route in lines or ():
+        for a, b in zip(route, route[1:]):
+            if (max(a[0], b[0]) >= x0 and min(a[0], b[0]) <= x1 and max(a[1], b[1]) >= y0 and min(a[1], b[1]) <= y1):
+                a, b = (float(a[0]), float(a[1])), (float(b[0]), float(b[1]))
+                out[(a, b) if a < b else (b, a)] = None
+    return list(out)
+
+
+def _with_lines(streets: StreetGraph, pieces: list, lines) -> StreetGraph:
+    """``streets`` with ``pieces`` of the ``lines`` added. The last few are kept: one made with more
+    pieces of the same lines does as well, so most clicks near an earlier one find theirs."""
+    if not pieces:
+        return streets
+    state = (len(streets.nodes), len(streets._street_pairs), hash(tuple(tuple(route) for route in lines)))
+    known = [k for k in streets.__dict__.get('_lines_joined', ()) if k[0] == state]
+    wanted = set(pieces)
+    for _state, has, graph in known:
+        if wanted <= has:
+            return graph
+    known.append((state, wanted, StreetsAndLines(streets, pieces)))
+    streets._lines_joined = known[-4:]
+    return known[-1][2]
 
 
 def _nearest_street_segment(graph: StreetGraph, x: float, y: float, max_m: float):
@@ -828,14 +1159,15 @@ def _nearest_street_segment(graph: StreetGraph, x: float, y: float, max_m: float
 
 
 def snap_point_and_route(game_map, point, prev=None, prev_snapped: bool = False,
-                         current_year: int = 1830, bounds=None, max_snap_grid: float = 3.0):
+                         current_year: int = 1830, bounds=None, max_snap_grid: float = 3.0, lines=()):
     """Snap ``point`` to the nearest point on a street and route to it along the streets from
     ``prev`` (the route point before it), like a navigation app. Returns (snapped point, path,
     snapped): ``path`` is the street vertices between ``prev`` and the snapped point (the shortest
     way along the street polylines; [] when there is no ``prev``, both are on the same street
     segment, or no street route exists), ``snapped`` False when no street is near.
     ``prev_snapped``: ``prev`` is itself on a street; otherwise the route starts at the nearest
-    point on a street to it."""
+    point on a street to it.
+    ``lines``: routes of transit lines, which count as streets here."""
     x, y = float(point[0]), float(point[1])
     pts = [(x, y)]
     if prev is not None:
@@ -845,10 +1177,16 @@ def snap_point_and_route(game_map, point, prev=None, prev_snapped: bool = False,
         else:
             prev = None   # (too far apart to route: the connection stays straight)
     graph = get_street_graph(game_map, pts, current_year, bounds, margin_cells=1 if len(pts) == 1 else 2)
-    if graph is None or not graph.nodes:
+    if graph is None and lines:
+        graph = StreetGraph(*grid_metric_scale(game_map, bounds))     # (no streets on this map)
+    if graph is None:
         return (x, y), [], False
-    unit_m = max(graph.mx, graph.my)
-    hit = _nearest_street_segment(graph, x, y, max_snap_grid * unit_m)
+    streets, unit_m, hit = graph, max(graph.mx, graph.my), None
+    for reach in (min(SNAP_LINES_NEAR_GRID, max_snap_grid), max_snap_grid) if lines else (max_snap_grid,):
+        graph = _with_lines(streets, _line_pieces_near(lines, pts, reach), lines)
+        hit = _nearest_street_segment(graph, x, y, max_snap_grid * unit_m)
+        if hit is not None and hit[0] <= reach * min(graph.mx, graph.my):
+            break      # (no line farther away can be nearer)
     if hit is None:
         return (x, y), [], False
     _d, q, (qa, qb) = hit
@@ -921,18 +1259,23 @@ AVOID_LINE_M = 25.0
 AVOID_LINE_KEEP_M = 40.0
 
 
+def _points_along(pts: np.ndarray, step: float) -> tuple:
+    """(points along a polyline, at most about ``step`` apart on every segment and with both its ends,
+    the segment each is on)."""
+    if len(pts) < 2:
+        return np.zeros((0, 2)), np.zeros(0, dtype=np.int64)
+    d = np.diff(pts, axis=0)
+    n = np.maximum(1, (np.hypot(d[:, 0], d[:, 1]) // step).astype(np.int64))
+    of = np.repeat(np.arange(len(n)), n + 1)
+    k = np.arange(of.size) - np.repeat(np.cumsum(n + 1) - (n + 1), n + 1)
+    return pts[of] + d[of] * (k / n[of])[:, None], of
+
+
 def _vertices_near_route(graph: StreetGraph, route: list, keep_near=None) -> set:
     """Street vertices within AVOID_LINE_M of a polyline (excluding those near keep_near)."""
-    out: set = set()
-    pts = [(float(p[0]), float(p[1])) for p in route or []]
-    for (x1, y1), (x2, y2) in zip(pts, pts[1:]):
-        length_m = graph._dist_m(x1, y1, x2, y2)
-        n = max(1, int(length_m // 10.0))
-        for k in range(n + 1):
-            t = k / n
-            px, py = x1 + (x2 - x1) * t, y1 + (y2 - y1) * t
-            for _d, nid in graph._nodes_within(px, py, AVOID_LINE_M):
-                out.add(nid)
+    points = _points_along(np.array([(p[0], p[1]) for p in route or []], dtype=np.float64).reshape(-1, 2)
+                           * (graph.mx, graph.my), 10.0)[0]
+    out: set = set(graph._places(AVOID_LINE_M).near(points)[1].tolist())
     if keep_near is not None and out:
         kx, ky = keep_near
         out = {nid for nid in out if graph._dist_m(kx, ky, *graph.nodes[nid]) > AVOID_LINE_KEEP_M}
@@ -941,29 +1284,30 @@ def _vertices_near_route(graph: StreetGraph, route: list, keep_near=None) -> set
 
 def _vertices_along_lines(graph: StreetGraph, lines: list) -> set:
     """Street vertices within AVOID_LINE_M of any of the lines' routes (each line's are kept)."""
-    cache = graph.__dict__.setdefault('_along_lines', {})
+    cache = graph.__dict__.setdefault('_along_lines', {})     # route -> [its vertices, how many were looked at]
     count = len(graph.nodes)
-    if cache.get('count') != count:   # (the graph has grown)
-        cache.clear()
-        cache['count'] = count
-        cache['xy'] = np.array(graph.nodes, dtype=np.float64).reshape(-1, 2) * (graph.mx, graph.my)
-    xy = cache['xy']
+    xy = graph._node_array() * (graph.mx, graph.my)
     out: set = set()
+    newer: dict = {}     # (vertices looked at before -> the others, sorted by place)
     for route in lines:
         key = tuple((round(float(p[0]), 4), round(float(p[1]), 4)) for p in route or [])
-        if key not in cache:
+        known = cache.setdefault(key, [set(), 0])
+        if known[1] < count and len(key) > 1:
+            seen = known[1]
+            if seen not in newer:
+                newer[seen] = _Places(xy[seen:], 2 * AVOID_LINE_M)
             pts = np.array(key, dtype=np.float64).reshape(-1, 2) * (graph.mx, graph.my)
-            found: set = set()
-            for a, b in zip(pts, pts[1:]):
-                box = ((xy >= np.minimum(a, b) - AVOID_LINE_M) & (xy <= np.maximum(a, b) + AVOID_LINE_M)).all(axis=1)
-                ids = np.flatnonzero(box)
-                if ids.size:
-                    d = b - a
-                    t = np.clip(((xy[ids] - a) @ d) / max(1e-9, float(d @ d)), 0.0, 1.0)
-                    away = np.hypot(*(xy[ids] - (a + t[:, None] * d)).T)
-                    found.update(ids[away <= AVOID_LINE_M].tolist())
-            cache[key] = found
-        out |= cache[key]
+            points, segment = _points_along(pts, AVOID_LINE_M)
+            who, vertex, _place = newer[seen].near(points)
+            pairs = np.unique(segment[who] * count + vertex)     # (each vertex once with each segment)
+            i, vertex = pairs // count, pairs % count + seen
+            d = pts[i + 1] - pts[i]
+            from_start = xy[vertex] - pts[i]
+            t = np.clip((from_start * d).sum(axis=1) / np.maximum(1e-9, (d * d).sum(axis=1)), 0.0, 1.0)
+            away = np.hypot(*(from_start - t[:, None] * d).T)
+            known[0].update(vertex[away <= AVOID_LINE_M].tolist())
+            known[1] = count
+        out |= known[0]
     return out
 
 
@@ -1018,32 +1362,41 @@ def ai_route_violations(
     bounds=None,
     *,
     allow_water_crossing: bool = True,
+    segments: tuple | None = None,
 ) -> list[tuple[int, str]]:
     """Segments breaking the AI street rules, as (segment_index, reason). [] when compliant.
+    ``segments``: only the segments from the first up to (not with) the second number are judged.
 
     Returns [] as well when no road data is available for the map (nothing to check against).
     """
     pts = [(float(p[0]), float(p[1])) for p in (route_points or [])]
     if len(pts) < 2:
         return []
-    graph = get_street_graph(game_map, pts, current_year, bounds)
+    first, end = 0, len(pts) - 1
+    if segments is not None:
+        first, end = max(0, int(segments[0])), min(end, int(segments[1]))
+        if first >= end:
+            return []
+    graph = get_street_graph(game_map, pts[first:end + 1], current_year, bounds)
     if graph is None or not graph.nodes:
         return []
     in_water = None
     out = []
     step_m = MAX_CONNECTOR_M
-    for i in range(len(pts) - 1):
+    # Points every few metres along all the segments, checked together.
+    samples, spans = [], []
+    for i in range(first, end):
         (x1, y1), (x2, y2) = pts[i], pts[i + 1]
         length_m = graph._dist_m(x1, y1, x2, y2)
         if length_m <= MAX_CONNECTOR_M:
             continue
         n = max(1, int(math.ceil(length_m / step_m)))
-        off = []
-        for k in range(n + 1):
-            t = k / n
-            px, py = x1 + (x2 - x1) * t, y1 + (y2 - y1) * t
-            if graph.distance_to_street_m(px, py, ON_STREET_TOLERANCE_M) == float('inf'):
-                off.append((k, px, py))
+        spans.append((i, n, length_m, len(samples)))
+        samples.extend((x1 + (x2 - x1) * (k / n), y1 + (y2 - y1) * (k / n)) for k in range(n + 1))
+    on_street = graph.streets_within(samples, ON_STREET_TOLERANCE_M)
+    for i, n, length_m, at in spans:
+        (x1, y1), (x2, y2) = pts[i], pts[i + 1]
+        off = [(int(k), *samples[at + k]) for k in np.flatnonzero(~on_street[at:at + n + 1])]
         if not off:
             continue
         # Off-street run no longer than a connector is fine (switching polylines mid-segment).
@@ -1086,11 +1439,8 @@ def ai_route_rule_error(
     ``segments``: optional (first, end) segment-index range to judge; others are ignored.
     """
     bad = ai_route_violations(
-        game_map, route_points, current_year, allow_water_crossing=allow_water_crossing,
+        game_map, route_points, current_year, allow_water_crossing=allow_water_crossing, segments=segments,
     )
-    if segments is not None:
-        lo, hi = segments
-        bad = [(i, reason) for i, reason in bad if lo <= i < hi]
     if not bad:
         return None
     idx, reason = bad[0]
@@ -1166,24 +1516,24 @@ def route_doubles_back(
     lat2 = lateral_m * lateral_m
     revisit2 = revisit_m * revisit_m
     revisit_gap = max(4.0 * revisit_m, 300.0)  # arc distance that makes a nearby sample a "return"
-    kind = _doubling_back_sample_kinds(samples, lateral_m, lat2, revisit2, revisit_gap, cos_rev)
     run = 0.0
     prev_flag = False
-    for flag in kind.tolist():
-        if flag == 2:
-            return True  # came back to a place the route already passed (a loop)
-        flagged = flag == 1
-        if flagged:
-            run = run + step_m if prev_flag else step_m
-            if run >= min_run_m:
-                return True
-        prev_flag = flagged
+    for kind in _doubling_back_sample_kinds(samples, lateral_m, lat2, revisit2, revisit_gap, cos_rev):
+        for flag in kind.tolist():
+            if flag == 2:
+                return True  # came back to a place the route already passed (a loop)
+            flagged = flag == 1
+            if flagged:
+                run = run + step_m if prev_flag else step_m
+                if run >= min_run_m:
+                    return True
+            prev_flag = flagged
     return False
 
 
 def _doubling_back_sample_kinds(samples, lateral_m, lat2, revisit2, revisit_gap, cos_rev,
                                 block: int = 256):
-    """For each sample: 2 when it returns to a place passed earlier, 1 when it heads back the
+    """For each sample, a block of them at a time: 2 when it returns to a place passed earlier, 1 when it heads back the
     opposite way beside an earlier part of the route, else 0. Earlier samples in the 3 x 3 grid
     cells around it are looked at in the same order as the loop in _route_doubles_back_loop
     (cell by cell, then oldest first), and the first one that is a return or a reversal decides,
@@ -1191,8 +1541,22 @@ def _doubling_back_sample_kinds(samples, lateral_m, lat2, revisit2, revisit_gap,
     n = len(samples)
     kind = np.zeros(n, dtype=np.int8)
     if n < 2:
-        return kind
+        return
     arr = np.asarray(samples, dtype=np.float64)
+    # Which straight pieces of the route (samples of one direction in a row) come near an earlier
+    # one they could return to or head back beside: all other samples stay 0.
+    head = np.flatnonzero(np.concatenate(([True], (arr[1:, 3:] != arr[:-1, 3:]).any(axis=1))))
+    low, high = np.minimum.reduceat(arr[:, :3], head), np.maximum.reduceat(arr[:, :3], head)
+    gap = np.maximum(0.0, np.maximum(low[:, None, :2] - high[None, :, :2], low[None, :, :2] - high[:, None, :2]))
+    apart2 = (gap ** 2).sum(axis=2)
+    heading = arr[head, 3:]
+    may = (((heading @ heading.T) <= cos_rev + 1e-9) & (apart2 <= lat2 * (1 + 1e-9))) | (
+        (apart2 <= revisit2 * (1 + 1e-9)) & (high[:, None, 2] - low[None, :, 2] >= revisit_gap - 1e-6))
+    may &= np.arange(len(head))[None, :] <= np.arange(len(head))[:, None]
+    if not may.any():
+        return
+    piece = np.repeat(np.arange(len(head)), np.diff(np.append(head, n)))
+    looks, looked_at = may.any(axis=1)[piece], may.any(axis=0)[piece]
     x, y, s, ux, uy = arr[:, 0], arr[:, 1], arr[:, 2], arr[:, 3], arr[:, 4]
     gx = np.floor_divide(x, lateral_m).astype(np.int64)
     gy = np.floor_divide(y, lateral_m).astype(np.int64)
@@ -1200,10 +1564,15 @@ def _doubling_back_sample_kinds(samples, lateral_m, lat2, revisit2, revisit_gap,
     for lo in range(1, n, block):
         hi = min(n, lo + block)
         rows = np.arange(lo, hi)
-        near = ((gx[:hi - 1] >= gx[lo:hi].min() - 1) & (gx[:hi - 1] <= gx[lo:hi].max() + 1)
+        rows = rows[looks[lo:hi]]
+        if not rows.size:
+            yield kind[lo:hi]
+            continue
+        near = looked_at[:hi - 1] & ((gx[:hi - 1] >= gx[lo:hi].min() - 1) & (gx[:hi - 1] <= gx[lo:hi].max() + 1)
                 & (gy[:hi - 1] >= gy[lo:hi].min() - 1) & (gy[:hi - 1] <= gy[lo:hi].max() + 1))
         cols = np.flatnonzero(near)
         if not len(cols):
+            yield kind[lo:hi]
             continue
         dcx = gx[cols][None, :] - gx[rows][:, None]
         dcy = gy[cols][None, :] - gy[rows][:, None]
@@ -1217,8 +1586,8 @@ def _doubling_back_sample_kinds(samples, lateral_m, lat2, revisit2, revisit_gap,
         first = key.argmin(axis=1)
         hit = key[np.arange(len(rows)), first] != never
         took_back = back[np.arange(len(rows)), first]
-        kind[lo:hi] = np.where(hit, np.where(took_back, 2, 1), 0)
-    return kind
+        kind[rows] = np.where(hit, np.where(took_back, 2, 1), 0)
+        yield kind[lo:hi]
 
 
 def _route_doubles_back_loop(

@@ -333,6 +333,11 @@ class Government:
             total += LEADER_INFLUENCE_WEIGHT
         return total
 
+    def influence_state(self, player_id: int) -> tuple:
+        """Everything a player's influence depends on (the player first)."""
+        return ((player_id, self._favor_multiplier(player_id)), tuple(self._seats), tuple(self._seat_elected_year),
+                self._tiebreaker, self._current_year)
+
     def get_unfavorable_influence(self, player_id: int) -> float:
         """Total influence of seats unfavorable to this player (unaffiliated seats have none)."""
         total = 0.0

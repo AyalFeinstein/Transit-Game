@@ -21,9 +21,23 @@ import numpy as np
 _CELL_DEG = 0.01
 _MAX_SEARCH_CELLS = 40          # ~40 km: farther from any coastline counts as land
 _MAX_REGION_RING_POINTS = 4000
+_PATCHES = 16                   # each index cell is this many patches wide and high (~60 m)
+
+
+_RING_ARRAYS: dict = {}   # id(ring) -> (ring, its edges as arrays); the rings live as long as their mask
 
 
 def _point_in_ring(lon: float, lat: float, ring) -> bool:
+    if len(ring) > 40:   # (long rings: all edges at once)
+        known = _RING_ARRAYS.get(id(ring))
+        if known is None or known[0] is not ring:
+            pts = np.array([(p[0], p[1]) for p in ring], dtype=np.float64)
+            xj, yj = np.roll(pts[:, 0], 1), np.roll(pts[:, 1], 1)
+            known = _RING_ARRAYS[id(ring)] = (ring, pts[:, 0], pts[:, 1], xj, yj)
+        _ring, xi, yi, xj, yj = known
+        k = np.flatnonzero((yi > lat) != (yj > lat))
+        x, y = xi[k], yi[k]
+        return bool(np.count_nonzero(lon < (xj[k] - x) * (lat - y) / (yj[k] - y) + x) % 2)
     inside = False
     xj, yj = ring[-1][0], ring[-1][1]
     for p in ring:
@@ -105,10 +119,18 @@ class WaterMask:
         return bool(st['segs'] or st['lakes'])
 
     def _in_lake(self, lon: float, lat: float) -> bool:
-        for min_lon, max_lon, min_lat, max_lat, ring in self._load()['lakes']:
-            if min_lon <= lon <= max_lon and min_lat <= lat <= max_lat and _point_in_ring(lon, lat, ring):
-                return True
-        return False
+        st = self._load()
+        box = self._lake_boxes()
+        around = (box[:, 0] <= lon) & (box[:, 1] >= lon) & (box[:, 2] <= lat) & (box[:, 3] >= lat)
+        return any(_point_in_ring(lon, lat, st['lakes'][i][4]) for i in np.flatnonzero(around).tolist())
+
+    def _lake_boxes(self) -> np.ndarray:
+        """(least and greatest longitude, least and greatest latitude) of every lake."""
+        st = self._load()
+        if 'lake_boxes' not in st:
+            st['lake_boxes'] = np.array([lake[:4] for lake in st['lakes']], dtype=np.float64).reshape(-1, 4)
+            st['lake_edges'] = {}
+        return st['lake_boxes']
 
     def _sea_side(self, lon: float, lat: float) -> bool | None:
         """True if the nearest coastline has the point on its water (right) side; None if no coast nearby."""
@@ -194,12 +216,57 @@ class WaterMask:
                 stack.append(nb)
         return sea
 
+    def _shore_free_patches(self, cell: tuple[int, int]) -> np.ndarray:
+        """_PATCHES x _PATCHES: -2 where a shore (coastline or lake edge) may pass through the patch,
+        -1 where none does and nobody asked yet (then 0: land, 1: water)."""
+        st = self._load()
+        parts = []
+        if cell in st['segs']:
+            parts.append(np.array(st['segs'][cell], dtype=np.float64).reshape(-1, 4))
+        return self._edge_free_patches(cell, parts, self._lake_boxes(), st['lakes'], st['lake_edges'])
+
+    @staticmethod
+    def _edge_free_patches(cell, parts: list, box: np.ndarray, rings: list, ring_edges: dict) -> np.ndarray:
+        """The patches of _shore_free_patches for the segments ``parts`` and the edges of ``rings``
+        (least and greatest longitude and latitude, then the points; ``box`` has the first four of each)."""
+        x0, y0 = cell[0] * _CELL_DEG, cell[1] * _CELL_DEG
+        x1, y1 = x0 + _CELL_DEG, y0 + _CELL_DEG
+        for i in np.flatnonzero((box[:, 0] <= x1) & (box[:, 1] >= x0) & (box[:, 2] <= y1) & (box[:, 3] >= y0)).tolist():
+            edges = ring_edges.get(i)
+            if edges is None:
+                ring = np.array([p[:2] for p in rings[i][4]], dtype=np.float64)
+                edges = ring_edges[i] = np.concatenate([np.roll(ring, 1, axis=0), ring], axis=1)
+            parts.append(edges)
+        out = np.full((_PATCHES, _PATCHES), -1, dtype=np.int8)
+        if parts:
+            seg = np.concatenate(parts)
+            low = (np.minimum(seg[:, :2], seg[:, 2:]) / _CELL_DEG - cell) * _PATCHES - 1e-6
+            high = (np.maximum(seg[:, :2], seg[:, 2:]) / _CELL_DEG - cell) * _PATCHES + 1e-6
+            inside = ((high >= 0) & (low < _PATCHES)).all(axis=1)
+            low = np.clip(np.floor(low[inside]), 0, _PATCHES - 1).astype(np.int64)
+            high = np.clip(np.floor(high[inside]), 0, _PATCHES - 1).astype(np.int64) + 1
+            count = np.zeros((_PATCHES + 1, _PATCHES + 1), dtype=np.int64)
+            for sign, x, y in ((1, low[:, 0], low[:, 1]), (-1, high[:, 0], low[:, 1]),
+                               (-1, low[:, 0], high[:, 1]), (1, high[:, 0], high[:, 1])):
+                np.add.at(count, (x, y), sign)
+            out[count.cumsum(axis=0).cumsum(axis=1)[:_PATCHES, :_PATCHES] > 0] = -2
+        return out
+
     def is_water_latlon(self, lat: float, lon: float) -> bool:
         st = self._load()
         key = (round(lat, 5), round(lon, 5))
         hit = st['cache'].get(key)
         if hit is None:
             cell = (int(math.floor(lon / _CELL_DEG)), int(math.floor(lat / _CELL_DEG)))
+            # (a patch no shore passes through is all land or all water: one test does for all of it)
+            patches = st.setdefault('patches', {}).get(cell)
+            if patches is None:
+                patches = st['patches'][cell] = self._shore_free_patches(cell)
+            patch = (min(_PATCHES - 1, max(0, int((lon / _CELL_DEG - cell[0]) * _PATCHES))),
+                     min(_PATCHES - 1, max(0, int((lat / _CELL_DEG - cell[1]) * _PATCHES))))
+            known = patches[patch]
+            if known >= 0:
+                return known == 1
             if cell in st['segs']:
                 sea = self._sea_side(lon, lat)  # coastline in this cell: nearest segment is close by
             else:
@@ -208,6 +275,8 @@ class WaterMask:
             if len(st['cache']) > 200_000:
                 st['cache'].clear()
             st['cache'][key] = hit
+            if known == -1:
+                patches[patch] = int(hit)
         return hit
 
     def in_region(self, name: str, lat: float, lon: float) -> bool:
@@ -231,6 +300,27 @@ class WaterMask:
                     lats = [p[1] for p in ring]
                     rings.append((min(lons), max(lons), min(lats), max(lats), ring))
             self._regions[name] = rings
+        # (as in is_water_latlon: a patch no boundary passes through is all inside or all outside)
+        shared = self.__dict__.setdefault('_region_patches', {}).get(name)
+        if shared is None:
+            shared = self._region_patches[name] = (
+                np.array([ring[:4] for ring in rings], dtype=np.float64).reshape(-1, 4), {}, {})
+        box, edges, patches = shared
+        cell = (int(math.floor(lon / _CELL_DEG)), int(math.floor(lat / _CELL_DEG)))
+        mine = patches.get(cell)
+        if mine is None:
+            mine = patches[cell] = self._edge_free_patches(cell, [], box, rings, edges)
+        patch = (min(_PATCHES - 1, max(0, int((lon / _CELL_DEG - cell[0]) * _PATCHES))),
+                 min(_PATCHES - 1, max(0, int((lat / _CELL_DEG - cell[1]) * _PATCHES))))
+        if mine[patch] >= 0:
+            return bool(mine[patch])
+        inside = self._in_rings(lon, lat, rings)
+        if mine[patch] == -1:
+            mine[patch] = int(inside)
+        return inside
+
+    @staticmethod
+    def _in_rings(lon: float, lat: float, rings: list) -> bool:
         for min_lon, max_lon, min_lat, max_lat, ring in rings:
             if min_lon <= lon <= max_lon and min_lat <= lat <= max_lat and _point_in_ring(lon, lat, ring):
                 return True

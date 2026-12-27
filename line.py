@@ -30,6 +30,9 @@ def vehicle_train_hour_price(vehicle, prices: dict, flat_rate: float) -> float:
     return base * (1.0 + RUNNING_COST_SHARE_PER_CAR * cars)
 
 
+_ROUTE_LENGTHS: dict = {}   # id of a route -> (its points, its length in grid units)
+
+
 class RightOfWay:
     def __init__(self,
                  name: str,
@@ -217,9 +220,17 @@ class Line(RightOfWay):
     def route_length_miles(self, route=None) -> float:
         """Real-world length of the route (grid length times the map's miles per cell)."""
         route = self.get_route() if route is None else route
-        grid_length = 0.0
-        for a, b in zip(route or [], (route or [])[1:]):
-            grid_length += math.hypot(b[0] - a[0], b[1] - a[1])
+        known = _ROUTE_LENGTHS.get(id(route))
+        if known is not None and known[0] == route:     # (a copy: quick to compare, and still right after a change)
+            grid_length = known[1]
+        else:
+            grid_length = 0.0
+            for a, b in zip(route or [], (route or [])[1:]):
+                grid_length += math.hypot(b[0] - a[0], b[1] - a[1])
+            if route and all(type(p) is tuple for p in route):
+                if len(_ROUTE_LENGTHS) > 2000:
+                    _ROUTE_LENGTHS.clear()
+                _ROUTE_LENGTHS[id(route)] = (list(route), grid_length)
         return grid_length * float(getattr(self, 'miles_per_grid_unit', 1.0) or 1.0)
 
     def calc_traversal_time(self, avg_speed_mph=30, include_station_dwell=True):

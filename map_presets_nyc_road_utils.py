@@ -1229,16 +1229,13 @@ def _map_road_index(game_map, bounds, sig):
     global _ROAD_INDEX, _ROAD_INDEX_SIG, _ROAD_INDEX_NUMBER
     if _ROAD_INDEX is not None and _ROAD_INDEX_SIG == sig:
         return _ROAD_INDEX
-    polys, seen = [], set()
+    roads = {}      # (every road once, in the order they come)
     for spatial in (_ROAD_SPATIAL_INDEX, _BRIDGE_SPATIAL_INDEX):
         for entries in (spatial or {}).values():
             for _name, road, _seg in cell_roads(entries):
-                if id(road) in seen:
-                    continue
-                seen.add(id(road))
-                pts = _road_grid_polyline(road, game_map, bounds)
-                if len(pts) >= 2:
-                    polys.append(pts)
+                roads[id(road)] = road
+    _know_grid_polylines(roads.values(), game_map, bounds)
+    polys = [pts for pts in (_road_grid_polyline(road, game_map, bounds) for road in roads.values()) if len(pts) >= 2]
     _ROAD_INDEX = _SegmentIndex(polys)
     _ROAD_INDEX_SIG = sig
     _ROAD_INDEX_NUMBER = {id(poly): i for i, poly in enumerate(_ROAD_INDEX.polylines)}
@@ -1367,6 +1364,29 @@ def _spatial_cells_near_grid_segment(
     mid_y = ay + 0.5 * (by - ay)
     cells |= _spatial_cells_near_grid_point(mid_x, mid_y, game_map, bounds, expand=expand)
     return cells
+
+
+def _know_grid_polylines(roads, game_map, bounds) -> None:
+    """Work out _road_grid_polyline of many dated roads together (they share one array of points)."""
+    global _ROAD_GRID_POLYLINE_BY_ID, _ROAD_GRID_POLYLINE_BOUNDS_SIG
+    sig = _spatial_index_bounds_signature(game_map) if game_map is not None else None
+    if sig != _ROAD_GRID_POLYLINE_BOUNDS_SIG:
+        _ROAD_GRID_POLYLINE_BY_ID = {}
+        _ROAD_GRID_POLYLINE_BOUNDS_SIG = sig
+    known = _ROAD_GRID_POLYLINE_BY_ID
+    new = [(id(road), road['route']) for road in roads
+           if id(road) not in known and isinstance(road.get('route'), RoadRoute)]
+    b = _get_bounds(game_map, bounds)
+    d_lon, d_lat = b['max_lon'] - b['min_lon'], b['max_lat'] - b['min_lat']
+    if not new or d_lon == 0 or d_lat == 0:
+        return
+    sx, sy = max(1, game_map.width) / d_lon, max(1, game_map.height) / d_lat
+    whole = np.concatenate([route.array() for _rid, route in new])
+    points = list(zip(((whole[:, 1] - b['min_lon']) * sx).tolist(), ((whole[:, 0] - b['min_lat']) * sy).tolist()))
+    at = 0
+    for rid, route in new:
+        known[rid] = points[at:at + len(route)]
+        at += len(route)
 
 
 def _road_grid_polyline(road, game_map, bounds) -> list:
