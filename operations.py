@@ -5,6 +5,7 @@ from player import Player
 from public_ta import PublicTA
 from map import Map
 from vehicle import Trainset, Locomotive, Railcar, Ferry, Bus
+from vehicle_names import railcar_model_name
 from timeline import Timeline
 import math
 import random
@@ -2877,7 +2878,7 @@ def cap_population_points_for_map_display(
 
 # Map state a population forecast changes and puts back (special locations, the random swing,
 # how far stations have lifted their neighbourhoods).
-_FORECAST_MAP_STATE = ('_special_location_shares', '_special_location_crowds', '_special_locations_year', '_growth_swing', '_station_lifts',
+_FORECAST_MAP_STATE = ('_area_offsets', '_special_location_shares', '_special_location_crowds', '_special_locations_year', '_growth_swing', '_station_lifts',
                        '_road_lifts')
 
 
@@ -4625,7 +4626,7 @@ class Operations:
     ) -> float:
         """What a planned train or bus line would cost a year: its track's and stops' upkeep and
         ``vehicles`` vehicles (trains: each with its engineer) running AI_LINE_EXPECTED_SERVICE_HOURS, and a line's property
-        tax (``extension``: the track and the added stops only). ``route``: its points, or its length."""
+        tax (``extension``: the track, the added stops and its trains' rent only). ``route``: its points, or its length."""
         from game_presets import (
             AI_LINE_EXPECTED_SERVICE_HOURS, BUS_STOP_MAINTENANCE_PER_YEAR, LINE_MAINTENANCE_COST_MULTIPLIER,
             RAIL_STATION_MAINTENANCE_PER_YEAR, TRACK_UPKEEP_PER_UNIT, VEHICLE_MAINTENANCE_COST_MULTIPLIER,
@@ -4640,8 +4641,8 @@ class Operations:
         if not is_bus:
             costs += length * float(TRACK_UPKEEP_PER_UNIT) * float(LINE_MAINTENANCE_COST_MULTIPLIER)
             if player is not None and not isinstance(route, (int, float)):
-                # (rent is paid in full by every company, whatever share of costs it pays)
-                costs += (sum(dollars for _company, dollars in self.planned_rents(player, route))
+                # (each train pays rent, in full whatever share of costs the company pays)
+                costs += (vehicles * sum(dollars for _company, dollars in self.planned_rents(player, route))
                           / max(0.1, ai_expense_multiplier(player)))
         if not extension:
             # (fuel: of the company's own vehicles of this kind, coal while it has none; light rail:
@@ -5523,6 +5524,12 @@ class Operations:
         from line_rent import record_built_on
         record_built_on(self.game.get_map(), line, edges, self._metres_per_map_unit())
 
+    def train_track_rent(self, line, year: int = None) -> float:
+        """What each train on the line pays other companies a year for the track it shares."""
+        from line_rent import train_rents
+        year = int(self.get_year() if year is None else year)
+        return sum(dollars for _landlord, dollars in train_rents(self.game.get_map(), line, year))
+
     def player_rents(self, player: Player, year: int = None) -> list:
         """[(line name, landlord, dollars a year)] of the rent the company's lines pay (line_rent)."""
         from line_rent import line_rents
@@ -5542,8 +5549,8 @@ class Operations:
                    for _name, landlord, dollars in self.player_rents(other, year) if landlord is player)
 
     def planned_rents(self, player: Player, points: list, elevation_levels: list = None, line_name: str = None) -> list:
-        """[(company, dollars a year)] of rent a planned train line (or extension) along ``points``
-        would pay for the track it shares with other companies' lines."""
+        """[(company, dollars a year)] of rent each train on a planned train line (or extension) along
+        ``points`` would pay for the track it shares with other companies' lines."""
         from line_rent import planned_track_rents
         points = [_normalize_route_point(p) for p in points or []]
         levels = list(elevation_levels or [])
@@ -7797,6 +7804,122 @@ class Operations:
             out.append((size, seats, int(price)))
         return out
 
+    def vehicle_purchase_price(self, sale_item, player: Player, current_year: int, unit_size: int = None) -> int:
+        """What ``player`` is charged for one unit of a vehicle listing (of ``unit_size`` cars, for
+        a multiple unit). Single vehicles are charged at 1830 prices, without inflation or
+        sales; multiple units at this year's."""
+        from vehicle import is_multiple_unit
+        if is_multiple_unit(sale_item.get_item()):
+            base_price = self.multiple_unit_price(sale_item, unit_size or 1, current_year)
+        else:
+            base_price = sale_item.get_price()
+        return self.get_effective_marketplace_price_for_player(player, base_price)
+
+    def _trainset_type(self, trainset) -> tuple:
+        """What makes two trainsets copies of each other: the locomotive and the cars, by name."""
+        return (trainset.locomotive.name, tuple(sorted(railcar_model_name(car.name) for car in trainset.cars)))
+
+    def _marketplace_parts(self) -> dict:
+        """The locomotives and railcars for sale now: {(Locomotive or Railcar, name): [sale item]}."""
+        year = self.get_year()
+        parts: dict = {}
+        for sale_item in self.marketplace_get_available_vehicles() or []:
+            item = sale_item.get_item()
+            if sale_item.get_quantity_available() <= 0 or (getattr(item, 'year_introduced', None) or 0) > year:
+                continue
+            if isinstance(item, Locomotive):
+                parts.setdefault((Locomotive, item.name), []).append(sale_item)
+            elif isinstance(item, Railcar):
+                parts.setdefault((Railcar, railcar_model_name(item.name)), []).append(sale_item)
+        return parts
+
+    def _favorite_trainset_parts(self, trainset, player: Player, for_sale: dict = None) -> dict:
+        """The marketplace listings a new copy of ``trainset`` would be made of. Returns
+        {'parts': [sale item of the locomotive, then of each car], 'unit_size', 'price',
+        'available' (how many copies the stock allows), 'missing' (what it is short of; '' when a
+        copy can be bought)}. Each part comes from its cheapest listing, priced as it will be when
+        its turn to be bought comes (a listing gets dearer as its stock falls)."""
+        import copy
+        from collections import Counter
+        from vehicle import is_multiple_unit, multiple_unit_max_size
+        year = self.get_year()
+        loco, cars = trainset.locomotive, trainset.cars
+        whole = is_multiple_unit(loco)   # (sold with its cars: they are not looked for)
+        unit_size = 1 + len(cars) if whole else None
+        needed = Counter([(Locomotive, loco.name)] + ([] if whole else [(Railcar, railcar_model_name(c.name)) for c in cars]))
+
+        def can_pull(item) -> bool:
+            if whole:
+                return unit_size <= multiple_unit_max_size(item)
+            limit = item.max_cars if item.max_cars is not None else Trainset.DEFAULT_MAX_RAILCARS
+            return not cars or (item.can_have_railcars and len(cars) <= limit)
+
+        if for_sale is None:
+            for_sale = self._marketplace_parts()
+        stock = {part: [s for s in for_sale.get(part, ()) if part[0] is Railcar or can_pull(s.get_item())]
+                 for part in needed}
+        counts = {part: sum(s.get_quantity_available() for s in listings) for part, listings in stock.items()}
+        missing = [f"{n - counts[part]} more {part[1]}" for part, n in needed.items() if counts[part] < n]
+        out = {'parts': [], 'unit_size': unit_size, 'price': None, 'missing': ', '.join(missing),
+               'available': min(counts[part] // n for part, n in needed.items())}
+        if missing:
+            return out
+        out['price'] = 0
+        for part, n in needed.items():
+            left = [(sale_item, copy.copy(sale_item)) for sale_item in stock[part]]
+            for _ in range(n):
+                price, i = min((self.vehicle_purchase_price(trial, player, year, unit_size), i)
+                               for i, (_real, trial) in enumerate(left) if trial.get_quantity_available() > 0)
+                left[i][1].deduct_quantity()
+                out['parts'].append(left[i][0])
+                out['price'] += price
+        return out
+
+    def get_favorite_trainsets(self, player: Player) -> list:
+        """The kinds of trainset ``player`` owns, most owned first, each with what a new copy
+        costs and whether the marketplace has the parts: [{'trainset' (one it owns), 'type',
+        'owned', 'locomotive_name', 'cars' ([(name, number)]), 'capacity', and what
+        _favorite_trainset_parts gives}]."""
+        from collections import Counter
+        for_sale = self._marketplace_parts()
+        kinds: dict = {}
+        for trainset in self.get_player_trainsets(player) or []:
+            if getattr(trainset, 'locomotive', None) is not None:
+                kinds.setdefault(self._trainset_type(trainset), []).append(trainset)
+        return [
+            dict(self._favorite_trainset_parts(owned[0], player, for_sale), trainset=owned[0], type=kind, owned=len(owned),
+                 locomotive_name=kind[0], cars=sorted(Counter(kind[1]).items()),
+                 capacity=self.get_trainset_capacity(owned[0]))
+            for kind, owned in sorted(kinds.items(), key=lambda k: (-len(k[1]), k[0]))
+        ]
+
+    def buy_favorite_trainset(self, player: Player, trainset) -> dict:
+        """Buy a new copy of ``trainset``, one the player owns, already assembled: its locomotive
+        and cars are bought from the marketplace at their usual prices. All of it or nothing."""
+        plan = self._favorite_trainset_parts(trainset, player)
+        if plan['missing']:
+            raise ValueError(f"The marketplace does not have the parts: it needs {plan['missing']}.")
+        if self.get_player_money(player) < plan['price']:
+            raise ValueError(f"{self.get_player_name(player)} cannot afford this trainset (needs "
+                             f"${fmt_money(plan['price'])}, has ${fmt_money(self.get_player_money(player))})")
+        year = self.get_year()
+        bought = [self.buy_vehicle_complete(part, player, year, unit_size=plan['unit_size']) for part in plan['parts']]
+        first = bought[0]['item']
+        if isinstance(first, Trainset):   # (a multiple unit arrives whole)
+            new = first
+        elif not first.can_have_railcars:   # (a self-contained unit became a trainset on arrival)
+            new = next(t for t in self.get_player_trainsets(player) if t.locomotive is first)
+        else:
+            self.assemble_trainset_complete(player, first, [b['item'] for b in bought[1:]])
+            new = next(t for t in self.get_player_trainsets(player) if t.locomotive is first)
+        return {
+            'item': new,
+            'item_name': self.get_trainset_locomotive_name(new),
+            'price': sum(b['price'] for b in bought),
+            'remaining_money': self.get_player_money(player),
+            'capacity': self.get_trainset_capacity(new),
+        }
+
     def buy_vehicle_complete(self, sale_item, player: Player, current_year: int, unit_size: int = None) -> dict:
         """Complete vehicle purchase operation. All game logic in ui.py.
         Returns dict with purchase info. AI difficulty applies to marketplace price.
@@ -7812,10 +7935,7 @@ class Operations:
             unit_size = 1 if unit_size is None else int(unit_size)
             if unit_size < 1 or unit_size > multiple_unit_max_size(vehicle):
                 raise ValueError(f"{vehicle.name} comes in 1 to {multiple_unit_max_size(vehicle)} cars")
-            base_price = self.multiple_unit_price(sale_item, unit_size, current_year)
-        else:
-            base_price = sale_item.get_price()
-        price = self.get_effective_marketplace_price_for_player(player, base_price)
+        price = self.vehicle_purchase_price(sale_item, player, current_year, unit_size)
         
         if self.get_player_money(player) < price:
             raise ValueError(f"Player {self.get_player_name(player)} cannot afford this purchase (needs ${fmt_money(price)}, has ${fmt_money(self.get_player_money(player))})")
@@ -9972,28 +10092,37 @@ class Operations:
             flags.append(bool(len(p) > 2 and p[2]))
         return points, flags
 
-    def snap_point_to_street(self, point, prev=None, prev_snapped: bool = False) -> dict:
-        """Snap one route point to the nearest street, like a navigation app: returns
+    def snap_point_to_street(self, point, prev=None, prev_snapped: bool = False,
+                             extending: str = None) -> dict:
+        """Snap one route point to the nearest street or existing train or bus line, like a
+        navigation app: returns
         {'point': the nearest point on a street (the point itself when no street is near),
          'path': the street vertices between ``prev`` and it (the shortest route along the
                  streets, copying the street polylines; empty with no ``prev`` or no route),
          'snapped': whether a street was found}.
-        ``prev_snapped``: ``prev`` is already on a street (the route starts exactly there)."""
+        ``prev_snapped``: ``prev`` is already on a street (the route starts exactly there).
+        ``extending``: the line being extended, which does not count (its extension would run
+        back along it)."""
+        from line import Ferry
+        lines = [[(float(p[0]), float(p[1])) for p in line.get_route() or []]
+                 for name, line in (self.game.get_map().get_lines_by_name() or {}).items()
+                 if name != extending and not isinstance(line, Ferry)]
         q = (float(point[0]), float(point[1]))
         try:
             from ai_street_router import snap_point_and_route
             snapped_point, path, snapped = snap_point_and_route(
                 self.game.get_map(), q, prev=prev, prev_snapped=prev_snapped, current_year=int(self.get_year()),
+                lines=lines,
             )
         except Exception:
             return {'point': q, 'path': [], 'snapped': False}
         return {'point': (float(snapped_point[0]), float(snapped_point[1])),
                 'path': [(float(r[0]), float(r[1])) for r in path], 'snapped': bool(snapped)}
 
-    def snap_route_points_to_streets(self, points: list, flags: list, anchor=None) -> list:
+    def snap_route_points_to_streets(self, points: list, flags: list, anchor=None, extending: str = None) -> list:
         """Snap to streets the route points still marked for it (``flags``; the map snaps points
         as they are clicked, this covers any it had not answered yet): see snap_point_to_street.
-        ``anchor`` (an extension's line end) is the point before the first one."""
+        ``anchor`` (an extension's line end) is the point before the first one, ``extending`` its line."""
         if not any(flags):
             return [(float(p[0]), float(p[1])) for p in points]
         out = []
@@ -10002,7 +10131,7 @@ class Operations:
         for p, flag in zip(points, flags):
             q = (float(p[0]), float(p[1]))
             if flag:
-                result = self.snap_point_to_street(q, prev=prev, prev_snapped=prev_snapped)
+                result = self.snap_point_to_street(q, prev=prev, prev_snapped=prev_snapped, extending=extending)
                 out.extend(result['path'])
                 q = result['point']
             out.append(q)
@@ -13124,27 +13253,31 @@ class Operations:
         if not existing_routes:
             return False
 
-        def pt_seg(px, py, sx, sy, tx, ty):
-            dx, dy = tx - sx, ty - sy
+        import numpy as np
+        # (every existing segment at once; the routes are the same for all segments of a new line)
+        sizes = [len(route) for route in existing_routes]
+        known = self.__dict__.get('_track_segments_known')
+        if known is None or known[0] is not existing_routes or known[1] != sizes:
+            pieces = [np.array([(p[0], p[1]) for p in route], dtype=np.float64) for route in existing_routes if len(route) > 1]
+            known = self._track_segments_known = (existing_routes, sizes, (
+                np.concatenate([np.concatenate([r[:-1], r[1:]], axis=1) for r in pieces]) if pieces else np.zeros((0, 4))))
+        seg = known[2]
+        # Shared track requires the whole new segment to lie on the existing one.
+        for px, py in ((x1, y1), (x2, y2), ((x1 + x2) / 2.0, (y1 + y2) / 2.0)):
+            sx, sy = seg[:, 0], seg[:, 1]
+            near = np.flatnonzero((np.minimum(sx, seg[:, 2]) <= px + threshold_grid) & (np.maximum(sx, seg[:, 2]) >= px - threshold_grid)
+                                  & (np.minimum(sy, seg[:, 3]) <= py + threshold_grid) & (np.maximum(sy, seg[:, 3]) >= py - threshold_grid))
+            if not near.size:
+                return False
+            seg = seg[near]
+            sx, sy = seg[:, 0], seg[:, 1]
+            dx, dy = seg[:, 2] - sx, seg[:, 3] - sy
             d2 = dx * dx + dy * dy
-            if d2 < 1e-20:
-                return math.hypot(px - sx, py - sy)
-            t = max(0.0, min(1.0, ((px - sx) * dx + (py - sy) * dy) / d2))
-            return math.hypot(px - (sx + t * dx), py - (sy + t * dy))
-
-        mx, my = (x1 + x2) / 2.0, (y1 + y2) / 2.0
-        for route in existing_routes:
-            for k in range(len(route) - 1):
-                cx, cy = float(route[k][0]), float(route[k][1])
-                dx, dy = float(route[k + 1][0]), float(route[k + 1][1])
-                # Shared track requires the whole new segment to lie on the existing one.
-                if (
-                    pt_seg(x1, y1, cx, cy, dx, dy) <= threshold_grid
-                    and pt_seg(x2, y2, cx, cy, dx, dy) <= threshold_grid
-                    and pt_seg(mx, my, cx, cy, dx, dy) <= threshold_grid
-                ):
-                    return True
-        return False
+            t = np.where(d2 < 1e-20, 0.0, np.clip(((px - sx) * dx + (py - sy) * dy) / np.where(d2 < 1e-20, 1.0, d2), 0.0, 1.0))
+            seg = seg[np.hypot(px - (sx + t * dx), py - (sy + t * dy)) <= threshold_grid]
+            if not len(seg):
+                return False
+        return True
 
     def _ai_min_two_station_route_length_grid(self, is_bus_line: bool) -> float:
         from game_presets import (

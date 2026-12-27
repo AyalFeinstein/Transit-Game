@@ -20,7 +20,7 @@ import logging
 import random
 import math
 import re
-import time
+import ai_clock
 from typing import Optional
 
 from game_presets import FERRY_LENGTH_COST_PER_UNIT, line_construction_cost_factor, AI_BOOTSTRAP_TURNS, AI_DEFAULT_DIFFICULTY, AI_DEFAULT_FOCUS, AI_EARLY_GROWTH_YEARS, AI_EARLY_PAYBACK_YEARS, AI_FOCUSES, AI_MAX_STRAIGHT_LAND_SEGMENT_GRID, AI_SECOND_LINE_BUILD_CHANCE_MIN, AI_SECOND_LINE_BUILD_CHANCE_MAX, AI_SUSTAINED_PROFIT_PAYBACK_YEARS, STARTING_MONEY
@@ -31,8 +31,8 @@ logger = logging.getLogger(__name__)
 # Target duration for one AI turn (orchestrators may pass deadline_sec up to this cap).
 AI_TURN_TIME_BUDGET_SEC = 45.0
 # Real seconds per second of the AI turn clock: every limit in this file is in clock seconds, so
-# this one number makes all AI turns shorter or longer (0.4: a 45 s budget takes 18 s).
-AI_CLOCK_REAL_SECONDS = 0.4
+# this one number makes all AI turns shorter or longer (0.13: a 45 s budget takes 6 s).
+AI_CLOCK_REAL_SECONDS = 0.13
 
 
 class AIIdleTurnError(RuntimeError):
@@ -364,7 +364,7 @@ def _ai_turn_time_exceeded(ops) -> bool:
     deadline = getattr(ops, '_ai_turn_deadline_mono', None) if ops is not None else None
     if not isinstance(deadline, (int, float)) or isinstance(deadline, bool):
         return False
-    return time.monotonic() >= float(deadline)
+    return ai_clock.now() >= float(deadline)
 
 
 def _ai_turn_time_remaining(ops) -> float:
@@ -372,7 +372,7 @@ def _ai_turn_time_remaining(ops) -> float:
     deadline = getattr(ops, '_ai_turn_deadline_mono', None) if ops is not None else None
     if not isinstance(deadline, (int, float)) or isinstance(deadline, bool):
         return float('inf')
-    return max(0.0, float(deadline) - time.monotonic()) / AI_CLOCK_REAL_SECONDS
+    return max(0.0, float(deadline) - ai_clock.now()) / AI_CLOCK_REAL_SECONDS
 
 
 def _ai_turn_time_low(ops, threshold_sec: float = 20.0) -> bool:
@@ -547,6 +547,24 @@ def run_pending_ai_in_year_turns(
     are known (failures are still reported in ai_build_failures).
     on_player_completed: optional callable(player) after an in-year turn finishes.
     """
+    import gc
+    # (what is there already is left out of the search for unreachable objects after each turn: going
+    # over all the game's data took half a second each time)
+    collecting = gc.isenabled()
+    gc.disable()
+    gc.freeze()
+    try:
+        return _run_pending_ai_in_year_turns(ops, progress_callback, players, deadline_sec, on_player_completed)
+    finally:
+        if ops is not None:
+            ops.__dict__.pop('_ai_train_sums', None)
+        gc.unfreeze()
+        if collecting:
+            gc.enable()
+
+
+def _run_pending_ai_in_year_turns(ops, progress_callback, players, deadline_sec, on_player_completed):
+    import gc
     pending = list(players) if players is not None else ops.get_ai_players_needing_in_year_turn()
     ai_results_list = []
     ai_build_failures = []
@@ -576,6 +594,8 @@ def run_pending_ai_in_year_turns(
         finally:
             player._ai_in_year_action_count = len(acts or [])
             ops.mark_ai_in_year_turn_completed(player)
+            gc.collect()
+            gc.freeze()
             if on_player_completed is not None:
                 try:
                     on_player_completed(player)
@@ -1276,7 +1296,7 @@ def _ai_line_on_credit(ops, player) -> list:
         ops._ai_turn_search = None
         ops._ai_osm_build_cap_bonus = 2 + int(getattr(ops, '_ai_osm_full_build_calls', 0) or 0)
         for _ in range(2):   # (its turn's kind of line, then another of its kinds)
-            ops._ai_turn_deadline_mono = time.monotonic() + AI_BUILD_LOAN_SEARCH_SECONDS / 2 * AI_CLOCK_REAL_SECONDS
+            ops._ai_turn_deadline_mono = ai_clock.now() + AI_BUILD_LOAN_SEARCH_SECONDS / 2 * AI_CLOCK_REAL_SECONDS
             player.ai_commuter_next_search_year = 0
             built = _try_build_line(ops, player, game_map, spend, year, rng=rng,
                                     existing_routes=_get_existing_line_routes_for_overlap(ops, game_map))
@@ -1400,9 +1420,17 @@ def run_ai_turn(ops, player, progress_callback=None, deadline_sec=None, *, _stre
     streets, stop spacing, no doubling back...), stricter than the game's, and changes the game
     only by submitting moves, which the game checks by the rules every company plays by."""
     from operations import ai_plan_checks
-    with ai_plan_checks():
-        return _run_ai_turn_impl(ops, player, progress_callback, deadline_sec,
-                                 _street_index_retry=_street_index_retry)
+    import gc
+    # (looking for unreachable objects all over the game's data again and again took a tenth of the turn)
+    collecting = gc.isenabled()
+    gc.disable()
+    try:
+        with ai_plan_checks():
+            return _run_ai_turn_impl(ops, player, progress_callback, deadline_sec,
+                                     _street_index_retry=_street_index_retry)
+    finally:
+        if collecting:
+            gc.enable()
 
 
 def _run_ai_turn_impl(ops, player, progress_callback=None, deadline_sec=None, *, _street_index_retry=False):
@@ -2073,7 +2101,7 @@ def _run_ai_turn(ops, player, progress_callback=None, deadline_sec=None, *, _str
         ai_join_first_line_pending=ai_join_first_line_pending,
     )
 
-    _turn_start = time.monotonic()
+    _turn_start = ai_clock.now()
     _turn_budget_sec = max(1.0, float(deadline_sec if deadline_sec is not None else AI_TURN_TIME_BUDGET_SEC))
     if first_turn_opener and _ai_map_uses_street_build(game_map, preset):
         _turn_budget_sec = max(_turn_budget_sec, 90.0)
@@ -4193,7 +4221,7 @@ def _run_ai_turn(ops, player, progress_callback=None, deadline_sec=None, *, _str
         first_calendar_year=first_calendar_year,
         ai_join_first_line_pending=ai_join_first_line_pending,
     ) and not results and not _turn_time_exceeded():
-        ops._ai_turn_deadline_mono = time.monotonic() + 12.0 * AI_CLOCK_REAL_SECONDS
+        ops._ai_turn_deadline_mono = ai_clock.now() + 12.0 * AI_CLOCK_REAL_SECONDS
         forced = _try_force_first_turn_line_build(
             ops, player, game_map, current_year, rng, preset,
             existing_routes=opener_overlap_routes, points_with_pop=points_with_pop,
@@ -4233,7 +4261,7 @@ def _run_ai_turn(ops, player, progress_callback=None, deadline_sec=None, *, _str
         if ai_plays_to_win(player) and expansion:
             extra *= 2   # (more searches: see the expansion below)
         ops._ai_turn_deadline_mono = max(float(getattr(ops, '_ai_turn_deadline_mono', 0) or 0),
-                                         time.monotonic() + extra * AI_CLOCK_REAL_SECONDS)
+                                         ai_clock.now() + extra * AI_CLOCK_REAL_SECONDS)
 
     # Lines that turned riders away last year come first: railcars, more vehicles and the most
     # trains/hour at the peak, as far as the money goes.
@@ -4286,7 +4314,7 @@ def _run_ai_turn(ops, player, progress_callback=None, deadline_sec=None, *, _str
                     # (each kind of line still to try gets its share of the time left)
                     from ai_specialties import specialties_of
                     others = sum(1 for k in specialties_of(player) if k not in tried and k != _AI_TURN_SPECIALTY)
-                    turn_ends, now = ops._ai_turn_deadline_mono, time.monotonic()
+                    turn_ends, now = ops._ai_turn_deadline_mono, ai_clock.now()
                     ops._ai_turn_deadline_mono = now + (turn_ends - now) / (1 + min(2, others))
                     try:
                         built = _try_build_line(
@@ -5266,6 +5294,14 @@ def _ai_relieve_full_lines(ops, player, game_map) -> list:
     return summary
 
 
+def _ai_train_rent(ops, line, year: int = None) -> float:
+    """What one more train on the line pays other companies for their track a year, next to its other
+    costs (of which some AIs pay only a share: ai_expense_multiplier; rent is paid in full)."""
+    from operations import ai_expense_multiplier
+    rent = float(ops.train_track_rent(line, year))
+    return rent / max(0.1, ai_expense_multiplier(getattr(line, 'owner', None))) if rent else 0.0
+
+
 def _ai_vehicle_year_cost(ops, line) -> float:
     """What one more vehicle on the line costs a year: its share of running the line's timetable
     (fuel, crew and upkeep by the train-hour) and its own upkeep."""
@@ -5277,7 +5313,7 @@ def _ai_vehicle_year_cost(ops, line) -> float:
     sample = (getattr(line, 'vehicles', None) or [None])[0]
     try:
         upkeep = float(sample.get_maitnance_costs() or 0) if hasattr(sample, 'get_maitnance_costs') else 0.0
-        upkeep += ops.train_line_upkeep(sample)
+        upkeep += ops.train_line_upkeep(sample) + _ai_train_rent(ops, line)
     except Exception:
         upkeep = 0.0
     return run + upkeep
@@ -5402,7 +5438,7 @@ def _ai_more_service_pays(ops, player, line_name: str, line) -> bool:
     extra_run = run_cost * AI_SERVICE_TRIAL_VEHICLES / n
     sample = (getattr(line, 'vehicles', None) or [None])[0]
     upkeep = float(sample.get_maitnance_costs() or 0) if hasattr(sample, 'get_maitnance_costs') else 0.0
-    upkeep += ops.train_line_upkeep(sample)
+    upkeep += ops.train_line_upkeep(sample) + _ai_train_rent(ops, line)
     price = 0.0
     try:
         offers = _ai_vehicle_offers(ops, player, line, _ai_line_vehicle_class(line_name, line))
@@ -5544,7 +5580,8 @@ def _ai_try_express_line(ops, player, game_map) -> Optional[dict]:
         moves = sorted({round(own_fleet * share) for share in AI_EXPRESS_MOVED_SHARES} - {0, own_fleet})
         for fleet, moved in [(n, False) for n in AI_EXPRESS_VEHICLES] + [(n, True) for n in moves]:
             costs = (ops.estimate_planned_line_yearly_costs(length, year, player, is_bus=is_bus, vehicles=0 if moved else fleet)
-                     + (0 if moved else fleet) * price / AI_SERVICE_TRIAL_PAYBACK_YEARS)
+                     + (0 if moved else fleet) * (price / AI_SERVICE_TRIAL_PAYBACK_YEARS
+                                                  + ops.train_track_rent(line, year)))
             if money < (costs if moved else fleet * price + costs + reserve):
                 continue   # (its own vehicles cost it nothing; new ones leave a year of its costs in hand)
             riders, lost = ridership_matrix.estimate_duplicate_line_riders(
@@ -6277,9 +6314,18 @@ def _ai_vehicle_offers(ops, player, line, wanted: str, *, only_matching: bool = 
 
 def _ai_buy_vehicle_for_line(ops, player, line, wanted: str, *, only_matching: bool = False) -> bool:
     """Buy the best-suited affordable vehicle for the line. True if one was bought."""
+    refused = {}   # (model: the least price it would not pay at; other copies as dear are not tried)
     for sale in _ai_vehicle_offers(ops, player, line, wanted, only_matching=only_matching):
+        item = sale.get_item()
+        engine = getattr(item, 'locomotive', None) or item
+        model = (type(item).__name__, getattr(engine, 'name', None), getattr(engine, 'purchase_year', None),
+                 tuple(getattr(car, 'name', None) for car in getattr(item, 'cars', None) or ()))
+        price = float(sale.get_price(ops.get_year()) or 0)
+        if model in refused and price >= refused[model]:
+            continue
         if _ai_buy_vehicle_sale(ops, player, sale):
             return True
+        refused[model] = price
     return False
 
 
@@ -6575,7 +6621,12 @@ def _ai_spare_engineers(ops, player) -> int:
     if player is None:
         return 0
     try:
-        assigned = int(ops.get_player_assigned_trainsets_count(player) or 0)
+        known = None if ops.__dict__.get('_move_depth') else ops.__dict__.setdefault('_ai_train_sums', {})
+        assigned = known.get(id(player)) if known is not None else None
+        if assigned is None:
+            assigned = int(ops.get_player_assigned_trainsets_count(player) or 0)
+            if known is not None:
+                known[id(player)] = assigned   # (until a move other than hiring an engineer)
     except Exception:
         assigned = 0
     return int(player.get_engineer_count() or 0) - assigned
@@ -6616,24 +6667,64 @@ def _ai_line_demand(ops, line) -> int:
     return max(riders, int(min(known[key], AI_FULL_LINE_DEMAND_GROWTH * riders)))
 
 
+def _ai_vehicle_model(vehicle) -> tuple:
+    """What tells one vehicle's costs, seats and speed from another's: the values of its engine
+    and cars. A vehicle that has a line of its own is only like itself."""
+    def values(thing):
+        return tuple((k, v) for k, v in vars(thing).items()
+                     if k != 'object_id' and (v is None or isinstance(v, (str, int, float))))
+    engine = getattr(vehicle, 'locomotive', None)
+    return (type(vehicle), values(vehicle), type(engine), values(engine) if engine is not None else (),
+            tuple(values(car) for car in getattr(vehicle, 'cars', None) or ()),
+            id(vehicle) if getattr(vehicle, 'line_assignment', None) else 0)
+
+
 def _ai_additional_trainset_net(ops, line, year: int, trainset=None, already=()) -> float:
     """Yearly profit change from putting one more trainset on a line (on top of the trainsets
     in ``already``, ones the company has set aside for it but not yet put on).
 
-    = extra fare revenue at full service (demand held at last year's ridership)
-      minus that trainset's real yearly cost (maintenance, fuel, property tax)
+    = _ai_trainset_fares_less_costs
       minus an engineer's salary when the owner has no spare engineer to drive it.
     Returns 0 when the line has no ridership record yet: without demand data another
     train is a guess, and the first one already runs.
+
+    The first part is worked out once for each line and model of train until a move changes the
+    game (moves._inside forgets the sums).
     """
     if not line or not getattr(line, 'vehicles', None) or ops is None:
         return 0.0
+    if ops.__dict__.get('_move_depth'):
+        net = _ai_trainset_fares_less_costs(ops, line, year, trainset, already)
+    else:
+        known = ops.__dict__.setdefault('_ai_train_sums', {})
+        fleet = tuple(line.vehicles)
+        already = tuple(already or ())
+        key = (id(line), int(year), int(ops.get_year()), tuple(map(id, fleet)), tuple(map(id, already)),
+               tuple((getattr(line, 'schedule', None) or {}).items()), getattr(line, 'fare', None),
+               _ai_vehicle_model(trainset if trainset is not None else fleet[0]))
+        if key not in known:
+            # (the vehicles are kept with the sum, so that their ids stay theirs)
+            known[key] = (_ai_trainset_fares_less_costs(ops, line, year, trainset, already),
+                          line, fleet, already, trainset)
+        net = known[key][0]
+    if net is None:
+        return 0.0
+    owner = getattr(line, 'owner', None)
+    if owner is not None and _ai_spare_engineers(ops, owner) <= 0:
+        net -= _ai_engineer_annual_cost(ops, year, owner)
+    return net
+
+
+def _ai_trainset_fares_less_costs(ops, line, year: int, trainset=None, already=()) -> Optional[float]:
+    """Extra fare revenue at full service (demand held at last year's ridership) with one more
+    trainset on the line, minus that trainset's real yearly cost (maintenance, fuel, property
+    tax, rent for other companies' track). None when the line has no ridership record yet."""
     try:
         demand = _ai_line_demand(ops, line)
     except Exception:
         demand = 0
     if demand <= 0:
-        return 0.0
+        return None
     extra = trainset if trainset is not None else line.vehicles[0]
     try:
         base = list(line.vehicles) + list(already or ())
@@ -6644,14 +6735,11 @@ def _ai_additional_trainset_net(ops, line, year: int, trainset=None, already=())
         more = ops.estimate_line_gross_at_full_service(
             line, year, vehicles=base + [extra], demand=demand,
         )
-        owner = getattr(line, 'owner', None)
-        net = (float(more - now) * ops.fare_keep_share(owner, year, against_costs=True)
-               - float(ops.trainset_annual_cost(extra, year)) - ops.train_line_upkeep(extra, year))
+        return (float(more - now) * ops.fare_keep_share(getattr(line, 'owner', None), year, against_costs=True)
+                - float(ops.trainset_annual_cost(extra, year)) - ops.train_line_upkeep(extra, year)
+                - _ai_train_rent(ops, line, year))
     except Exception:
-        return 0.0
-    if owner is not None and _ai_spare_engineers(ops, owner) <= 0:
-        net -= _ai_engineer_annual_cost(ops, year, owner)
-    return net
+        return None
 
 
 def _line_benefits_from_additional_trainset(line, ops=None, year: int = None, trainset=None) -> bool:
@@ -11188,7 +11276,7 @@ def _try_build_osm_line_from_population_pairs(
         # (lines out of existing stations go first, so only the ones that would pay)
         redirected, shared = ([
             (a, b) for a, b in group
-            if _estimate_line_profit(
+            if not _ai_turn_time_exceeded(ops) and _estimate_line_profit(
                 1, 1, math.dist(a[:2], b[:2]), 0, current_year, game_start_year=gsy, ops=ops,
                 route_points=[a[:2], b[:2]], player=player, is_bus=build_mode == 'bus') > 0
         ] for group in (redirected, shared))
@@ -11583,14 +11671,14 @@ def _try_build_commuter_rail_line(ops, player, game_map, current_year: int, *arg
     if not longer:
         return _search_commuter_rail_line(ops, player, game_map, current_year, *args, **kwargs)
     player._ai_commuter_long_search = int(current_year)
-    started = time.monotonic()
+    started = ai_clock.now()
     own_end = started + AI_COMMUTER_RICH_SECONDS * AI_CLOCK_REAL_SECONDS
     ops._ai_turn_deadline_mono = max(turn_ends, own_end)
     try:
         return _search_commuter_rail_line(ops, player, game_map, current_year, *args, **kwargs)
     finally:
         # (its own time: the turn's clock goes on from where it was)
-        ops._ai_turn_deadline_mono = turn_ends + min(time.monotonic() - started, own_end - started)
+        ops._ai_turn_deadline_mono = turn_ends + min(ai_clock.now() - started, own_end - started)
 
 
 def _search_commuter_rail_line(
@@ -11675,10 +11763,15 @@ def _search_commuter_rail_line(
         # find), out of the ones with the most people at both ends for their length.
         new_pairs.sort(key=lambda pair: -math.sqrt(float(pair[0][1]) * float(pair[1][1])) * math.dist(pair[0][0], pair[1][0]) ** 0.5)
         del new_pairs[AI_COMMUTER_PAIRS_JUDGED:]
-        worth = {id(pair): _estimate_line_profit(
-            int(pair[0][1]), int(pair[1][1]), math.dist(pair[0][0], pair[1][0]), 0, current_year,
-            game_start_year=game_start_year, ops=ops, route_points=[pair[0][0], pair[1][0]],
-            player=player, is_bus=False) for pair in new_pairs}
+        worth = {}
+        for k, pair in enumerate(new_pairs):
+            if worth and _ai_turn_time_low(ops, 5.0):
+                del new_pairs[k:]      # (no time left: the most promising ones have been judged)
+                break
+            worth[id(pair)] = _estimate_line_profit(
+                int(pair[0][1]), int(pair[1][1]), math.dist(pair[0][0], pair[1][0]), 0, current_year,
+                game_start_year=game_start_year, ops=ops, route_points=[pair[0][0], pair[1][0]],
+                player=player, is_bus=False)
         for pair in new_pairs:
             if worth[id(pair)] > 0:
                 worth[id(pair)] *= 1.0 + AI_COMMUTER_OPEN_COUNTRY_BONUS * open_share(*pair)
@@ -12587,11 +12680,12 @@ def _try_osm_extend_via_population_targets(
         # What the extension adds, from the same trip matrix as the real ridership.
         added = _ai_extension_added_revenue(ops, line_name, route_pts, merged_pts, current_year)
         if added is not None:
-            # After income tax, less what the longer line costs to keep: its track and stops (no
-            # more vehicles).
+            # After income tax, less what the longer line costs to keep: its track, its stops and the
+            # rent its trains pay on it (no more vehicles).
             added = added * ops.fare_keep_share(player, current_year) - ops.estimate_planned_line_yearly_costs(
                 full_pts, current_year, player, is_bus=_line_is_bus(line),
-                stop_spacing=_get_ai_station_spacing(line_name, line), extension=True)
+                stop_spacing=_get_ai_station_spacing(line_name, line), extension=True,
+                vehicles=len(getattr(line, 'vehicles', None) or []))
         if added is not None and added <= 0:
             continue  # it would not pay for itself
         if require_profit_when_troubled and line_profit_now <= 0:

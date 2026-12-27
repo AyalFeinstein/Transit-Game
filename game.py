@@ -708,11 +708,18 @@ class Game:
             return 0.5
         try:
             pid = player.get_player_id()
+            state = gov.influence_state(pid)
+            known = self.__dict__.get('_favor_share_known')
+            if known is None or known[0] != state[1:]:      # (asked for with every tax sum)
+                known = self._favor_share_known = (state[1:], {})
+            if state[0] in known[1]:
+                return known[1][state[0]]
             fav = float(gov.get_favorable_influence(pid) or 0)
             unf = float(gov.get_unfavorable_influence(pid) or 0)
         except Exception:
             return 0.5
-        return fav / (fav + unf) if fav + unf > 0 else 0.5
+        share = known[1][state[0]] = fav / (fav + unf) if fav + unf > 0 else 0.5
+        return share
 
     def income_tax_bracket_scale(self, player=None) -> float:
         """How far the government's stance moves ``player``'s income tax tier edges:

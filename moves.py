@@ -219,6 +219,11 @@ def _buy_vehicle(ops, player, sale_item, unit_size: int = None):
     return ops.buy_vehicle_complete(_on_marketplace(ops, sale_item), player, ops.get_year(), unit_size=unit_size)
 
 
+def _buy_favorite_trainset(ops, player, trainset):
+    """Another copy, assembled, of a trainset the player owns."""
+    return ops.buy_favorite_trainset(player, _own_trainset(player, trainset))
+
+
 def _assign_trainset(ops, player, trainset, line_name: str):
     _own_trainset(player, trainset)
     _own_line(ops, player, line_name)
@@ -448,6 +453,7 @@ MOVES: dict[str, Callable] = {
     'list_line_for_sale': _list_line_for_sale,
     'buy_line': _buy_line,
     'buy_vehicle': _buy_vehicle,
+    'buy_favorite_trainset': _buy_favorite_trainset,
     'assign_trainset': _assign_trainset,
     'unassign_trainset': _unassign_trainset,
     'assign_vehicle': _assign_vehicle,
@@ -489,7 +495,7 @@ GAME_CHANGING_METHODS = frozenset({
     'acquire_locomotive_for_player', 'choose_starting_vehicles', 'acquire_railcar_for_player', 'acquire_trainset_for_player',
     'add_railcar_to_trainset', 'add_railcar_to_trainset_for_player', 'add_player_money',
     'assemble_trainset_complete', 'assign_trainset_to_line', 'assign_workers_to_build',
-    'auto_assign_unassigned_workers', 'buy_line_by_purchase', 'buy_vehicle_complete', 'cancel_build',
+    'auto_assign_unassigned_workers', 'buy_line_by_purchase', 'buy_favorite_trainset', 'buy_vehicle_complete', 'cancel_build',
     'close_station', 'create_line_complete', 'create_station_complete', 'create_station_immediate',
     'deduct_player_money', 'duplicate_line', 'expand_station_to_line', 'extend_line_complete', 'fire_workers',
     'merge_players', 'modify_station_lines', 'remove_player_trainset',
@@ -518,12 +524,16 @@ def _depth(ops) -> int:
 
 
 @contextlib.contextmanager
-def _inside(ops):
+def _inside(ops, *, keep_sums: bool = False):
     ops.__dict__['_move_depth'] = _depth(ops) + 1
+    if not keep_sums:
+        ops.__dict__.pop('_ai_train_sums', None)   # (what the AIs worked out held for the game before it)
     try:
         yield
     finally:
         ops.__dict__['_move_depth'] = _depth(ops) - 1
+        if not keep_sums:
+            ops.__dict__.pop('_ai_train_sums', None)
 
 
 def game_process(ops):
@@ -548,12 +558,15 @@ def submit_move(ops, player, kind: str, **args) -> Any:
         raise MoveError(f"Move {kind} takes no {', '.join(sorted(unknown))}")
     record = MoveRecord(int(ops.get_year()), str(ops.get_player_name(player)), kind, False)
     from operations import _AI_PLAN_CHECKS
+    from worker import ENGINEER
     plan_token = _AI_PLAN_CHECKS.set(False)   # (a move meets the game's rules, the same for all)
     # (A networked game's server lets the AIs play in a worker thread: the server sets the
     # game's lock here, so one move at a time changes the game.)
     lock = ops.__dict__.get('_move_lock') or contextlib.nullcontext()
     try:
-        with lock, _inside(ops):
+        # (another engineer changes no train's fares or upkeep: the AIs' sums still hold)
+        engineers = kind == 'rent_workers' and getattr(args.get('worker_type'), 'name', None) == ENGINEER.name
+        with lock, _inside(ops, keep_sums=engineers):
             result = handler(ops, player, **args)
         record.ok = not (isinstance(result, dict) and result.get('success') is False)
         if isinstance(result, dict) and result.get('message'):

@@ -1,6 +1,7 @@
 """Game Presets
 All game configuration values should be defined here."""
 
+import functools
 STARTING_MONEY = 100000   # (100,000 on 20 December 2026) (50,000, doubled, cut to 70,000 on 13 December 2026, back to 50,000 the same day; 35,000 on 15 December 2026; 50,000 on 16 December 2026)
 # A game set to have no end (the New Game setting) plays on past the timeline's end year; from
 # then on the map's population falls by this share every year (and riders with it).
@@ -228,7 +229,7 @@ AI_FOCUSES = ('lobbying', 'marketplace', 'line_expansion', 'balanced')
 AI_DIFFICULTIES = ('easy', 'medium', 'hard', 'challenge')
 AI_DEFAULT_FOCUS = 'balanced'
 # New games' AIs (and AIs that join later) play at this level unless another is chosen.
-AI_DEFAULT_DIFFICULTY = 'easy'
+AI_DEFAULT_DIFFICULTY = 'hard'
 # Challenge AIs' favourable seats in the National Congress count this much more when the
 # government decides whom it favours (laws, taxes, grants, law votes).
 AI_DIFFICULTY_GOVERNMENT_FAVOR_MULTIPLIER = {'challenge': 1.5}
@@ -421,7 +422,7 @@ AI_BUILD_LOAN_STAGNATING_REPAYMENT_CHANCE = 0.15
 AI_STAGNATION_YEARS = 2
 AI_BUILD_LOAN_VEHICLE_MONEY = 3000
 AI_BUILD_LOAN_YEARS_HELD = 2
-AI_BUILD_LOAN_SEARCH_SECONDS = 40.0
+AI_BUILD_LOAN_SEARCH_SECONDS = 30.0
 AI_BUILD_LOAN_RETRY_YEARS = 2
 # A company past its first years with cash for this many years of last year's loss invests as if it
 # had made money (its idle cash, through the wealth tax, is usually what costs it).
@@ -475,7 +476,7 @@ AI_RICH_LINE_MAX_MILES = 9.0
 # search on a large street map can take a minute, so it would otherwise never run. Seconds per
 # extra line it may open, and the most extra time one turn can take.
 AI_CASH_EXPANSION_SECONDS_PER_LINE = 20.0
-AI_CASH_EXPANSION_MAX_EXTRA_SECONDS = 45.0   # (was 100)
+AI_CASH_EXPANSION_MAX_EXTRA_SECONDS = 30.0
 # AI searches for new lines and extensions stop once they have found enough, instead of running
 # until the turn clock is out: this many good new lines/extensions a turn (plus the extra lines
 # a cash-rich company may open), a line search given up after this many misses in a row, and
@@ -737,7 +738,7 @@ LOAN_NET_YEARS = 8
 LOAN_SEIZURE_DEBT_YEARS = 3
 # Yearly line maintenance (upkeep) is this share of the line's base cost.
 # Rent (line_rent.py): a train line built on top of another company's, at the same level, pays that
-# company this share of the shared stretches' upkeep on top of its own; a line that stops at a
+# company this share of the shared stretches' upkeep for each of its trains, on top of its own; a line that stops at a
 # station of the Public Transit Authority pays it this share of the station's upkeep and no other.
 TRACK_RENT_SHARE = 0.5
 STATION_RENT_SHARE = 0.5
@@ -1049,10 +1050,16 @@ def yearly_hour_slots(commuters: float, year: int = None) -> list:
 def annual_trips_by_period(peak_commuters: float, year: int = None) -> dict:
     """Trips a year in each timetable period: every hour of the year (yearly_hour_slots) added up
     by its period."""
+    return {p: float(peak_commuters) * trips for p, trips in _trips_by_period_each(None if year is None else int(year))}
+
+
+@functools.lru_cache(maxsize=1024)
+def _trips_by_period_each(year) -> tuple:
+    """annual_trips_by_period of one commuter, remembered (AI turns ask tens of thousands of times)."""
     out = {p: 0.0 for p in SCHEDULE_PERIODS}
-    for _weekend, _h, period, trips in yearly_hour_slots(peak_commuters, year):
+    for _weekend, _h, period, trips in yearly_hour_slots(1.0, year):
         out[period] += trips
-    return out
+    return tuple(out.items())
 
 
 def annual_trips_per_traveler(year: int = None) -> float:
@@ -1120,9 +1127,14 @@ def frequency_ridership_factor(peak_trains_per_hour: float) -> float:
 
 def ridership_period_share(period: str, year: int = None) -> float:
     """Share of the year's riders who travel in ``period`` (annual_trips_by_period)."""
+    return _period_shares(None if year is None else int(year)).get(period, 0.0)
+
+
+@functools.lru_cache(maxsize=1024)
+def _period_shares(year) -> dict:
     trips = annual_trips_by_period(1.0, year)
     total = sum(trips.values())
-    return trips.get(period, 0.0) / total if total > 0 else 0.0
+    return {p: (t / total if total > 0 else 0.0) for p, t in trips.items()}
 
 
 def schedule_frequency_factor(schedule: dict, year: int = None) -> float:

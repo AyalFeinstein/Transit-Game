@@ -374,6 +374,13 @@ class Map:
                 warnings.warn(f"Starting population shares failed for {self.map_preset_name}: {e}")
 
         self._scale_population_to_start_target()
+        if self.map_preset_name:
+            import population_areas
+            try:
+                population_areas.set_start(self, int(self.population_settings().get('base_year', 1830)))
+            except Exception as e:
+                import warnings
+                warnings.warn(f"Starting population by town failed for {self.map_preset_name}: {e}")
 
         # Points removed in edit mode - never show or use these (persists for session)
         self._deleted_population_points = set()
@@ -706,6 +713,24 @@ class Map:
                 lean = leans[(x, y)] = growth_field(x, y)
                 swing_sum += current_pop * lean
         swing_mean = swing_sum / swing_people if swing_people > 0 and swing_sum > 0 else 1.0
+        # Maps with a census history by town: each town has its own growth, the swing only moves
+        # people inside it, and part of its new people settle where there are still few.
+        import population_areas
+        area_of, area_growth = population_areas.growth(self, current_year) if years_passed > 0 else (None, None)
+        area_people, area_lean, area_cells, no_houses = {}, {}, {}, None
+        grown, area_after, street_people = {}, {}, {}
+        if area_of is not None:
+            from special_locations import uninhabited_checker
+            limit = uninhabited_checker(self)
+            no_houses = {c for c, p in pop_items if p > 0 and limit is not None and limit(*c) is not None}
+            for cell, current_pop in pop_items:
+                area = area_of.get(cell)
+                if area is None or current_pop <= 0 or cell in deleted or cell in no_houses:
+                    continue
+                area_people[area] = area_people.get(area, 0.0) + current_pop
+                area_lean[area] = area_lean.get(area, 0.0) + current_pop * leans[cell]
+                area_cells[area] = area_cells.get(area, 0) + 1
+            decline = self.post_end_population_factor(current_year) / self.post_end_population_factor(current_year - 1)
         for (x, y), current_pop in pop_items:
             if (x, y) in deleted:
                 continue  # Never add population back to edit-mode-removed points
@@ -730,6 +755,8 @@ class Map:
                         point_borough = point_area_map.get((x, y), {}).get('borough', 'Unknown')
                         if point_borough in area_change['boroughs']:
                             area_multiplier *= (1.0 + area_change['change_percent'])
+                    elif 'bounds_list' in area_change and area_of is not None:
+                        pass   # (a historical growth period: the town's own census history has it)
                     elif 'bounds_list' in area_change:
                         # Several boxes (an area that is not a rectangle): inside any one counts once
                         if any(b['min_lat'] <= lat <= b['max_lat'] and b['min_lon'] <= lon <= b['max_lon']
@@ -742,10 +769,21 @@ class Map:
                             bounds['min_lon'] <= lon <= bounds['max_lon']):
                             area_multiplier *= (1.0 + area_change['change_percent'])
             
+            own_growth = growth_factor * lean / swing_mean
+            settled = 1.0
+            area = area_of.get((x, y)) if area_of is not None and (x, y) not in no_houses else None
+            if area is not None:
+                people = area_people[area]
+                own_growth = area_growth[area] * decline * lean * people / area_lean[area]
+                more = area_growth[area] * decline - 1.0
+                if more > 0:
+                    share = population_areas.SPREAD_SHARE
+                    even = people / area_cells[area] / current_pop
+                    settled = (1.0 + more * (1.0 - share + share * even)) / (1.0 + more)
             if years_passed <= 0:
                 location_growth = growth_factor * event_multiplier * area_multiplier
             else:
-                location_growth = growth_factor * lean / swing_mean * event_multiplier * area_multiplier
+                location_growth = own_growth * settled * event_multiplier * area_multiplier
 
             # Prevent pathological growth from blowing up simulation (and runtime)
             if not math.isfinite(location_growth) or location_growth < 0:
@@ -755,21 +793,34 @@ class Map:
             here = streets.get((x, y), 0)
             if pull or here:   # (people settle near stations and along streets, until a place fills up)
                 for_streets, for_stations = extra_growth(
-                    growth_factor * lean / swing_mean - 1.0, here, pull, pull_sums.get((x, y), 0.0))
+                    own_growth - 1.0, here, pull, pull_sums.get((x, y), 0.0))
                 if for_streets > 0:
-                    location_growth *= road_lift_step(road_lifts, (x, y), here, 1.0 + for_streets)
+                    lift = road_lift_step(road_lifts, (x, y), here, 1.0 + for_streets)
+                    if area is not None:   # (a town's history has its streets: they move people inside it only)
+                        street_people[area] = street_people.get(area, 0.0) + current_pop * location_growth * (lift - 1.0)
+                    location_growth *= lift
                 if pull:
                     location_growth *= station_lift_step(
                         station_lifts, (x, y), pull,
                         1.0 + for_stations + STATION_NEAR_GROWTH * near_pull.get((x, y), 0.0))
 
-            new_pop = int(current_pop * location_growth)
-            new_pop = max(min_pop, new_pop)
+            if area is not None:
+                grown[(x, y)] = current_pop * location_growth, area
+                area_after[area] = area_after.get(area, 0.0) + current_pop * own_growth * settled * event_multiplier * area_multiplier
+                continue
+            # (rounded up as often as its fraction says: else places with few people would never grow)
+            new_pop = max(min_pop, 1, int(current_pop * location_growth + rng.random()))
             if max_pop_int is not None:
                 new_pop = min(max_pop_int, new_pop)
             
             self.population[(x, y)] = new_pop
         
+        for cell, (people, area) in grown.items():
+            extra = street_people.get(area, 0.0)
+            people *= area_after[area] / (area_after[area] + extra) if area_after[area] > 0 else 1.0
+            new_pop = max(min_pop, 1, int(people + rng.random()))
+            self.population[cell] = min(max_pop_int, new_pop) if max_pop_int is not None else new_pop
+
         # Scale total population to match the map's historical targets (fluid interpolation)
         current_total = sum(self.population.values())
         if current_total > 0:
@@ -794,7 +845,7 @@ class Map:
                     if (x, y) in deleted:
                         continue  # Never scale deleted points
                     if self.population[(x, y)] > 0:
-                        new_val = max(min_pop, int(self.population[(x, y)] * scale_factor))
+                        new_val = max(min_pop, 1, int(self.population[(x, y)] * scale_factor + rng.random()))
                         if max_pop_int is not None:
                             new_val = min(max_pop_int, new_val)
                         self.population[(x, y)] = new_val
