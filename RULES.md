@@ -437,7 +437,7 @@ You can build several kinds of lines depending on the map preset. Each mode has 
 
 ### Giving money
 - An AI company that makes no money but has much **idle cash** (over **$120,000** in 1830 dollars, and **10** years of its losses) may have up to **4** lines on the way at once, as the wealth tax takes a share of idle money every year. AI companies hire enough construction workers to finish every section of a line in about **a year**, and buy its first vehicle once the last section is built; a line still being built does not stop them starting others
-- The lists in **Assets** (Lines, Workers, Rolling Stock) are made again only once you have not clicked for **5 seconds**, so they do not change under the mouse; their Refresh buttons work at once
+- The lists in **Assets** (Lines, Workers, Rolling Stock) are made again only once you have not clicked for **5 seconds**, so they do not change under the mouse; their Refresh buttons, hiring or firing workers and selling or taking apart a vehicle update them at once
 - An AI company buying a **boat** picks the one its ferry line should earn the most with: the riders expected at the boat's **speed** and with its seats, less its running, upkeep and a fifth of its price a year
 - An AI company buys no bus or boat while it has a spare one of that kind. It puts a spare one on a line that already runs vehicles only where the extra riders would pay for running it, its upkeep and an engineer, and sells those that have run on no line for a year, keeping one for each of its lines with no vehicle (at least one of each kind)
 - AI companies take their turns one after another, and a different one goes **first** each year, so each gets its share of first picks of the workers and vehicles for sale

@@ -925,7 +925,7 @@ def _tab_close_button_style() -> str:
     from qt_auxilliary import APP_LOGO_PATH
     normal, hover = ((APP_LOGO_PATH.parent / name).as_posix() for name in ("tab_close.png", "tab_close_hover.png"))
     return (
-        "QTabBar::close-button { outline: none; border: none; background: transparent; width: 16px; height: 16px; "
+        "QTabBar::close-button { outline: none; border: none; background: transparent; width: 11px; height: 11px; "
         f"image: url(\"{normal}\"); }} "
         f"QTabBar::close-button:hover {{ image: url(\"{hover}\"); }}"
     )
@@ -8954,7 +8954,7 @@ class MainWindow(QMainWindow):
                 f"Railcars returned: {len(railcars)}",
             )
             dlg.close()
-            self.DisplayRollingStockInfo(current_player)
+            self._refresh_assets_now('DisplayRollingStockInfo', current_player)
 
         disassemble_btn.clicked.connect(do_disassemble)
         close_btn.clicked.connect(dlg.close)
@@ -9044,7 +9044,7 @@ class MainWindow(QMainWindow):
                 dlg.close()
                 
                 self.DisplayMarketplaceInfo()
-                self.DisplayRollingStockInfo(current_player)
+                self._refresh_assets_now('DisplayRollingStockInfo', current_player)
                 self.update_status_bar()
             except Exception as e:
                 QMessageBox.warning(dlg, "Error", str(e))
@@ -9077,7 +9077,7 @@ class MainWindow(QMainWindow):
                     f"New balance: ${fmt_money(result['new_money'])}"
                 )
                 self.DisplayMarketplaceInfo()
-                self.DisplayRollingStockInfo(player)
+                self._refresh_assets_now('DisplayRollingStockInfo', player)
                 self.update_status_bar()
         except Exception as e:
             QMessageBox.warning(self, "Error", str(e))
@@ -9097,6 +9097,7 @@ class MainWindow(QMainWindow):
             self.add_message(f"{name} sold for ${fmt_money(result['sale_price'])}.")
         except Exception as e:
             QMessageBox.warning(self, "Error", str(e))
+        self._refresh_assets_now('DisplayRollingStockInfo', player)
         self.refresh_all_displays()
 
     def on_sell_locomotive_from_rolling_stock(self, locomotive, player):
@@ -9122,7 +9123,7 @@ class MainWindow(QMainWindow):
                     f"New balance: ${fmt_money(result['new_money'])}"
                 )
                 self.DisplayMarketplaceInfo()
-                self.DisplayRollingStockInfo(player)
+                self._refresh_assets_now('DisplayRollingStockInfo', player)
                 self.update_status_bar()
         except Exception as e:
             QMessageBox.warning(self, "Error", str(e))
@@ -9262,7 +9263,7 @@ class MainWindow(QMainWindow):
                     f"New balance: ${fmt_money(result['new_money'])}"
                 )
                 self.DisplayMarketplaceInfo()
-                self.DisplayRailcarsInfo(player)
+                self._refresh_assets_now('DisplayRailcarsInfo', player)
                 self.update_status_bar()
         except Exception as e:
             QMessageBox.warning(self, "Error", str(e))
@@ -9419,7 +9420,7 @@ class MainWindow(QMainWindow):
                 dlg.close()
                 
                 self.DisplayMarketplaceInfo()
-                self.DisplayRollingStockInfo(current_player)
+                self._refresh_assets_now('DisplayRollingStockInfo', current_player)
                 self.update_status_bar()
             except Exception as e:
                 QMessageBox.warning(dlg, "Error", str(e))
@@ -9806,17 +9807,17 @@ class MainWindow(QMainWindow):
             QMessageBox.warning(self, "Cannot Hire Workers", str(e))
             return
         # Auto-assign construction workers if they were rented
-        from worker import CONSTRUCTION_WORKER, ENGINEER, LAWYER, MAINTENANCE_WORKER
+        from worker import CONSTRUCTION_WORKER, LAWYER
         if worker_type.name == CONSTRUCTION_WORKER.name:
             self.operations.submit_move(current_player, 'auto_assign_workers')
         # Update every tab that shows these workers at once, before the modal dialog
         self.DisplayMarketplaceInfo()
-        self.DisplayWorkersControls(current_player)
+        # (all of Assets at once, though the player has just clicked)
+        for name in ('DisplayWorkersControls', 'DisplayRollingStockInfo', 'DisplayLinesControls'):
+            self._refresh_assets_now(name, current_player)
         refresh_users = {
             CONSTRUCTION_WORKER.name: lambda: self.refresh_construction_tab(),
-            ENGINEER.name: lambda: self.DisplayRollingStockInfo(current_player),
             LAWYER.name: lambda: self.DisplayLawInfo(current_player),
-            MAINTENANCE_WORKER.name: lambda: self.DisplayLinesControls(current_player),
         }.get(worker_type.name)
         if refresh_users:
             refresh_users()
@@ -9912,7 +9913,7 @@ class MainWindow(QMainWindow):
                         return
                     QMessageBox.information(dlg, "Workers Fired", result['message'])
                     dlg.close()
-                    self.DisplayWorkersControls(player)
+                    self._refresh_assets_now('DisplayWorkersControls', player)
                     self.DisplayMarketplaceInfo()
                     self.update_status_bar()
                 
@@ -9953,7 +9954,7 @@ class MainWindow(QMainWindow):
                         return
                     QMessageBox.information(dlg, "Workers Fired", result['message'])
                     dlg.close()
-                    self.DisplayWorkersControls(player)
+                    self._refresh_assets_now('DisplayWorkersControls', player)
                     self.DisplayMarketplaceInfo()
                     self.update_status_bar()
                 
@@ -9995,7 +9996,7 @@ class MainWindow(QMainWindow):
                     return
                 QMessageBox.information(dlg, "Workers Fired", result['message'])
                 dlg.close()
-                self.DisplayWorkersControls(player)
+                self._refresh_assets_now('DisplayWorkersControls', player)
                 self.DisplayMarketplaceInfo()
                 self.update_status_bar()
             
@@ -11671,6 +11672,7 @@ class MainWindow(QMainWindow):
                         msg += f"\nClosed stations: {', '.join(closed)}"
                     QMessageBox.information(self, "Line Sold", msg)
                     self._refresh_after_human_line_build()
+                    self._refresh_assets_now('DisplayLinesControls', current_player)
                 except Exception as e:
                     QMessageBox.warning(self, "Error", f"Failed to sell line: {str(e)}")
 
