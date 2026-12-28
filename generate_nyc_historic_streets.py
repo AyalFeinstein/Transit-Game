@@ -14,11 +14,9 @@ exist for the rules either. Geometry comes from OpenStreetMap (Overpass API; ans
 
 Only streets that still exist can be shown: demolished ones are not in OSM. The city map keeps side
 streets in the five boroughs only; elsewhere (New Jersey, Westchester, Nassau) main roads and
-highways. The metropolitan map has them all: those outside the boroughs come from
-ny_metro_outer_roads_osm.json.gz (generate_ny_metro_outer_roads_from_osm.py).
+highways. The metropolitan map has them all.
 """
 import collections
-import gzip
 import heapq
 import importlib
 import json
@@ -87,6 +85,13 @@ for _i, (_s, _n) in enumerate(zip(_METRO_LATS, _METRO_LATS[1:])):
             f'(way{_NAMED_PARK}{_tile};relation{_NAMED_PARK}{_tile};way["landuse"="cemetery"]["name"]{_tile};'
             f'relation["landuse"="cemetery"]["name"]{_tile};'
             f'relation["boundary"~"^(national_park|protected_area)$"]["name"]{_tile};);out geom;')
+# The side streets there, in smaller tiles (there are many more of them).
+_SIDE_LATS = (40.40, 40.62, 40.74, 40.85, 41.00, 41.15, 41.35, 41.60, 41.86)
+_SIDE_LONS = (-74.53, -74.25, -74.0, -73.70, -73.45, -73.15, -72.85, -72.40, -71.90)
+for _i, (_s, _n) in enumerate(zip(_SIDE_LATS, _SIDE_LATS[1:])):
+    for _j, (_w, _e) in enumerate(zip(_SIDE_LONS, _SIDE_LONS[1:])):
+        QUERIES[f'metro_side_streets_{_i}{_j}'] = (
+            f'way["highway"~"^(unclassified|residential|living_street)$"]({_s},{_w},{_n},{_e});out tags geom;')
 QUERIES['metro_airports'] = '(' + ''.join(
     f'{kind}["aeroway"~"^(aerodrome|runway|terminal)$"](around:3000,{at});'
     for at in ('41.0670,-73.7076', '40.7952,-73.1002', '41.2638,-72.8868') for kind in ('way', 'relation')) + ');out geom;'
@@ -96,13 +101,13 @@ _CITY_ROADS = [k for k in QUERIES if k.startswith('historic_') and k not in (
 MAPS = {
     'nyc_historic': {
         'area': (-74.45, 40.42, -73.62, 40.97),      # (west, south, east, north): a little more than the map's bounds
-        'roads': _CITY_ROADS, 'side_streets': None, 'parks': ['historic_park_areas'], 'places': ['historic_places'],
+        'roads': _CITY_ROADS, 'side_streets': False, 'parks': ['historic_park_areas'], 'places': ['historic_places'],
         'special_locations_from': 'map_presets_nyc', 'river_areas': False,
     },
     'ny_metro_historic': {
         'area': (-74.53, 40.40, -71.90, 41.86),
-        'roads': _CITY_ROADS + [k for k in QUERIES if k.startswith('metro_roads')],
-        'side_streets': 'ny_metro_outer_roads_osm.json.gz',
+        'roads': _CITY_ROADS + [k for k in QUERIES if k.startswith(('metro_roads', 'metro_side_streets'))],
+        'side_streets': True,
         'parks': ['historic_park_areas'] + [k for k in QUERIES if k.startswith('metro_parks')],
         'places': ['historic_places', 'metro_airports'],
         'special_locations_from': 'map_presets_ny_metro', 'river_areas': True,
@@ -326,8 +331,9 @@ def continuing_stretches(pieces: list, closed: list) -> list:
     driveways and car parks named after a street."""
     ends, corners = collections.Counter(), set()
     for p in pieces:
-        for i, c in enumerate(p.line.coords):
-            ends[p.name, c] += 1 if i in (0, len(p.line.coords) - 1) else 2
+        points = list(p.line.coords)
+        for i, c in enumerate(points):
+            ends[p.name, c] += 1 if i in (0, len(points) - 1) else 2
             corners.add(c)
     names = {p.name for p in pieces if p.name}
     at = collections.defaultdict(list)
@@ -359,20 +365,21 @@ def continuing_stretches(pieces: list, closed: list) -> list:
 
 def load_pieces(boroughs: dict) -> list:
     """Every street piece the map keeps, and a printed account of the ones it does not."""
-    ways, dropped = {}, collections.Counter()
-    for key in MAP['roads']:
-        for way in fetch(key):
-            ways[way['id']] = way
+    seen, dropped = set(), collections.Counter()
     pieces, closed = [], []
-    for way in ways.values():
-        tags, points = way['tags'], [
-            (round(p['lon'], 6), round(p['lat'], 6)) for p in way['geometry']]
-        if tags['highway'] == 'pedestrian':
-            if tags.get('area') == 'yes' or not tags.get('name') or _PLAZA.search(tags['name']):
-                dropped['pedestrian plazas and unnamed paths'] += 1
+    for key in MAP['roads']:
+        for way in fetch(key):                         # (one answer at a time: together they fill the memory)
+            if way['id'] in seen:
                 continue
-        if len(points) > 1:
-            (closed if tags['highway'] in CLOSED_KINDS else pieces).append(Piece(tags, LineString(points)))
+            seen.add(way['id'])
+            tags = way['tags']
+            if tags['highway'] == 'pedestrian':
+                if tags.get('area') == 'yes' or not tags.get('name') or _PLAZA.search(tags['name']):
+                    dropped['pedestrian plazas and unnamed paths'] += 1
+                    continue
+            points = [(round(p['lon'], 6), round(p['lat'], 6)) for p in way['geometry']]
+            if len(points) > 1:
+                (closed if tags['highway'] in CLOSED_KINDS else pieces).append(Piece(tags, LineString(points)))
     kept_closed = continuing_stretches(pieces, closed)
     print(f'{len(kept_closed)} stretches closed to cars today continue a street')
     pieces += kept_closed
@@ -381,13 +388,11 @@ def load_pieces(boroughs: dict) -> list:
         for i in np.flatnonzero(shapely.contains(shape, mids)):
             pieces[i].borough = borough
     if MAP['side_streets']:
-        kept = [p for p in pieces if p.borough or p.kind in RANKS or p.kind.endswith('_link')]
-        with gzip.open(os.path.join(_DIR, MAP['side_streets'])) as f:
-            for key, road in json.load(f).items():
-                if road['year'] == 1800:             # (its main roads are among the pieces already)
-                    name = key.split('~')[0].replace('_', ' ')
-                    kept.append(Piece({'highway': 'residential', 'name': name},
-                                      LineString([(round(x, 6), round(y, 6)) for y, x in road['route']])))
+        uses = collections.Counter(c for p in pieces for c in set(p.line.coords))
+        # (a nameless lane is kept only where it joins two streets)
+        kept = [p for p in pieces if p.borough or p.name or p.kind in RANKS or p.kind.endswith('_link')
+                or min(uses[p.line.coords[0]], uses[p.line.coords[-1]]) > 1]
+        simplify(kept)
         links = close_breaks(kept)
         print(f'{len(kept)} pieces kept; {len(links)} short breaks closed', flush=True)
         return kept + links
@@ -398,16 +403,85 @@ def load_pieces(boroughs: dict) -> list:
     for street in same_streets([p for p in pieces if p.name]):
         if any(main_road(p) for p in street):
             whole.update(id(p) for p in street)
-    kept = []
+    kept, others = [], []
     for p in pieces:
-        if not p.borough and not main_road(p) and not p.kind.endswith('_link') and id(p) not in whole:
-            dropped['side streets outside the five boroughs'] += 1
-        else:
-            kept.append(p)
-    print(f'{len(ways)} OSM ways, {len(kept)} kept; left out: {dict(dropped)}')
+        side_street = not p.borough and not main_road(p) and not p.kind.endswith('_link') and id(p) not in whole
+        (others if side_street else kept).append(p)
+    lead_on = leading_on(kept, others)
+    kept += lead_on
+    print(f'{len(lead_on)} side streets kept where a main road goes on as one')
+    dropped['side streets outside the five boroughs'] = len(others) - len(lead_on)
+    print(f'{len(seen)} OSM ways, {len(kept)} kept; left out: {dict(dropped)}')
     links = close_breaks(kept)
     print(f'{len(links)} short breaks closed')
     return kept + links
+
+
+LEAD_ON = 4.0 / 97            # degrees (about 4 km): how far a main road is followed under other names
+
+
+def leading_on(kept: list, others: list) -> list:
+    """The stretches of the streets in ``others`` along which a main road that stops goes on to
+    another of the ``kept`` streets, the shortest way."""
+    uses = collections.Counter(c for p in kept for c in set(p.line.coords))
+    at = collections.defaultdict(list)
+    for i, p in enumerate(others):
+        points = list(p.line.coords)
+        for k, (a, b) in enumerate(zip(points, points[1:])):
+            at[a].append((i, k, b))
+            at[b].append((i, k, a))
+    used = collections.defaultdict(set)
+    for p in kept:
+        for end in (p.line.coords[0], p.line.coords[-1]):
+            if uses[end] > 1 or end not in at or p.kind.endswith('_link'):
+                continue
+            best, heap, came, seen = {end: 0.0}, [(0.0, end)], {}, set()
+            while heap:
+                cost, c = heapq.heappop(heap)
+                if c in seen:
+                    continue
+                seen.add(c)
+                if c != end and uses[c]:
+                    while c != end:
+                        c, i, k = came[c]
+                        used[i].add(k)
+                    break
+                for i, k, d in at[c]:
+                    total = cost + math.dist(c, d)
+                    if total <= LEAD_ON and total < best.get(d, math.inf):
+                        best[d], came[d] = total, (c, i, k)
+                        heapq.heappush(heap, (total, d))
+    result = []
+    for i, stretches in used.items():
+        p, points = others[i], list(others[i].line.coords)
+        for k in sorted(stretches):
+            if k - 1 in stretches:
+                continue
+            last = k
+            while last + 1 in stretches:
+                last += 1
+            q = Piece({'highway': p.kind, 'name': p.name, 'ref': p.ref}, LineString(points[k:last + 2]))
+            q.borough = p.borough
+            result.append(q)
+    return result
+
+
+SIMPLER = 3 / 100000           # degrees (about 3 m): how far a simplified road may stray
+
+
+def simplify(pieces: list) -> None:
+    """Fewer points for the roads outside the boroughs. The corners where streets meet all stay."""
+    uses = collections.Counter(c for p in pieces for c in p.line.coords)
+    for p in pieces:
+        points = list(p.line.coords)
+        if p.borough or len(points) < 3:
+            continue
+        corners = [0] + [k for k in range(1, len(points) - 1) if uses[points[k]] > 1] + [len(points) - 1]
+        line = points[:1]
+        for a, b in zip(corners, corners[1:]):
+            line += LineString(points[a:b + 1]).simplify(SIMPLER).coords[1:] if b - a > 1 else points[b:b + 1]
+        p.line = LineString(line)
+        p.mid = p.line.interpolate(0.5, normalized=True)
 
 
 def cut_to_map(pieces: list) -> list:
@@ -430,8 +504,9 @@ def close_breaks(pieces: list) -> list:
     barriers and corners of plazas. Short breaks only, but any up to MAX_GAP on the oldest roads."""
     ends_at = collections.Counter()
     for p in pieces:
-        for i, c in enumerate(p.line.coords):
-            ends_at[p.name, c] += 1 if i in (0, len(p.line.coords) - 1) else 2
+        points = list(p.line.coords)
+        for i, c in enumerate(points):
+            ends_at[p.name, c] += 1 if i in (0, len(points) - 1) else 2
     metres = np.array([84200.0, 111000.0])
     stops, by_name = collections.defaultdict(list), collections.defaultdict(list)
     for p in pieces:
@@ -444,11 +519,16 @@ def close_breaks(pieces: list) -> list:
                 stops[p.name].append((p, end, np.subtract(end, inner) * metres))
     found = []
     for name, ends in stops.items():
+        cells = collections.defaultdict(list)          # (only ends near each other are compared)
+        for i, (_p, a, _u) in enumerate(ends):
+            cells[int(a[0] // (2 * MAX_GAP)), int(a[1] // (2 * MAX_GAP))].append(i)
         for i, (p, a, u) in enumerate(ends):
             known = dates.STREET_YEARS.get(p.borough, {}).get(name)
             old = known and (known if isinstance(known, int) else min(y for _s, y in known)) <= OLD_ROAD
             limit = MAX_GAP * 100000 if old else MAX_BREAK_M
-            for j, (_q, b, w) in enumerate(ends[:i]):
+            x, y = int(a[0] // (2 * MAX_GAP)), int(a[1] // (2 * MAX_GAP))
+            for j in sorted(j for dx in (-1, 0, 1) for dy in (-1, 0, 1) for j in cells.get((x + dx, y + dy), ()) if j < i):
+                _q, b, w = ends[j]
                 v = np.subtract(b, a) * metres
                 d = math.hypot(*v)
                 if not 0 < d <= limit:
@@ -514,6 +594,7 @@ def date_pieces(pieces: list, manhattan) -> None:
     date_ramps(pieces)
     pieces[:] = open_connected(pieces)
     pieces[:] = carry_ends_on(pieces)
+    pieces[:] = no_loose_ends(pieces)
 
 
 _OUTER_ROADS = [(re.compile(pattern), year) for pattern, year in dates.OUTER_ROADS]
@@ -924,20 +1005,151 @@ def carry_ends_on(pieces: list) -> list:
                                 came[d] = c, j, stretch
                                 heapq.heappush(heap, (total, d))
     print(f'{carried} ends of bridges and main streets carried on to the next street', flush=True)
+    return split_by_year(pieces, {
+        i: [opens(i, k) for k in range(len(coords[i]) - 1)] for i in changes if changes[i]}) + links
+
+
+def split_by_year(pieces: list, years_of: dict) -> list:
+    """The pieces, those in ``years_of`` {place in the list: year of each stretch between two points}
+    cut where the year changes."""
     result = []
     for i, p in enumerate(pieces):
-        if i not in changes or not changes[i]:
+        years = years_of.get(i)
+        if years is None:
             result.append(p)
             continue
-        years = [opens(i, k) for k in range(len(coords[i]) - 1)]
-        start = 0
+        points, start = list(p.line.coords), 0
         for s in range(1, len(years) + 1):
             if s == len(years) or years[s] != years[start]:
-                q = Piece({'highway': p.kind, 'name': p.name, 'ref': p.ref}, LineString(coords[i][start:s + 1]))
+                q = Piece({'highway': p.kind, 'name': p.name, 'ref': p.ref}, LineString(points[start:s + 1]))
                 q.borough, q.year, q.rank, q.highway = p.borough, years[start], p.rank, p.highway
                 result.append(q)
                 start = s
-    return result + links
+    return result
+
+
+KM = 1.0 / 97                 # degrees
+# How far a street that would stop in mid-air is carried on to the next one, and how long a loose
+# tail waits instead for the street it leads to: (in Manhattan, elsewhere), side streets then main roads.
+CARRY_LOOSE = ((0.25 * KM, 0.6 * KM), (0.6 * KM, 6.0 * KM))
+LOOSE_TAIL = ((0.6 * KM, 1.5 * KM), (0.6 * KM, 2.0 * KM))
+DOUBLES_BACK = -0.35          # (cosine: a way on that leads back past the end is none)
+CUL_DE_SAC = 0.6 * KM         # side streets outside the boroughs that end nowhere, up to this long, are of
+CUL_DE_SAC_YEAR = 1946        # the suburbs built after the war
+
+
+def no_loose_ends(pieces: list) -> list:
+    """No street stops in mid-air where today's goes on. Year by year, at each end of the open streets
+    from which today's streets lead on: the shortest way along them to another open street opens too,
+    or, when that is far, the loose tail back to the last corner waits for the street it leads to.
+    (Highways open in stages of their own. Today's dead ends stay, but the suburbs' come late.)"""
+    coords = [list(p.line.coords) for p in pieces]
+    years = [[p.year] * (len(c) - 1) for p, c in zip(pieces, coords)]
+    fixed = [p.highway or p.kind.startswith(('motorway', 'trunk_link')) or p.name in dates.CROSSING_YEARS for p in pieces]
+    at = collections.defaultdict(list)                 # point -> [(piece, stretch, point at its other end)]
+    for i, points in enumerate(coords):
+        for k, (a, b) in enumerate(zip(points, points[1:])):
+            if a != b:
+                at[a].append((i, k, b))
+                at[b].append((i, k, a))
+    tree = shapely.STRtree([p.line for p in pieces])
+
+    def open_at(c, year):
+        return [step for step in at[c] if years[step[0]][step[1]] <= year]
+
+    def beside_open(c, year, own):
+        """Another street open by then passes here (its corner is not the same point)."""
+        here = Point(c)
+        for j in tree.query(here, predicate='dwithin', distance=JOIN):
+            if j != own and pieces[j].name != pieces[own].name and any(
+                    y <= year and LineString((a, b)).distance(here) <= JOIN
+                    for y, a, b in zip(years[j], coords[j], coords[j][1:])):
+                return True
+        return False
+
+    def way_on(end, year, limit, own):
+        """Shortest way from a loose end to a street other than the one it is the end of, ``own``
+        (the points of its loose tail and the corner that begins at): not round the block to itself."""
+        name = pieces[open_at(end, year)[0][0]].name
+        back = next((c for c in own if math.dist(c, end) > 0.3 * KM), own[-1])
+        ahead = np.subtract(end, back) * (0.7585, 1.0)
+
+        def doubles_back(c):
+            v = np.subtract(c, end) * (0.7585, 1.0)
+            return ahead @ v < DOUBLES_BACK * math.hypot(*ahead) * math.hypot(*v)
+        best, heap, came, seen = {end: 0.0}, [(0.0, end)], {}, set()
+        while heap:
+            cost, c = heapq.heappop(heap)
+            if c in seen:
+                continue
+            seen.add(c)
+            here = open_at(c, year) if c != end else ()
+            if here and (c in own or doubles_back(c) or all(pieces[i].name == name for i, _k, _d in here)):
+                continue
+            if here:
+                way = []
+                while c != end:
+                    c, i, k = came[c]
+                    way.append((i, k))
+                return way
+            for i, k, d in at[c]:
+                if years[i][k] > year and not fixed[i]:
+                    total = cost + math.dist(c, d)
+                    if total <= limit and total < best.get(d, math.inf):
+                        best[d], came[d] = total, (c, i, k)
+                        heapq.heappush(heap, (total, d))
+        return None
+
+    def tail(end, year, limit):
+        """A loose end's (stretches back to the last corner, year that another street meets it, points
+        on it); no stretches when they are longer than ``limit``."""
+        stretches, c, length, meets, before, points = [], end, 0.0, math.inf, None, [end]
+        while True:
+            ways = [step for step in open_at(c, year) if step[:2] != before]
+            if c != end and len(ways) != 1:
+                return stretches, meets, points
+            meets = min([meets] + [years[i][k] for i, k, _d in at[c] if years[i][k] > year])
+            i, k, d = ways[0]
+            length += math.dist(c, d)
+            if length > limit or fixed[i] or d in points:
+                return [], meets, points
+            stretches.append((i, k))
+            points.append(d)
+            before, c = (i, k), d
+
+    for c, steps in at.items():
+        p = pieces[steps[0][0]]
+        if len(steps) == 1 and not p.borough and not p.rank and not beside_open(c, math.inf, steps[0][0]):
+            for i, k in tail(c, math.inf, CUL_DE_SAC)[0]:
+                if not pieces[i].borough and not pieces[i].rank:
+                    years[i][k] = max(years[i][k], CUL_DE_SAC_YEAR)
+    ends = [(min(years[i][k] for i, k, _d in steps), c) for c, steps in at.items() if len(steps) > 1]
+    heapq.heapify(ends)
+    carried = waited = left = 0
+    while ends:
+        year, c = heapq.heappop(ends)
+        here = open_at(c, year)
+        if len(here) != 1 or fixed[here[0][0]] or beside_open(c, year, here[0][0]):
+            continue
+        p = pieces[here[0][0]]
+        main, outside = min(p.rank, 1), p.borough != 'Manhattan'
+        stretches, meets, own = tail(c, year, LOOSE_TAIL[main][outside])
+        way = way_on(c, year, CARRY_LOOSE[main][outside], own)
+        if way:
+            for i, k in way:
+                years[i][k] = year
+            carried += 1
+            continue
+        if not stretches or meets == math.inf:
+            left += 1
+            continue
+        for i, k in stretches:
+            years[i][k] = meets
+            for d in coords[i][k:k + 2]:
+                heapq.heappush(ends, (meets, d))
+        waited += 1
+    print(f'{carried} loose ends carried on to the next street, {waited} loose tails wait for theirs, {left} left', flush=True)
+    return split_by_year(pieces, {i: y for i, y in enumerate(years) if any(v != pieces[i].year for v in y)})
 
 
 def bridge_gaps(borough: str, name: str, lines: list) -> list:
@@ -985,7 +1197,8 @@ def build_streets(pieces: list) -> list:
         rank = ranks[borough, name, year]
         merged = linemerge(lines) if len(lines) > 1 else lines[0]
         for line in getattr(merged, 'geoms', [merged]):
-            streets.append((name, rank, year, line))
+            if line.length:                      # (a tiny loop may have been simplified to a point)
+                streets.append((name, rank, year, line))
     streets.sort(key=lambda s: (s[1], s[2], s[0]))
     return streets
 
