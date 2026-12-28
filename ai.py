@@ -11691,7 +11691,8 @@ def _try_build_osm_line_from_population_pairs(
                 min_pop_for_build, used_sections, my_section, player,
                 osm_street_cost=True, relaxed=relaxed or first_game_year,
                 section_spread=False, max_dist=max_len * 0.9,   # (streets are longer than the straight line)
-                across_water=_ai_turn_allows_ferry_lines(ops, player),
+                # (no bus or street rail line crosses open water: a company's ferries have their own search)
+                across_water=build_mode is None and _ai_turn_allows_ferry_lines(ops, player),
             )
         pairs.sort(key=lambda pair: -pair[0])
         if not pairs:
