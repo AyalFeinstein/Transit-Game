@@ -1183,15 +1183,30 @@ def _ai_lines_on_the_way(ops, player) -> int:
                 if b.get('player') is player and b.get('type') == 'line'})
 
 
+def _ai_idle_cash_lines(ops, player) -> int:
+    """Lines a company that makes no money may have on the way because of its idle cash (0: no more than
+    others): AI_IDLE_CASH_LINES_AT_ONCE with over AI_IDLE_CASH in hand that covers AI_IDLE_CASH_LOSS_YEARS
+    years of last year's loss. The wealth tax takes a share of money that lies idle every year."""
+    from game_presets import AI_IDLE_CASH, AI_IDLE_CASH_LINES_AT_ONCE, AI_IDLE_CASH_LOSS_YEARS
+    loss = max(0.0, -float(getattr(player, 'last_year_net', 0) or 0))
+    money = float(ops.get_player_money(player))
+    if (money < float(ops.inflate_economic_value(AI_IDLE_CASH, max_factor=10.0))
+            or money < loss * AI_IDLE_CASH_LOSS_YEARS):
+        return 0
+    return int(AI_IDLE_CASH_LINES_AT_ONCE)
+
+
 def _ai_loss_is_small(ops, player) -> bool:
     """True for a company past its first years whose cash covers AI_SMALL_LOSS_YEARS years of last
-    year's loss: usually its idle cash is what costs it (wealth tax), and investing it is the cure."""
+    year's loss, or that has much idle cash (_ai_idle_cash_lines): usually its idle cash is what costs it (wealth tax), and investing it is the cure."""
     from game_presets import AI_CASH_EXPANSION_RESERVE, AI_SMALL_LOSS_YEARS
     loss = -float(getattr(player, 'last_year_net', 0) or 0)
     money = float(ops.get_player_money(player))
-    return (not _ai_early_years(ops, player)
-            and money > float(ops.inflate_economic_value(AI_CASH_EXPANSION_RESERVE, max_factor=10.0))
-            and money >= loss * AI_SMALL_LOSS_YEARS)
+    if _ai_early_years(ops, player):
+        return False
+    return _ai_idle_cash_lines(ops, player) > 0 or (
+        money > float(ops.inflate_economic_value(AI_CASH_EXPANSION_RESERVE, max_factor=10.0))
+        and money >= loss * AI_SMALL_LOSS_YEARS)
 
 
 # Money the company may borrow for the line it is searching for (_ai_line_on_credit), 0 otherwise,
@@ -1812,7 +1827,7 @@ def _ai_serve_every_line(ops, player) -> list:
     served = []
     for name in list(player.get_line_names() or []):
         line = lines.get(name)
-        if line is None or getattr(line, 'vehicles', None):
+        if line is None or getattr(line, 'vehicles', None) or ops.get_game().line_still_being_built(name):
             continue
         if _line_complete_station_count(line) < 2 or not ops.line_is_ready_to_earn(line, player):
             continue
@@ -6323,12 +6338,13 @@ def _ai_rehire_after_war(ops, player) -> list:
 
 
 def _ai_idle_finished_lines(ops, player) -> list:
-    """The company's finished lines (ready to earn, two built stations) that run no vehicle."""
+    """The company's finished lines (ready to earn, two built stations) that run no vehicle. A line
+    with sections still being built is not finished: it takes no vehicles yet (_ai_assign_move)."""
     lines = ops.get_map().get_lines_by_name() or {}
     idle = []
     for name in player.get_line_names() or []:
         line = lines.get(name)
-        if line is None or getattr(line, 'vehicles', None):
+        if line is None or getattr(line, 'vehicles', None) or ops.get_game().line_still_being_built(name):
             continue
         if (_line_complete_station_count(line) >= 2 and ops.line_is_ready_to_earn(line, player)
                 and not ops.line_trains_in_workshop(line)):
@@ -6748,6 +6764,8 @@ def ai_enact_schedules_on_ready_lines(ops, player, line_names: list = None) -> l
         if getattr(line, 'vehicles', None) and not _ai_line_has_no_schedule(line, ops):
             continue
         if not getattr(line, 'vehicles', None):
+            if ops.get_game().line_still_being_built(ln):
+                continue  # (no vehicle goes on it until its last section is built)
             if getattr(line, '_ai_vehicle_try_year', None) == current_year:
                 continue  # (tried this year: buying again would not help)
             line._ai_vehicle_try_year = current_year
@@ -12304,7 +12322,8 @@ def _try_build_line(ops, player, *args, **kwargs) -> Optional[dict]:
         from game_presets import AI_EARLY_LINES_AT_ONCE
         early = _ai_early_years(ops, player) and _ai_cash_expansion_lines(ops, player) > 0
         rich = _ai_loss_is_small(ops, player)   # (it loses money because its cash lies idle)
-        if _ai_lines_on_the_way(ops, player) >= (AI_EARLY_LINES_AT_ONCE if early or rich else 1):
+        at_once = max(AI_EARLY_LINES_AT_ONCE if early or rich else 1, _ai_idle_cash_lines(ops, player))
+        if _ai_lines_on_the_way(ops, player) >= at_once:
             return None
         if _ai_early_years(ops, player) and not early and player.get_line_names() and not _AI_BUILD_CREDIT:
             return None   # (what is left must carry the lines it has until they earn)
@@ -13905,16 +13924,19 @@ def _try_rent_workers(ops, player, current_year: int, spendable: int) -> Optiona
         if b.get('player') == player and b.get('type') in ('line', 'line_extension', 'line_repair', 'line_upgrade')
     ]
     construction_have = player.get_construction_worker_count()
-    # Enough of them to finish the lines in about AI_LINE_BUILD_YEARS: a worker does a unit of work
-    # a year, so more workers for fewer years cost little more, and the line earns sooner.
-    from game_presets import AI_LINE_BUILD_YEARS
-    work = sum(max(1.0, float(b.get('work_remaining') or 0)) for b in my_line_builds)
-    max_usable_construction = max(len(my_line_builds), int(math.ceil(work / AI_LINE_BUILD_YEARS)))
+    # Enough of them to finish every section of the lines in AI_LINE_BUILD_YEARS: a worker does a unit
+    # of work a year, so more workers for fewer years cost little more, and the line earns sooner (it
+    # takes no trains, and pays upkeep for what is built, until its last section is done).
+    from game_presets import AI_LINE_BUILD_CREW_MAX, AI_LINE_BUILD_YEARS
+    max_usable_construction = sum(
+        max(1, int(math.ceil(float(b.get('work_remaining') or 0) / AI_LINE_BUILD_YEARS - 1e-6))) for b in my_line_builds)
     need_construction = min(max(0, max_usable_construction - construction_have),
                             int(ops.marketplace_get_worker_supply(CONSTRUCTION_WORKER.name) or 0))
 
     if need_construction > 0:
-        qty = min(need_construction, 10)  # Cap at 10 per turn
+        qty = min(need_construction, AI_LINE_BUILD_CREW_MAX)
+        while qty > 1 and ops.calculate_worker_rental_cost(CONSTRUCTION_WORKER, qty, current_year) > spendable:
+            qty -= 1
         cost = ops.calculate_worker_rental_cost(CONSTRUCTION_WORKER, qty, current_year)
         if cost <= spendable:
             try:
