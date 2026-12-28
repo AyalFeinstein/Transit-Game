@@ -344,12 +344,33 @@ Water-only vehicles that cannot traverse land. Used for ferry lines.
 - Quality: 1.0
 - Basic early ferry
 
+### Horse Team Boat (1814)
+- Fuel: Food
+- Top Speed: 5 mph, Average: 4 mph
+- Capacity: 50 passengers
+- Quality: 0.8
+- Horses on a treadmill turn the paddle wheel; small and cheap
+
 ### Walking-Beam Sidewheel Ferry (1830)
 - Fuel: Coal
 - Top Speed: 12 mph, Average: 8 mph
 - Capacity: 200 passengers
 - Quality: 1.5
 - Steam-powered ferry
+
+### Westfield-class Sidewheel Ferry (1862)
+- Fuel: Coal
+- Top Speed: 13 mph, Average: 9 mph
+- Capacity: 280 passengers
+- Quality: 1.7
+- Civil War-era Staten Island sidewheeler
+
+### Bergen Double-Ended Screw Ferry (1888)
+- Fuel: Coal
+- Top Speed: 15 mph, Average: 11 mph
+- Capacity: 300 passengers
+- Quality: 2.0
+- Hoboken ferry with propellers instead of paddle wheels
 
 ### Steel Electric-class Ferry (1900)
 - Fuel: Oil
@@ -358,12 +379,117 @@ Water-only vehicles that cannot traverse land. Used for ferry lines.
 - Quality: 2.5
 - Diesel/electric powered
 
+### Borough-class Ferry (1905)
+- Fuel: Coal
+- Top Speed: 18 mph, Average: 13 mph
+- Capacity: 550 passengers
+- Quality: 2.4
+- The first ferries of the city-run Staten Island service
+
+### Kalakala Streamlined Ferry (1935)
+- Fuel: Oil
+- Top Speed: 21 mph, Average: 16 mph
+- Capacity: 500 passengers
+- Quality: 3.2
+- Art Deco streamliner from Puget Sound
+
+### Mary Murray-class Ferry (1937)
+- Fuel: Oil
+- Top Speed: 18 mph, Average: 14 mph
+- Capacity: 650 passengers
+- Quality: 2.9
+- Large steam ferry
+
+### Merrell-class Ferry (1951)
+- Fuel: Oil
+- Top Speed: 19 mph, Average: 15 mph
+- Capacity: 700 passengers
+- Quality: 3.1
+- Large postwar steam ferry
+
+### Supramar PT.50 Hydrofoil (1958)
+- Fuel: Oil
+- Top Speed: 40 mph, Average: 28 mph
+- Capacity: 130 passengers
+- Quality: 4.0
+- Small and fast: rides above the water on foils
+
+### Kennedy-class Ferry (1965)
+- Fuel: Oil
+- Top Speed: 20 mph, Average: 16 mph
+- Capacity: 900 passengers
+- Quality: 3.6
+- High-capacity harbor ferry
+
+### SR.N4 Hovercraft (1968)
+- Fuel: Oil
+- Top Speed: 75 mph, Average: 38 mph
+- Capacity: 254 passengers
+- Quality: 3.8
+- The fastest vessel, and the dearest to run
+
+### Boeing 929 Jetfoil (1974)
+- Fuel: Oil
+- Top Speed: 52 mph, Average: 34 mph
+- Capacity: 250 passengers
+- Quality: 4.8
+- Fast water-jet hydrofoil
+
 ### Incat Wave-Piercing Catamaran (1980)
 - Fuel: Oil
 - Top Speed: 35 mph, Average: 25 mph
 - Capacity: 300 passengers
 - Quality: 4.0
 - Fast modern ferry
+
+### Barberi-class Ferry (1981)
+- Fuel: Oil
+- Top Speed: 20 mph, Average: 16 mph
+- Capacity: 1,200 passengers
+- Quality: 4.0
+- The most seats of any ferry
+
+### Seastreak Commuter Catamaran (2001)
+- Fuel: Oil
+- Top Speed: 44 mph, Average: 29 mph
+- Capacity: 400 passengers
+- Quality: 5.5
+- Fast commuter catamaran
+
+### Molinari-class Ferry (2005)
+- Fuel: Oil
+- Top Speed: 20 mph, Average: 17 mph
+- Capacity: 1,100 passengers
+- Quality: 5.0
+- High-capacity diesel-electric ferry
+
+### MF Ampere Electric Ferry (2015)
+- Fuel: Electricity
+- Top Speed: 12 mph, Average: 10 mph
+- Capacity: 360 passengers
+- Quality: 5.5
+- Slow, quiet battery-electric ferry
+
+### NYC Ferry River-class (2017)
+- Fuel: Oil
+- Top Speed: 29 mph, Average: 20 mph
+- Capacity: 150 passengers
+- Quality: 5.5
+- Small, cheap commuter boat
+
+### Ollis-class Ferry (2022)
+- Fuel: Oil
+- Top Speed: 21 mph, Average: 17 mph
+- Capacity: 1,150 passengers
+- Quality: 5.8
+- Modern high-capacity ferry
+
+### MS Medstraum Electric Catamaran (2022)
+- Fuel: Electricity
+- Top Speed: 26 mph, Average: 21 mph
+- Capacity: 147 passengers
+- Quality: 6.0
+- Fast battery-electric catamaran
 
 ## Vehicle Selection Guide
 
