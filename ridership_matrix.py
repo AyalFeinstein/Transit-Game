@@ -35,6 +35,7 @@ old calculation sampled at random.
 from __future__ import annotations
 
 import math
+import os
 
 import numpy as np
 
@@ -96,7 +97,23 @@ def _setup_cars(router, game, year: int, points) -> None:
 
 # Matrix cells handled at once: rows are taken in blocks of about this many cells (memory: a few
 # arrays of that size).
-BLOCK_CELLS = 4_000_000
+BLOCK_CELLS = 300_000
+# Blocks worked out side by side (numpy leaves the other processor cores free to work meanwhile).
+# Their results are added up in the same order as one by one, so the riders are the same.
+WORKERS = max(1, min(4, (os.cpu_count() or 1) - 1))
+
+
+# From this many pairs on, the shares of different service are worked out side by side.
+SIDE_BY_SIDE_PAIRS = 100_000
+
+
+def _side_by_side(work, tasks: list):
+    """``work(*task)`` of every task, in their order."""
+    if WORKERS < 2 or len(tasks) < 2:
+        return (work(*task) for task in tasks)
+    from concurrent.futures import ThreadPoolExecutor
+    with ThreadPoolExecutor(min(WORKERS, len(tasks)), thread_name_prefix='riders') as pool:
+        return list(pool.map(lambda task: work(*task), tasks))
 # Route choices of a round are kept in memory up to this many matrix cells; above it they are
 # recomputed when needed (slower, but the memory stays bounded on very large networks).
 MAX_STORED_CELLS = 60_000_000
@@ -200,7 +217,7 @@ def _cell_spots(scale=None) -> np.ndarray:
 
 
 class _LineData:
-    __slots__ = ('line', 'name', 'idx', 'walk', 'board', 'alight', 'fare_score', 'used_stops', 'tph')
+    __slots__ = ('line', 'name', 'idx', 'walk', 'board', 'alight', 'fare_score', 'used_stops', 'tph', 'stops', 'ride')
 
 
 def _station_times(ops, line, stations) -> np.ndarray:
@@ -416,7 +433,7 @@ def _prepare_lines(ops, coords: np.ndarray, exclude_names=(), region=None, spot_
         data.alight = alight.astype(np.float32)
         data.fare_score = float(line.fare if hasattr(line, 'fare') else 10) * _COST_FACTOR
         data.used_stops = np.flatnonzero(np.isfinite(board).any(axis=(0, 1)) & np.isfinite(walk).any(axis=(0, 1))).tolist()
-        data.tph = tph
+        data.tph, data.stops, data.ride = tph, xy, ride
         number = len(lines)
         lines.append(data)
         seen = set()
@@ -473,17 +490,31 @@ def _split_shares(options: np.ndarray) -> np.ndarray:
     """Quadratic share rule over the options (first axis): weight (1 - gap / range)^2, gap = how
     much worse an option's score is than the best one's (as a share of it)."""
     from game_presets import RIDERSHIP_ROUTE_SPLIT_RANGE
-    best = options.min(axis=0)
     split = float(RIDERSHIP_ROUTE_SPLIT_RANGE)
+    if split > 0:
+        return _split_shares_in_place(options.copy(), split)
+    best = options.min(axis=0)
     with np.errstate(invalid='ignore', divide='ignore'):
-        if split > 0:
-            gap = (options - best[None]) / np.maximum(best[None], np.float32(1e-6))
-            weight = np.clip(1.0 - gap / np.float32(split), 0.0, 1.0) ** 2
-        else:  # the best option only (ties shared)
-            weight = (options <= best[None]).astype(np.float32)
+        weight = (options <= best[None]).astype(np.float32)      # the best option only (ties shared)
         weight[~np.isfinite(options)] = 0.0
         total = weight.sum(axis=0)
         return np.where(total[None] > 0, weight / np.maximum(total[None], np.float32(1e-12)), 0.0)
+
+
+def _split_shares_in_place(options: np.ndarray, split: float) -> np.ndarray:
+    """_split_shares with a ``split`` range above 0, written over the options."""
+    best = options.min(axis=0)
+    with np.errstate(invalid='ignore', divide='ignore'):
+        options -= best
+        options /= np.maximum(best, np.float32(1e-6), out=best)
+        options /= np.float32(split)
+        np.subtract(np.float32(1.0), options, out=options)
+        np.fmax(options, np.float32(0.0), out=options)           # (no way at all: nothing)
+        np.minimum(options, np.float32(1.0), out=options)
+        options *= options
+        total = options.sum(axis=0)
+        options /= np.maximum(total, np.float32(1e-12), out=total)
+    return options
 
 
 # Each pair of cells is routed between nine pairs of spots (every origin spot once, each with a
@@ -659,6 +690,15 @@ class _Router:
         unrouted = np.flatnonzero(~routed_mask)
         base_options = np.concatenate([np.stack([o.reshape(-1)[routed] for o in others]), flat_s[:, routed]], axis=0)
         routes_of = flat_r[:, routed]
+        # (pairs with as many routes to choose from together: most have one)
+        many = np.count_nonzero(routes_of >= 0, axis=0)
+        groups = [(count, np.flatnonzero(many == count)) for count in range(1, K + 1)]
+        groups = [(count, at, base_options[:extra + count].take(at, axis=1), routes_of[:count].take(at, axis=1))
+                  for count, at in groups if at.size]
+        routes_used = np.unique(
+            np.concatenate([np.flatnonzero(np.bincount(routes.reshape(-1))) for _c, _a, _f, routes in groups]
+                           or [np.zeros(0, dtype=np.int64)]))
+        del base_options
         out = {}
         taxi_out = {}
         has_taxi = taxi_idx is not None
@@ -676,24 +716,40 @@ class _Router:
             return np.bincount(pairs // self.n, weights=shares.astype(np.float64) * self.dest_weight[pairs % self.n],
                                minlength=rows)
 
+        worked_out = {}      # the waits of the routes used -> the period they were first worked out for
         for period in periods:
             waits = self.route_waits(period)
+            cars_too = track_cars and period == CAPACITY_PERIOD
+            same = worked_out.setdefault(waits[:, routes_used].tobytes(), period)
+            if same != period and not cars_too:      # (the same service as in another period)
+                out[period] = out[same]
+                if with_taxi:
+                    taxi_out[period] = taxi_out[same]
+                continue
             acc = np.zeros(routes_of.shape, dtype=np.float32)
             moved = np.zeros(routes_of.shape, dtype=np.float32) if with_taxi else None
             taxi = np.zeros(routes_of.shape[1:], dtype=np.float32) if with_taxi else None
-            car_acc = np.zeros(rows, dtype=np.float64) if (track_cars and period == CAPACITY_PERIOD) else None
+            car_acc = np.zeros(rows, dtype=np.float64) if cars_too else None
+            driving = np.zeros(routes_of.shape[1:], dtype=np.float32) if cars_too else None
             for sample in range(waits.shape[0]):
-                options = base_options.copy()
-                options[extra:] += time_weight * waits[sample][routes_of]
-                split_ = _split_shares(options)
-                acc += split_[extra:].astype(np.float32)
+                wait = time_weight * waits[sample]
+                for count, at, fixed, routes in groups:
+                    options = fixed.copy()
+                    options[extra:] += wait.take(routes)
+                    split_ = (_split_shares_in_place(options, split_range) if split_range > 0
+                              else _split_shares(options).astype(np.float32))
+                    ride = split_[extra:]
+                    acc[:count, at] += ride
+                    if cars_too:
+                        driving[at] = split_[car_idx]
+                    if with_taxi and has_taxi:
+                        t = split_[taxi_idx]
+                        taxi[at] += t
+                        with np.errstate(divide='ignore', invalid='ignore'):
+                            ride *= np.where(t < 0.999, t / (1.0 - t), np.float32(0.0))
+                        moved[:count, at] += ride
                 if car_acc is not None:
-                    car_acc += car_shares(routed, split_[car_idx])
-                if with_taxi and has_taxi:
-                    t = split_[taxi_idx].astype(np.float32)
-                    taxi += t
-                    with np.errstate(divide='ignore', invalid='ignore'):
-                        moved += split_[extra:].astype(np.float32) * np.where(t < 0.999, t / (1.0 - t), 0.0)[None]
+                    car_acc += car_shares(routed, driving)
             n_samples = np.float32(waits.shape[0])
             if car_acc is not None:
                 car_acc /= float(waits.shape[0])
@@ -872,44 +928,77 @@ def calculate(ops, current_year: int, population: dict, served: list, fast: bool
         homes = pops / total_population * spot_weight
         taxi_trips = {p: 0.0 for p in periods}
         all_trips = {p: 0.0 for p in periods}
-        for k, (a, b) in enumerate(blocks):
-            trips = trips_matrix(pops, total_trips, a, b, map_total=total_population) * spot_weight
-            for sp in range(len(spot_pairs)):
-                routes, shares, taxi = choices_for(k, sp, excluded, periods)
-                looking = trips
-                if history:
-                    left = previous_left.get((k, sp))
-                    if left is None:
-                        left = share_left(k, sp)
-                    looking = trips * left
-                for p in taxi:
-                    taxi_trips[p] += float((looking * taxi[p][1]).sum())
-                    all_trips[p] += float(looking.sum())
-                for j, (_days, at, people) in enumerate(crowds, start=1):
-                    coming = homes[a:b, None] * people[None, :]
-                    if history:
-                        coming = coming * left[:, at]
+
+        def block_demand(k, sp):
+            """One block and spot pair: ([(period, taxi trips, all trips)], [(demand or moved, period,
+            row, trips on each route)], routes and peak shares to keep or None)."""
+            a, b = blocks[k]
+            looking = trips_matrix(pops, total_trips, a, b, map_total=total_population) * spot_weight
+            routes, shares, taxi = choices_for(k, sp, excluded, periods)
+            if history:
+                left = previous_left.get((k, sp))
+                if left is None:
+                    left = share_left(k, sp)
+                looking = looking * left
+            cabs = [(p, float((looking * taxi[p][1]).sum()), float(looking.sum())) for p in taxi]
+            parts, ends = [], []
+
+            if starts is not None and sp == STATION_SPOT_PAIR and not history:
+                peak = shares[CAPACITY_PERIOD]
+                for j, (_days, at, people) in enumerate([(0, None, None)] + list(crowds)):
                     for c in range(ROUTE_CHOICES):
-                        to = routes[c][:, at]
-                        taken = to >= 0
-                        if taken.any():
-                            for p in periods:
-                                demand[p][j] += np.bincount(to[taken], weights=(coming * shares[p][c][:, at])[taken],
-                                                            minlength=route_count)
-                                if p in taxi:
-                                    moved[p][j] += np.bincount(
-                                        to[taken], weights=(coming * taxi[p][0][c][:, at])[taken], minlength=route_count)
+                        to = routes[c] if at is None else routes[c][:, at]
+                        going = (looking if at is None else homes[a:b, None] * people[None, :]) * (
+                            peak[c] if at is None else peak[c][:, at])
+                        row, col = np.nonzero(to >= 0)
+                        ends.append((j, a, np.bincount(to[row, col] * (b - a) + row, weights=going[row, col],
+                                                       minlength=route_count * (b - a)).reshape(route_count, b - a),
+                                     None if at is None else np.bincount(
+                                         to[row, col] * len(at) + col, weights=going[row, col],
+                                         minlength=route_count * len(at)).reshape(route_count, len(at))))
+
+            def add(j, to, going, at=None):
+                """The riders of the c-th choices ``to`` of these pairs (``at``: only to these places)."""
+                taken = np.flatnonzero(to >= 0)
+                if not taken.size:
+                    return
+                to, going, known = to.take(taken), going.take(taken), {}
+                for p in periods:
+                    for total, share in ((demand, shares[p]), (moved, taxi[p][0] if p in taxi else None)):
+                        if share is None:
+                            continue
+                        if id(share) not in known:       # (the same in periods with the same service)
+                            of = share[c] if at is None else share[c][:, at]
+                            known[id(share)] = np.bincount(to, weights=going * of.take(taken), minlength=route_count)
+                        parts.append((total, p, j, known[id(share)]))
+            for j, (_days, at, people) in enumerate(crowds, start=1):
+                coming = homes[a:b, None] * people[None, :]
+                if history:
+                    coming = coming * left[:, at]
                 for c in range(ROUTE_CHOICES):
-                    taken = routes[c] >= 0
-                    if taken.any():
-                        for p in periods:
-                            demand[p][0] += np.bincount(routes[c][taken], weights=(looking * shares[p][c])[taken],
-                                                     minlength=route_count)
-                            if p in taxi:
-                                moved[p][0] += np.bincount(routes[c][taken], weights=(looking * taxi[p][0][c])[taken],
-                                                        minlength=route_count)
-                if keep_routes and CAPACITY_PERIOD in shares:
-                    stored[(k, sp)] = (routes.astype(route_dtype), shares[CAPACITY_PERIOD].astype(np.float16))
+                    add(j, routes[c][:, at], coming, at)
+            for c in range(ROUTE_CHOICES):
+                add(0, routes[c], looking)
+            keep = (routes.astype(route_dtype), shares[CAPACITY_PERIOD].astype(np.float16)) if (
+                keep_routes and CAPACITY_PERIOD in shares) else None
+            return cabs, parts, keep, ends
+        for p in periods:
+            router.route_waits(p)       # (known before the blocks ask for them side by side)
+        tasks = [(k, sp) for k in range(len(blocks)) for sp in range(len(spot_pairs))]
+        for task, (cabs, parts, keep, ends) in zip(tasks, _side_by_side(block_demand, tasks)):
+            for p, taken, looking in cabs:
+                taxi_trips[p] += taken
+                all_trips[p] += looking
+            for total, p, j, part in parts:
+                total[p][j] += part
+            for j, first, here, there in ends:
+                if j == 0:
+                    starts[0][:, first:first + here.shape[1]] += here
+                else:         # (as many go there as come home again)
+                    starts[j][:, first:first + here.shape[1]] += 0.5 * here
+                    starts[j][:, crowds[j - 1][1]] += 0.5 * there[back]
+            if keep is not None:
+                stored[task] = keep
         for p in periods:
             if p not in taxi_availability:
                 room = game_presets.taxi_max_trip_share(int(current_year)) * all_trips[p]
@@ -918,6 +1007,13 @@ def calculate(ops, current_year: int, population: dict, served: list, fast: bool
             demand[p] = demand[p] + (1.0 - taxi_availability[p]) * moved[p]
         return demand
     taxi_wanted = {}
+    # Where riders of each route start: routes x places, for everyone's trips and then each special
+    # crowd's (the ends of the way back are the starts of the route the other way round, ``back``).
+    starts, back = None, None
+    if not fast:
+        starts = [np.zeros((route_count, n)) for _ in range(1 + len(crowds))]
+        number = {tuple(members): r for r, members in enumerate(router.route_lines)}
+        back = np.array([number[tuple(reversed(members))] for members in router.route_lines], dtype=np.int64)
 
     def slot_demand(demand):
         """S x routes: trips a year on each route in each hour of the year."""
@@ -986,6 +1082,9 @@ def calculate(ops, current_year: int, population: dict, served: list, fast: bool
         history.append((excluded, still))
         excluded = excluded | frozenset(int(i) for i in np.flatnonzero(full.any(axis=0)))
 
+    if starts is not None:
+        ops.last_station_shares = _station_shares(
+            router, back, starts[0] * slot_trips.sum() + sum(crowd_trips[k].sum() * starts[k + 1] for k in range(len(crowds))))
     riders = riders_slots.sum(axis=0)
     turned = turned_slots.sum(axis=0)
     crowded = crowded_slots.sum(axis=0)
@@ -1027,6 +1126,65 @@ def calculate(ops, current_year: int, population: dict, served: list, fast: bool
     # (for reports: riders each line's crowding put off)
     ops.last_crowded_riders = {unique[i]: int(crowded[i]) for i in range(len(unique)) if int(crowded[i]) > 0}
     return line_passengers, turned_away
+
+
+# The spot pair whose trips tell how a line's riders are spread over its stations.
+STATION_SPOT_PAIR = 4
+
+
+def _station_shares(router, back, starts) -> dict:
+    """{line name: {station position: share of the line's riders who board there}}, from how many
+    riders of each route start at each place (``starts``: routes x places; the other way round:
+    ``back``). A trip boards and leaves at the stations that make it fastest; riders changing
+    lines board the second one where they change. Every trip is made both ways, so as many leave
+    at a station as board there."""
+    walks, rides, boards = [], [], []
+    for data in router.lines:
+        walk, ride = data.walk.min(axis=1), np.array(data.ride, dtype=np.float32)
+        np.fill_diagonal(ride, np.inf)
+        walks.append(walk)
+        rides.append(ride)
+        # (from each place to each station: the fastest walk and ride, and the station it boards at)
+        best, where = np.full(walk.shape, np.inf, dtype=np.float32), np.zeros(walk.shape, dtype=np.int64)
+        for s in range(ride.shape[0]):
+            hours = walk[:, s, None] + ride[s]
+            better = hours < best
+            best[better], where[better] = hours[better], s
+        boards.append((best, where))
+    counts = [np.zeros(len(data.stops)) for data in router.lines]
+    for r, members in enumerate(router.route_lines):
+        first, last = members[0], members[-1]
+        a, b = router.lines[first], router.lines[last]
+        going, coming = starts[r][a.idx], starts[back[r]][b.idx]
+        if not going.any() or not coming.any():
+            continue
+        best, where = boards[first]
+        if len(members) == 1:
+            off, onward = np.arange(best.shape[1]), walks[last]
+        else:
+            off, onto = router.transfers[r - len(router.lines)][2:]
+            onward = boards[last][0][:, onto]       # (rides take as long both ways)
+        rows, cols = np.flatnonzero(going > 0), np.flatnonzero(coming > 0)
+        hours = np.full((rows.size, cols.size), np.inf, dtype=np.float32)
+        stop = np.zeros(hours.shape, dtype=np.int64)
+        for k, station in enumerate(off):
+            way = best[rows, station][:, None] + onward[cols, k]
+            better = way < hours
+            hours[better], stop[better] = way[better], k
+        people = going[rows][:, None] * (coming[cols] / coming.sum()) * np.isfinite(hours)
+        boarded = where[rows][np.arange(rows.size)[:, None], np.asarray(off)[stop]]
+        counts[first] += np.bincount(boarded.ravel(), weights=people.ravel(), minlength=counts[first].size)
+        if len(members) > 1:
+            counts[last] += np.bincount(np.asarray(onto)[stop].ravel(), weights=people.ravel(), minlength=counts[last].size)
+    out = {}
+    for data, count in zip(router.lines, counts):      # (the pieces of a cut line together)
+        here = out.setdefault(data.name, {})
+        for (x, y), riders in zip(data.stops.tolist(), count.tolist()):
+            here[round(x, 6), round(y, 6)] = here.get((round(x, 6), round(y, 6)), 0.0) + riders
+    for name, here in out.items():
+        total = sum(here.values())
+        out[name] = {at: riders / total for at, riders in here.items()} if total > 0 else {}
+    return {name: here for name, here in out.items() if here}
 
 
 def _record_car_use(ops, served, pops, blocks, spot_pairs, car_rows, period_trips, total_population) -> None:
@@ -1232,47 +1390,53 @@ def _route_shares(others, best_s, best_r, waits, taxi=None, uses_planned=None) -
         fixed = np.concatenate([others.take(at, axis=1), best_s[:count].take(at, axis=1)], axis=0)
         on_planned = uses_planned.take(routes) if planned else None
         used = np.flatnonzero(np.bincount(routes.reshape(-1), minlength=1))
-        done = {}
+        # (the same service in two periods: worked out once; the others side by side)
+        services = {}
         for p in waits:
             table = waits[p] * np.float32(TIME_WEIGHT)
-            known = table[:, used].tobytes()
-            part = done.get(known)
-            if part is None:   # (otherwise: the same service as in another period)
-                use, moved, cabs = (np.zeros(at.size, dtype=np.float32) for _ in range(3))
-                for wait in table:
-                    options = fixed.copy()
-                    options[extra:] += wait.take(routes)
-                    if split > 0:      # _split_shares, in place
-                        best = options.min(axis=0)
-                        np.maximum(best, np.float32(1e-6), out=best)
-                        best *= np.float32(split)
-                        with np.errstate(invalid='ignore'):
-                            options /= best
-                        np.subtract(np.float32(1.0 + 1.0 / split), options, out=options)
-                        np.fmax(options, np.float32(0.0), out=options)     # (out of reach: nothing)
-                        np.minimum(options, one, out=options)
-                        options *= options
-                        total = options.sum(axis=0)
-                        options /= np.maximum(total, np.float32(1e-12), out=total)
-                    else:
-                        options = _split_shares(options)
+            services.setdefault(table[:, used].tobytes(), (table, []))[1].append(p)
+
+        def shares_with(table):
+            use, moved, cabs = (np.zeros(at.size, dtype=np.float32) for _ in range(3))
+            for wait in table:
+                options = fixed.copy()
+                options[extra:] += wait.take(routes)
+                if split > 0:      # _split_shares, in place
+                    best = options.min(axis=0)
+                    np.maximum(best, np.float32(1e-6), out=best)
+                    best *= np.float32(split)
+                    with np.errstate(invalid='ignore'):
+                        options /= best
+                    np.subtract(np.float32(1.0 + 1.0 / split), options, out=options)
+                    np.fmax(options, np.float32(0.0), out=options)     # (out of reach: nothing)
+                    np.minimum(options, one, out=options)
+                    options *= options
+                    total = options.sum(axis=0)
+                    options /= np.maximum(total, np.float32(1e-12), out=total)
+                else:
+                    options = _split_shares(options)
+                if planned:
+                    mine = options[extra] * on_planned[0]
+                    for k in range(1, count):
+                        mine += options[extra + k] * on_planned[k]
+                    use += mine
+                if taxi is not None:
+                    ride_taxi = options[taxi]
+                    cabs += ride_taxi
                     if planned:
-                        mine = options[extra] * on_planned[0]
-                        for k in range(1, count):
-                            mine += options[extra + k] * on_planned[k]
-                        use += mine
-                    if taxi is not None:
-                        ride_taxi = options[taxi]
-                        cabs += ride_taxi
-                        if planned:
-                            left = one - ride_taxi
-                            ride_taxi /= np.maximum(left, np.float32(1e-6))
-                            ride_taxi[left <= np.float32(0.001)] = 0.0
-                            mine *= ride_taxi
-                            moved += mine
-                part = done[known] = tuple(x / np.float32(len(table)) for x in (use, moved, cabs))
-            for whole, x in zip(out[p], part):
-                whole[at] = x
+                        left = one - ride_taxi
+                        ride_taxi /= np.maximum(left, np.float32(1e-6))
+                        ride_taxi[left <= np.float32(0.001)] = 0.0
+                        mine *= ride_taxi
+                        moved += mine
+            return tuple(x / np.float32(len(table)) for x in (use, moved, cabs))
+        tables = [table for table, _periods in services.values()]
+        parts = (_side_by_side(shares_with, [(table,) for table in tables]) if at.size >= SIDE_BY_SIDE_PAIRS
+                 else [shares_with(table) for table in tables])
+        for (_table, periods), part in zip(services.values(), parts):
+            for p in periods:
+                for whole, x in zip(out[p], part):
+                    whole[at] = x
     return out
 
 class _Network:
@@ -1333,18 +1497,21 @@ class _Network:
         known = self._years.get(int(year))
         if known is None:
             ways = _Ways(ops, self.places[self.served], int(year), None if self.region is None else self.region[self.served])
-            n, parts = self.served.size, []
-            for k, members in enumerate(self.routes):
+            n = self.served.size
+
+            def worth(k, members):
                 first, second = self.lines[members[0]], self.lines[members[-1]]
                 hours, rows, cols = _route_hours(first, second, self.transfers[k - len(self.lines)][2:]
                                                  if len(members) == 2 else None)
                 if hours is None:
-                    continue
+                    return None
                 rows, cols = self.number[rows], self.number[cols]
-                scores = hours * np.float32(TIME_WEIGHT) + np.float32(sum(self.lines[i].fare_score for i in members))
+                hours *= np.float32(TIME_WEIGHT)
+                hours += np.float32(sum(self.lines[i].fare_score for i in members))
                 limit = _worth_a_thought(ways.between(rows, cols))
-                s, i, j = np.nonzero(np.isfinite(scores) if limit is None else scores < limit)
-                parts.append((s * (n * n) + rows[i] * n + cols[j], scores[s, i, j], np.full(s.size, k, dtype=np.int64)))
+                s, i, j = np.nonzero(np.isfinite(hours) if limit is None else hours < limit)
+                return s * (n * n) + rows[i] * n + cols[j], hours[s, i, j], np.full(s.size, k, dtype=np.int64)
+            parts = [part for part in _side_by_side(worth, list(enumerate(self.routes))) if part is not None]
             known = self._years[int(year)] = {'ways': ways, 'all': None, 'found': tuple(
                 np.concatenate(part) for part in zip(*parts)) if parts else (
                 np.zeros(0, dtype=np.int64), np.zeros(0, dtype=np.float32), np.zeros(0, dtype=np.int64))}
@@ -1363,14 +1530,20 @@ class _Network:
             rest, dest = np.divmod(pair, m)
             return (*np.divmod(rest, m), dest)
 
-        def mine(spot, origin, dest):
+        def by_origin(places):
+            """(the pairs in the order of their origins, where each origin's start)"""
+            return np.argsort(places[1], kind='stable'), np.concatenate(([0], np.cumsum(np.bincount(places[1], minlength=m))))
+
+        def mine(spot, origin, dest, order):
             """(which of the pairs join two of the places, their numbers there)"""
-            a = of.take(origin)
-            at = np.flatnonzero(a >= 0)
+            order, starts = order
+            here = np.flatnonzero(of >= 0)
+            at = np.sort(np.concatenate([order[starts[i]:starts[i + 1]] for i in here.tolist()] or [order[:0]]))
+            a = of.take(origin.take(at))
             b = of.take(dest.take(at))
             both = np.flatnonzero(b >= 0)
             at = at.take(both)
-            return at, spot.take(at) * (n * n) + a.take(at) * n + b.take(both)
+            return at, spot.take(at) * (n * n) + a.take(both) * n + b.take(both)
 
         def shares(places, best_s, best_r):
             if ways.taxi is None:
@@ -1379,7 +1552,8 @@ class _Network:
         if excluded:
             pair, score, route = known['found']
             if 'places' not in known:
-                known['places'] = split(pair)
+                places = split(pair)
+                known['places'] = (*places, by_origin(places))
             keep = np.array([not any(self.lines[i].name in excluded for i in members) for members in self.routes] or [False])
             at, pairs = mine(*known['places'])
             left = keep.take(route.take(at))
@@ -1393,7 +1567,7 @@ class _Network:
             if known['all'] is None:
                 pair, best_s, best_r = _best_routes([known['found']])
                 places = split(pair)
-                known['all'] = places, best_s, best_r, shares(places, best_s, best_r)
+                known['all'] = (*places, by_origin(places)), best_s, best_r, shares(places, best_s, best_r)
             places, best_s, best_r, taxi = known['all']
             at, pairs = mine(*places)
             best_s, best_r = best_s.take(at, axis=1), best_r.take(at, axis=1)
@@ -1432,12 +1606,16 @@ def _route_hours(first, second, stops=None):
     rows, cols = first.idx[rows], second.idx[cols]
     if not rows.size or not cols.size:
         return None, None, None
-    if there.shape[1] * rest.size <= 2_000_000:
+    if there.shape[1] * rest.size <= 20_000:
         hours = (there[:, :, None, :] + rest[:, None, :, :]).min(axis=3)
-    else:
+    else:       # (a stop at a time: much faster than the smallest of short rows)
         hours = np.full((len(origins), rows.size, cols.size), np.inf, dtype=np.float32)
-        for t in range(there.shape[2]):
-            np.minimum(hours, there[:, :, None, t] + rest[:, None, :, t], out=hours)
+        there, rest = np.moveaxis(there, 2, 0).copy(), np.moveaxis(rest, 2, 0).copy()
+        near, far = np.isfinite(there).any(axis=2), np.isfinite(rest).any(axis=2)     # (stop x spot pair)
+        way = np.empty(hours.shape[1:], dtype=np.float32)
+        for t, spot in zip(*np.nonzero(near & far)):
+            np.add(there[t, spot][:, None], rest[t, spot], out=way)
+            np.minimum(hours[spot], way, out=hours[spot])
     return hours + np.float32(extra), rows, cols
 
 
@@ -1479,7 +1657,7 @@ class _PlannedChoices:
             if hours is None:
                 continue
             if number in members:
-                self.planned[r] = (hours * np.float32(TIME_WEIGHT), rows, cols)
+                self.planned[r] = self._possible(r, hours * np.float32(TIME_WEIGHT), rows, cols)
             else:
                 found.append(self._useful(r, hours * np.float32(TIME_WEIGHT), rows, cols))
         if network is not None:
@@ -1513,6 +1691,27 @@ class _PlannedChoices:
         stops = router.transfers[r - len(router.lines)][2:] if len(members) == 2 else None
         return _route_hours(router.lines[members[0]], router.lines[members[-1]], stops)
 
+    def _possible(self, r, scores, rows, cols):
+        """(pairs, scores without fares, scores from which nobody takes it) of the pairs that would
+        think of taking planned route ``r`` if the planned line were free."""
+        n = self.router.n
+        free = scores + np.float32(self._fares(r, 0.0))
+        limit = None if self.limit is None else self.limit[:, rows[:, None], cols[None, :]]
+        at = np.flatnonzero(np.isfinite(free) if limit is None else free < limit)
+        s, i, j = np.unravel_index(at, scores.shape)
+        return s * (n * n) + rows[i] * n + cols[j], scores.ravel()[at], None if limit is None else limit.ravel()[at]
+
+    def _fares(self, r, planned=None) -> float:
+        """The fares of route ``r`` (``planned``: with this one for the planned line)."""
+        lines, number = self.router.lines, len(self.router.lines) - 1
+        return sum(planned if planned is not None and i == number else lines[i].fare_score for i in self.router.route_lines[r])
+
+    def _wanted(self, r, pairs, scores, limit):
+        """_useful of planned route ``r`` at the fare the planned line has now (from _possible)."""
+        scores = scores + np.float32(self._fares(r))
+        good = np.flatnonzero(np.isfinite(scores) if limit is None else scores < limit)
+        return pairs[good], scores[good], np.full(good.size, r, dtype=np.int64)
+
     def _useful(self, r, scores, rows, cols):
         """(pairs, scores, route) of the pairs that would think of taking route ``r``."""
         n = self.router.n
@@ -1536,7 +1735,7 @@ class _PlannedChoices:
     def judge(self):
         """The planned line at the fare and trains/hour it has now: (pairs it can serve,
         {period: (use, moved, taxi trips wanted by everyone, per spot pair)})."""
-        found = [self._useful(r, *route) for r, route in self.planned.items()]
+        found = [self._wanted(r, *route) for r, route in self.planned.items()]
         found = [f for f in found if f[0].size]
         if not found:
             return np.zeros(0, dtype=np.int64), {}
@@ -1552,10 +1751,21 @@ class _PlannedChoices:
             pairs, only = np.flatnonzero(served), None
         at = self.place.take(pairs)
         at = at[at >= 0]
-        rank, column = np.nonzero(self.best_r.take(at, axis=1) >= 0)
-        had = at[column]
-        others = (self.pairs[had], self.best_s[rank, had], self.best_r[rank, had])
-        pairs, best_s, best_r = _best_routes([others] + found)
+        if only is not None and pairs.size and (np.diff(pairs) > 0).all():
+            # (one more route for each of these pairs: put in its place among the best ones)
+            old_s, old_r, new_s, new_r = self.best_s.take(at, axis=1), self.best_r.take(at, axis=1), found[0][1], found[0][2]
+            better = ((old_s < new_s) | ((old_s == new_s) & (old_r < new_r))).sum(axis=0)
+            best_s, best_r = old_s.copy(), old_r.copy()
+            for k in range(ROUTE_CHOICES):
+                here, moved = np.flatnonzero(better == k), np.flatnonzero(better < k)
+                best_s[k, here], best_r[k, here] = new_s[here], new_r[here]
+                if k:
+                    best_s[k, moved], best_r[k, moved] = old_s[k - 1, moved], old_r[k - 1, moved]
+        else:
+            rank, column = np.nonzero(self.best_r.take(at, axis=1) >= 0)
+            had = at[column]
+            others = (self.pairs[had], self.best_s[rank, had], self.best_r[rank, had])
+            pairs, best_s, best_r = _best_routes([others] + found)
         if only is not None and only[0].size:      # (pairs with no other line to take)
             more_s = np.full((ROUTE_CHOICES, only[0].size), np.inf, dtype=np.float32)
             more_r = np.full((ROUTE_CHOICES, only[0].size), -1, dtype=np.int64)

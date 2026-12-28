@@ -183,9 +183,9 @@ def _rename_line(ops, player, line, new_name: str):
     return ops.rename_line(_own_line(ops, player, line), new_name)
 
 
-def _duplicate_line(ops, player, line_name: str, new_name: str, stations: list = None):
+def _duplicate_line(ops, player, line_name: str, new_name: str, stations: list = None, stretch: tuple = None):
     _own_line(ops, player, line_name)
-    return ops.duplicate_line(player, line_name, new_name, stations)
+    return ops.duplicate_line(player, line_name, new_name, stations, stretch)
 
 
 def _rename_station(ops, player, station, new_name: str):

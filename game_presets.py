@@ -409,8 +409,12 @@ AI_LOAN_ALMOST_BROKE_CASH = 5000
 # money does not reach: when the line's cautiously estimated profit (after costs and tax,
 # AI_EARLY_NEAR_YEARS years on) covers the yearly payment AI_BUILD_LOAN_COVER times and earns the
 # price back within AI_BUILD_LOAN_PAYBACK_YEARS years, and lenders rate repayment at least
-# AI_BUILD_LOAN_MIN_REPAYMENT_CHANCE. A company stagnating in the first AI_EARLY_LOAN_YEARS years (no
-# new line for AI_STAGNATION_YEARS) is bolder: the STAGNATING values. The loan also covers
+# AI_BUILD_LOAN_MIN_REPAYMENT_CHANCE. A company that is stagnating (no new line for
+# AI_STAGNATION_YEARS and, after its first AI_EARLY_LOAN_YEARS years, no profit or one that grew less
+# than AI_STAGNATION_GROWTH times in AI_STAGNATION_PROFIT_YEARS years) is bolder, while lenders still trust
+# it: the STAGNATING values, a search every year among all its kinds of line (AI_MAJOR_PROJECT_KINDS of them,
+# railways first, lines up to AI_RICH_LINE_MAX_MILES long) in AI_MAJOR_PROJECT_SECONDS, and a loan large enough to
+# keep AI_LOAN_TARGET_CASH and AI_MAJOR_PROJECT_YEARS_HELD years of losses in hand. The loan also covers
 # the vehicles its profit counts on (AI_BUILD_LOAN_VEHICLE_MONEY each when none is for sale) and AI_BUILD_LOAN_YEARS_HELD years of
 # losses and payments. A search takes up to AI_BUILD_LOAN_SEARCH_SECONDS of the turn clock; after one
 # that found nothing it waits AI_BUILD_LOAN_RETRY_YEARS.
@@ -420,6 +424,14 @@ AI_BUILD_LOAN_MIN_REPAYMENT_CHANCE = 0.4
 AI_BUILD_LOAN_STAGNATING_COVER = 1.25
 AI_BUILD_LOAN_STAGNATING_REPAYMENT_CHANCE = 0.15
 AI_STAGNATION_YEARS = 2
+AI_STAGNATION_GROWTH = 1.1
+AI_STAGNATION_PROFIT_YEARS = 3
+AI_MAJOR_PROJECT_KINDS = 4
+# A company in need must live to see its new line open: the years held are at least those the building takes,
+# and an unfinished line costs about this share of its price a year (upkeep and property tax).
+AI_UNFINISHED_LINE_COST_SHARE = 0.5
+AI_MAJOR_PROJECT_YEARS_HELD = 4
+AI_MAJOR_PROJECT_SECONDS = 60.0
 AI_BUILD_LOAN_VEHICLE_MONEY = 3000
 AI_BUILD_LOAN_YEARS_HELD = 2
 AI_BUILD_LOAN_SEARCH_SECONDS = 30.0
@@ -486,11 +498,32 @@ AI_SEARCH_ENOUGH_GOOD_BUILDS = 2
 # money: {years since the game started: lawyers}. Lobbying-focused companies keep more.
 AI_BASE_LAWYERS_BY_YEARS = {5: 1, 20: 2}
 AI_SEARCH_MAX_FAILED_LINE_SEARCHES = 2
+# A search that has picked its best pairs of places gets at least this long on the turn clock to find
+# routes between them (AI_ROUTE_TIME_TIMES times a turn): choosing the pairs can use up the search's time.
+AI_ROUTE_SECONDS = 10.0
+AI_ROUTE_TIME_TIMES = 2
 # One search for a new line draws places at random up to this many times, until it has this many
 # pairs of them worth joining; the best are tried first.
 AI_NEW_LINE_SEARCH_DRAWS = 5
 AI_NEW_LINE_ENOUGH_PAIRS = 12
 AI_SEARCH_MAX_FAILED_EXTENSIONS_PER_LINE = 1
+# While coaches are drawn by horses (up to AI_HORSE_BUS_LAST_YEAR) only routes between busy places pay.
+# AI bus lines are then this long (miles), whatever the company's kind of bus line, and join two of the
+# AI_HORSE_BUS_PLACES most populated places.
+AI_HORSE_BUS_LAST_YEAR = 1904
+AI_HORSE_BUS_MIN_MILES = 0.6
+AI_HORSE_BUS_MAX_MILES = 7.5
+AI_HORSE_BUS_PLACES = 40
+# (and must be expected to make this much a year, at 1830 prices: they lose money until travel has grown)
+AI_HORSE_BUS_MIN_PROFIT = 2000
+# A bus or ferry company opens with a line expected to pay: of either of its own kinds. Each kind
+# gets at least this much time on the turn clock. (If none would pay it opens with its own kind anyway.)
+AI_PAYING_OPENER_SECONDS = 45.0
+# A company in its first years that does not make money yet puts at most this share of its money in one
+# railway, and more than AI_EARLY_RAIL_LINE_SURE_MONEY_SHARE of it only in one that should pay its price
+# back in 10 years at what it earns AI_EARLY_NEAR_YEARS years from now, not in the long run.
+AI_EARLY_RAIL_LINE_MAX_MONEY_SHARE = 0.3
+AI_EARLY_RAIL_LINE_SURE_MONEY_SHARE = 0.1
 # During the cash expansion a new line only has to pay back its cost within this many years.
 AI_CASH_EXPANSION_PAYBACK_YEARS = 40
 # Government favour leans away from richer companies: at elections a seat changing hands goes to
@@ -932,6 +965,10 @@ GROUND_COST_POPULATION_EXPONENT = 1.145
 # Each street that ground-level track crosses when it is built, in 1830 dollars (inflated): once,
 # and in upkeep every year. Streets built across it later cost nothing.
 GROUND_STREET_CROSSING_COST = 500
+# A train line's own bridge (above ground) or tunnel (underground) across open water costs this many times
+# the usual price, and its track this many times the usual upkeep. Not ferries, nor streets' bridges and tunnels.
+WATER_CROSSING_COST_FACTOR = 5.0
+WATER_CROSSING_UPKEEP_FACTOR = 5.0
 GROUND_STREET_CROSSING_UPKEEP_PER_YEAR = 50
 # The upkeep of ground-level track is the same factor (ground_cost_factor) of what track on a street
 # costs to maintain, by the people who lived there when it was built, however the place grows since.
@@ -1661,6 +1698,9 @@ ECONOMY_HISTORY = {
 # of the company's main terminal (its first line's busier end) count a quarter more. The expected
 # cost is one boat running AI_FERRY_EXPECTED_SERVICE_HOURS a year plus the two terminals.
 AI_FERRY_CANDIDATES = 30
+AI_FERRY_RIVER_CROSSINGS = 14          # straight over the water between busy places: weighed first
+AI_FERRY_MIN_CASH = 12000              # (1830 dollars) for its two terminals, its boat and a first thin year
+AI_FERRY_LOOKAHEAD_YEARS = 3           # judged by the riders and fares of this many years on
 AI_FERRY_MAIN_TERMINAL_RADIUS_GRID = 1.5
 AI_FERRY_EXPECTED_SERVICE_HOURS = 4500
 # The same for a planned train or bus line (Operations.estimate_planned_line_yearly_costs).

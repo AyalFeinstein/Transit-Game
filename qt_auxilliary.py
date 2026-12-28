@@ -720,6 +720,9 @@ MAP_JS_READ_AND_CLEAR_PENDING_ADD_STATION = (
 )
 MAP_JS_CLEAR_PENDING_EXTEND_LINE = "window.pendingExtendLine = null;"
 MAP_JS_READ_PENDING_EXTEND_LINE = "window.pendingExtendLine || null;"
+MAP_JS_READ_AND_CLEAR_PENDING_DUPLICATE_LINE = (
+    "(function(){ var d=window.pendingDuplicateLine; window.pendingDuplicateLine=null; return d || null; })();"
+)
 MAP_JS_FINISH_LINE_CREATION = "JSON.stringify(window.finishLineCreation());"
 MAP_JS_READ_AND_CLEAR_PENDING_SEGMENT_SELL = (
     "(function(){ var d=window.pendingSegmentSell; window.pendingSegmentSell=null; return d || null; })();"
@@ -1056,13 +1059,13 @@ def build_osm_map_html(
         
         var linesData = {lines_json};
             var playerColorsHex = {player_colors_hex_json};
-        function formatLastYearStats(lastYear, riders, profit) {{
+        function formatLastYearStats(lastYear, riders, profit, where) {{
             if (lastYear === null || lastYear === undefined) {{
                 return '<br/><i>Last year: no data yet</i>';
             }}
             var riderText = (riders || 0).toLocaleString();
             var profitText = (profit || 0).toLocaleString();
-            return '<br/>Last year (' + lastYear + ') riders: ' + riderText + ' · Fare profit: $' + profitText;
+            return '<br/>Last year (' + lastYear + ') riders' + (where || '') + ': ' + riderText + ' · Fare profit: $' + profitText;
         }}
         // Lines thin out a little as the map zooms out (full width from zoom 15 in, down to 40%),
         // so stations, which shrink the same way, still sit on top of them.
@@ -1161,6 +1164,7 @@ def build_osm_map_html(
                     (line.line_damaged ? ' <span style="color:#d9534f;font-weight:bold;">Damaged</span>' : '') +
                     lastYearHtml + scheduleHtml + '<br/>' +
                     '<button class="extend-line-btn" data-line-name="' + encodedName + '">Extend Line</button><br/>' +
+                    '<button class="duplicate-line-btn" data-line-name="' + encodedName + '">Duplicate Line</button><br/>' +
                     '<button class="add-station-btn" data-line-name="' + encodedName + '">Add Station</button></div>';
                 lineLayer.bindPopup(popupContent);
                 lineLayer._popupHtml = popupContent;
@@ -1393,7 +1397,7 @@ def build_osm_map_html(
                     var closeBtnHtml = (station.can_close !== false) ? '<button class="close-station-btn" data-station-name="' + encodedName + '">Close Station</button>' : '';
                     var renameBtnHtml = (station.can_rename !== false && station.under_construction !== true) ? '<button class="rename-station-btn" data-station-name="' + encodedName + '" data-station-lat="' + station.lat + '" data-station-lon="' + station.lon + '">Rename Station</button>' : '';
                     var mergeNote = isMerged ? '<br/><i>Merged hub — ' + (station.num_lines || lineNames.length) + ' lines share this stop</i>' : '';
-                    var lastYearHtml = formatLastYearStats(station.last_year, station.last_year_ridership, station.last_year_fare_profit);
+                    var lastYearHtml = formatLastYearStats(station.last_year, station.last_year_ridership, station.last_year_fare_profit, ' at this station');
                     var expandBtnsHtml = '';
                     (station.expand_lines || []).forEach(function(expandLine) {{
                         var safeLine = String(expandLine).replace(/</g, '&lt;');
@@ -1672,6 +1676,12 @@ def build_osm_map_html(
                         extendBtn.addEventListener('click', function() {{
                             var name = extendBtn.getAttribute('data-line-name') || '';
                             window.extendLine(decodeURIComponent(name));
+                        }});
+                    }});
+                    popupEl.querySelectorAll('.duplicate-line-btn').forEach(function(duplicateBtn) {{
+                        duplicateBtn.addEventListener('click', function() {{
+                            window.pendingDuplicateLine = decodeURIComponent(duplicateBtn.getAttribute('data-line-name') || '');
+                            mapInstance.closePopup();
                         }});
                     }});
                     popupEl.querySelectorAll('.add-station-btn').forEach(function(addStationBtn) {{
