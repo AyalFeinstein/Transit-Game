@@ -366,7 +366,7 @@ You can build several kinds of lines depending on the map preset. Each mode has 
 
 ### Income Sources
 - Line profits (fare revenue, ridership-based year-end model)
-- Selling trainsets (**half** of their current inflated marketplace-style price)
+- Selling trainsets, buses, ferries and boats (**half** of their current inflated marketplace-style price)
 - **Historical Society**: **5×** the trainset’s or spare locomotive’s **catalog base price** (sum of component **base prices**, the same basis as new equipment before inflation) for rolling stock whose locomotive is **100+ years** old
 
 ### Expenses
@@ -436,6 +436,7 @@ You can build several kinds of lines depending on the map preset. Each mode has 
 - Boats restock on their own each year: every boat model on sale gets **3** more copies, up to **4** in stock
 
 ### Giving money
+- An AI company buys no bus or boat while it has a spare one of that kind. It puts a spare one on a line that already runs vehicles only where the extra riders would pay for running it, its upkeep and an engineer, and sells those that have run on no line for a year, keeping one for each of its lines with no vehicle (at least one of each kind)
 - AI companies take their turns one after another, and a different one goes **first** each year, so each gets its share of first picks of the workers and vehicles for sale
 - While AI companies take their turns, the **Finance** tab shows forecasts with the riders expected as the year began; they are updated once every AI has finished
 - The New York maps show the names of boroughs, towns and neighborhoods (more of them as you zoom in); the map key can hide them

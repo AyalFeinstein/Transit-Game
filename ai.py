@@ -1721,6 +1721,7 @@ def _run_ai_turn_impl(ops, player, progress_callback=None, deadline_sec=None, *,
         try:   # (after the engineers are settled: trains no engineer drives are idle)
             if not _street_index_retry and getattr(player, 'is_ai', False) and ops is not None:
                 ai_sell_unprofitable_idle_trainsets(ops, player)
+                ai_sell_idle_buses_and_boats(ops, player)
         except Exception:
             pass
         try:   # (building starts this year, a company's first line included)
@@ -1886,7 +1887,8 @@ def ai_plays_to_win(player) -> bool:
 def ai_put_idle_vehicles_on_lines(ops, player) -> list:
     """End of a turn: put every vehicle the company owns that runs on no line onto one of its
     lines that can take it (trainsets on the rail line that suits them best, buses on the bus
-    line, boats on the ferry line with the fewest vehicles). The same assignments a person can
+    line, boats on the ferry line with the fewest vehicles; these only where one more pays,
+    _ai_one_more_vehicle_pays). The same assignments a person can
     make; engineers are settled after. Returns [(vehicle name, line name)]."""
     from vehicle import Bus as BusVehicle, Ferry as FerryVessel, Boat
     lines = ops.get_map().get_lines_by_name() or {}
@@ -1919,6 +1921,8 @@ def ai_put_idle_vehicles_on_lines(ops, player) -> list:
         else:
             fits = []
         for name in sorted(fits, key=lambda n: len(getattr(lines[n], 'vehicles', None) or [])):
+            if not _ai_one_more_vehicle_pays(ops, player, lines[name]):
+                continue   # (it waits as a spare, and is sold if it is never needed)
             try:
                 _ai_assign_move(ops, player, 'vehicle', vehicle=v, line_name=name)
                 placed.append((getattr(v, 'name', 'vehicle'), name))
@@ -5280,7 +5284,10 @@ def _ai_spare_road_or_water_vehicle(player, game_map, attr: str, cls):
 
 
 def _ai_buy_road_or_water_vehicle(ops, player, cls, attr: str, reserve: int):
-    """Buy the bus or boat with the most seats per dollar; returns it or None."""
+    """Buy the bus or boat with the most seats per dollar; returns it or None. None is bought while
+    the company has a spare one: that one could not be used either (for want of an engineer, say)."""
+    if _ai_spare_road_or_water_vehicle(player, ops.get_map(), attr, cls) is not None:
+        return None
     year = ops.get_year()
     try:
         items = ops.game.get_marketplace().get_available_items(year) or []
@@ -5951,6 +5958,18 @@ def _ai_rescue_spare_vehicles(ops, player, line_name: str, line) -> int:
             continue
         if r and r.get('sale_price', 0):
             sold += 1
+    # (a bus or ferry line's own vehicles, too)
+    from vehicle import Trainset
+    for v in list(getattr(line, 'vehicles', None) or []):
+        if n - sold <= needed:
+            break
+        if isinstance(v, Trainset):
+            continue
+        try:
+            ops.submit_move(player, 'sell_vehicle', vehicle=v)
+        except Exception:
+            continue
+        sold += 1
     return sold
 
 
@@ -6529,8 +6548,10 @@ def _ai_buy_vehicle_sale(ops, player, sale, budget_share: float = 0.5, *, worth_
     """Buy a marketplace vehicle; a self-propelled locomotive becomes a one-unit trainset, and a
     multiple unit is bought as large as the budget allows (half the company's money).
     ``worth_it``: the caller already knows that a train pays, counting the riders it will bring."""
-    from vehicle import Locomotive, Trainset, is_multiple_unit
+    from vehicle import Bus, Locomotive, Trainset, is_multiple_unit
     item = sale.get_item() if hasattr(sale, 'get_item') else None
+    if isinstance(item, Bus) and _ai_spare_road_or_water_vehicle(player, ops.get_map(), 'buses', Bus) is not None:
+        return False   # (a spare bus of its own comes first)
     unit_size = None
     train, price = item, None
     if is_multiple_unit(item):
@@ -7056,6 +7077,71 @@ def _ai_idle_trainsets_with_use(ops, player, idle: list, year: int, needing: lis
         claimed[id(best)].append(ts)
         del gain[id(best)]   # (worked out again with this one counted)
     return used
+
+
+def _ai_one_more_vehicle_pays(ops, player, line) -> bool:
+    """Is one more of the company's own buses or boats worth running on the line? Always on a line
+    that has none; else when the riders more frequent service should bring
+    (_ai_more_frequent_fares) pay more than running it at the peak, its upkeep and an engineer."""
+    from game_presets import CAPACITY_PERIOD, HOURS_PER_YEAR, SCHEDULE_PERIOD_YEAR_FRACTIONS
+    vehicles = list(getattr(line, 'vehicles', None) or [])
+    if not vehicles:
+        return True
+    try:
+        year = int(ops.get_year())
+        fares = (_ai_more_frequent_fares(ops, line, len(vehicles))
+                 * ops.fare_keep_share(player, year, against_costs=True))
+        if fares <= 0:
+            return False
+        top = float(line.get_max_frequency_per_hour(CAPACITY_PERIOD) or 0)
+        hours = SCHEDULE_PERIOD_YEAR_FRACTIONS.get(CAPACITY_PERIOD, 0) * HOURS_PER_YEAR
+        cost = (float(line.busy_vehicles(CAPACITY_PERIOD, top)) / len(vehicles) * hours
+                * float(ops.get_schedule_operating_cost_per_train_hour(year, line) or 0))
+        cost += float(vehicles[0].get_maitnance_costs() or 0) if hasattr(vehicles[0], 'get_maitnance_costs') else 0.0
+        cost += ops.train_line_upkeep(vehicles[0])
+        if _ai_spare_engineers(ops, player) <= 0:
+            cost += _ai_engineer_annual_cost(ops, year, player)
+        return fares > AI_SERVICE_TRIAL_MARGIN * cost
+    except Exception:
+        return False
+
+
+def ai_sell_idle_buses_and_boats(ops, player) -> list:
+    """Sell the company's buses and boats that have run on no line for
+    AI_IDLE_TRAINSET_CONFIRM_YEARS (the 'sell_vehicle' move a person can make too). Of each kind it
+    keeps one spare for each of its lines, built or being built, that has no vehicle, and at least
+    one. Returns the names sold."""
+    from vehicle import Bus as BusVehicle
+    if ops is None or not getattr(player, 'is_ai', False):
+        return []
+    year = int(ops.get_year())
+    lines = ops.get_map().get_lines_by_name() or {}
+    idle = list(ops.get_unassigned_road_and_water_vehicles(player) or [])
+    idle_ids = {id(v) for v in idle}
+    for v in list(getattr(player, 'buses', None) or []) + list(getattr(player, 'ferries', None) or []):
+        if id(v) not in idle_ids:
+            v._ai_idle_since = None
+        elif getattr(v, '_ai_idle_since', None) is None:
+            v._ai_idle_since = year
+    coming = [b.get('data') or {} for b in ops.get_build_queue() or []
+              if b.get('player') is player and b.get('type') == 'line']
+    sold = []
+    for is_bus, is_kind, flag in ((True, _line_is_bus, 'is_bus_line'), (False, _line_is_ferry, 'is_ferry_line')):
+        empty = {n for n in player.get_line_names() or []
+                 if n in lines and is_kind(lines[n]) and not getattr(lines[n], 'vehicles', None)}
+        empty |= {d.get('name') for d in coming if d.get(flag) and d.get('name') not in lines}
+        spares = [v for v in idle if isinstance(v, BusVehicle) == is_bus]
+        # (the newest models are kept)
+        spares.sort(key=lambda v: -int(getattr(v, 'year_introduced', 0) or 0))
+        for v in spares[max(1, len(empty)):]:
+            if year - int(v._ai_idle_since) < AI_IDLE_TRAINSET_CONFIRM_YEARS:
+                continue
+            try:
+                ops.submit_move(player, 'sell_vehicle', vehicle=v)
+                sold.append(getattr(v, 'name', 'vehicle'))
+            except Exception:
+                continue
+    return sold
 
 
 def ai_sell_unprofitable_idle_trainsets(ops, player) -> list:
@@ -13607,7 +13693,10 @@ def _try_buy_marketplace(
             if isinstance(vehicle, (Locomotive, Railcar)):
                 continue  # loose locomotives/railcars are not used by AI lines; skip the cost
             if isinstance(vehicle, (Bus, Ferry)):
-                # Only for a bus/ferry line that has no vehicle yet.
+                # Only for a bus/ferry line that has no vehicle yet, and never with a spare one waiting.
+                cls, attr = (Bus, 'buses') if isinstance(vehicle, Bus) else (Ferry, 'ferries')
+                if _ai_spare_road_or_water_vehicle(player, game_map, attr, cls) is not None:
+                    continue
                 want_line = BusLine if isinstance(vehicle, Bus) else FerryLine
                 if not any(
                     isinstance(map_lines.get(ln), want_line)

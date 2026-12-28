@@ -8164,6 +8164,20 @@ class Operations:
             'new_money': player.get_money()
         }
     
+    def sell_road_or_water_vehicle_for_half_price(self, vehicle, player: Player) -> dict:
+        """Sell a bus, ferry or boat for half its price this year, as trains are sold. One that
+        runs on a line is taken off it first."""
+        pool = next((p for p in (getattr(player, 'buses', None), getattr(player, 'ferries', None))
+                     if p and any(v is vehicle for v in p)), None)
+        if pool is None:
+            raise ValueError(f"Player {self.get_player_name(player)} does not own this bus or boat")
+        original_price = int(vehicle.get_price(self.get_year()))
+        sale_price = original_price // 2
+        self.unassign_vehicle_from_line(vehicle)
+        pool[:] = [v for v in pool if v is not vehicle]
+        self.add_player_money(player, sale_price, reason='Vehicle sale')
+        return {'original_price': original_price, 'sale_price': sale_price, 'new_money': player.get_money()}
+
     def sell_locomotive_for_half_price(self, locomotive, player: Player) -> dict:
         """Sell a locomotive for half its original purchase price.
         All game logic in ui.py. Returns dict with sale info."""

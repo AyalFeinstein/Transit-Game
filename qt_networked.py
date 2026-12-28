@@ -9039,6 +9039,23 @@ class MainWindow(QMainWindow):
         except Exception as e:
             QMessageBox.warning(self, "Error", str(e))
     
+    def on_sell_spare_road_water_vehicle(self, vehicle, player):
+        """Sell a spare bus, ferry or boat from the rolling stock display."""
+        try:
+            original_price = int(vehicle.get_price(self.operations.get_year()))
+            name = getattr(vehicle, 'name', 'vehicle')
+            reply = QMessageBox.question(
+                self, "Confirm Sale",
+                f"Sell one {name} for ${fmt_money(original_price // 2)} (half of ${fmt_money(original_price)})?",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No)
+            if reply != QMessageBox.StandardButton.Yes:
+                return
+            result = self.operations.submit_move(player, 'sell_vehicle', vehicle=vehicle)
+            self.add_message(f"{name} sold for ${fmt_money(result['sale_price'])}.")
+        except Exception as e:
+            QMessageBox.warning(self, "Error", str(e))
+        self.refresh_all_displays()
+
     def on_sell_locomotive_from_rolling_stock(self, locomotive, player):
         """Sell a locomotive directly from the rolling stock display"""
         try:
@@ -13784,6 +13801,11 @@ Static map (PyQt6-WebEngine not available). Run: poetry install && poetry run py
                     assign_btn = QPushButton("Assign to Line")
                     assign_btn.clicked.connect(self.on_assign_road_water_vehicle_clicked)
                     row.addWidget(assign_btn)
+                    sell_btn = QPushButton("Sell One")
+                    sell_btn.setToolTip(f"Sell one spare {name} for half its price.")
+                    sell_btn.clicked.connect(
+                        lambda _checked=False, v=vehicles[-1], p=player: self.on_sell_spare_road_water_vehicle(v, p))
+                    row.addWidget(sell_btn)
                 row.addStretch()
                 holder = QWidget()
                 holder.setLayout(row)
