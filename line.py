@@ -332,10 +332,18 @@ class Line(RightOfWay):
         """Annual one-way trip counts per timetable period (peak/off-peak/night)."""
         from game_presets import SCHEDULE_PERIOD_YEAR_FRACTIONS, SCHEDULE_PERIODS
         trips = {}
+        # (off the roads a trip takes the same time all day: worked out once)
+        all_day = not isinstance(self, Bus) and any(float(self.schedule.get(p, 0) or 0) > 0 for p in SCHEDULE_PERIODS)
+        if all_day:
+            most = self.get_max_frequency_per_hour() if self.round_trip_hours(
+                trainset_avg_speed=trainset_avg_speed, current_year=current_year) > 0 else 0.0
         for period in SCHEDULE_PERIODS:
-            freq = self.actual_frequency_per_hour(
-                period, trainset_avg_speed=trainset_avg_speed, current_year=current_year,
-            )
+            if all_day:
+                freq = max(0.0, min(float(self.schedule.get(period, 0) or 0), most))
+            else:
+                freq = self.actual_frequency_per_hour(
+                    period, trainset_avg_speed=trainset_avg_speed, current_year=current_year,
+                )
             frac = SCHEDULE_PERIOD_YEAR_FRACTIONS[period]
             trips[period] = int(freq * frac * hours_per_year)
         return trips
@@ -558,7 +566,7 @@ class Line(RightOfWay):
     
     def track_upkeep_factor(self, segment: int) -> float:
         """Upkeep of the route's segment as a factor of street track's: not 1 only for ground-level
-        track, by the population when it was built (ground_upkeep), and track several lines run on
+        track, by the population when it was built (ground_upkeep), bridges and tunnels over open water, and track several lines run on
         (duplicate lines, line_duplicates): each pays its part."""
         shares = getattr(self, '_track_shares', None)
         part = shares[segment] if shares and len(shares) == len(self.route) - 1 else 1.0
@@ -567,7 +575,7 @@ class Line(RightOfWay):
     def ground_upkeep_factor(self, segment: int) -> float:
         known = getattr(self, 'ground_upkeep', None)
         levels = getattr(self, 'elevation_levels', None) or []
-        if not known or segment >= len(levels) or levels[segment] != 'ground':
+        if not known or segment >= len(levels) or levels[segment] == 'street':
             return 1.0
         from operations import _normalize_route_edge
         return float(known.get(_normalize_route_edge(self.route[segment], self.route[segment + 1]), 1.0))

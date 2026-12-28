@@ -1560,7 +1560,6 @@ def _doubling_back_sample_kinds(samples, lateral_m, lat2, revisit2, revisit_gap,
     x, y, s, ux, uy = arr[:, 0], arr[:, 1], arr[:, 2], arr[:, 3], arr[:, 4]
     gx = np.floor_divide(x, lateral_m).astype(np.int64)
     gy = np.floor_divide(y, lateral_m).astype(np.int64)
-    never = np.iinfo(np.int64).max
     for lo in range(1, n, block):
         hi = min(n, lo + block)
         rows = np.arange(lo, hi)
@@ -1574,19 +1573,22 @@ def _doubling_back_sample_kinds(samples, lateral_m, lat2, revisit2, revisit_gap,
         if not len(cols):
             yield kind[lo:hi]
             continue
-        dcx = gx[cols][None, :] - gx[rows][:, None]
-        dcy = gy[cols][None, :] - gy[rows][:, None]
-        valid = (np.abs(dcx) <= 1) & (np.abs(dcy) <= 1) & (cols[None, :] < rows[:, None])
-        d2 = (x[cols][None, :] - x[rows][:, None]) ** 2 + (y[cols][None, :] - y[rows][:, None]) ** 2
-        back = valid & (d2 <= revisit2) & ((s[rows][:, None] - s[cols][None, :]) >= revisit_gap)
-        dot = ux[rows][:, None] * ux[cols][None, :] + uy[rows][:, None] * uy[cols][None, :]
-        beside = valid & (dot <= cos_rev) & (d2 <= lat2)
-        order = ((dcx + 1) * 3 + (dcy + 1)) * n + cols[None, :]
-        key = np.where(back | beside, order, never)
-        first = key.argmin(axis=1)
-        hit = key[np.arange(len(rows)), first] != never
-        took_back = back[np.arange(len(rows)), first]
-        kind[rows] = np.where(hit, np.where(took_back, 2, 1), 0)
+        # (only the few pairs of samples near enough to matter are looked at further)
+        far2 = (x[cols][None, :] - x[rows][:, None]) ** 2
+        far2 += (y[cols][None, :] - y[rows][:, None]) ** 2
+        at, col = np.divmod(np.flatnonzero(far2 <= max(lat2, revisit2)), len(cols))
+        row, col, d2 = rows[at], cols[col], far2[at, col]
+        dcx, dcy = gx[col] - gx[row], gy[col] - gy[row]
+        valid = (np.abs(dcx) <= 1) & (np.abs(dcy) <= 1) & (col < row)
+        back = valid & (d2 <= revisit2) & (s[row] - s[col] >= revisit_gap)
+        beside = valid & (ux[row] * ux[col] + uy[row] * uy[col] <= cos_rev) & (d2 <= lat2)
+        hit = np.flatnonzero(back | beside)
+        if hit.size:
+            row, back = row[hit], back[hit]
+            order = ((dcx[hit] + 1) * 3 + (dcy[hit] + 1)) * n + col[hit]
+            first = np.lexsort((order, row))
+            first = first[np.concatenate(([True], np.diff(row[first]) > 0))]
+            kind[row[first]] = np.where(back[first], 2, 1)
         yield kind[lo:hi]
 
 

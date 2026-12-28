@@ -36,6 +36,7 @@ from shapely.ops import linemerge, nearest_points, polygonize, unary_union
 
 import nyc_street_dates as dates
 from dated_roads import save_dated_roads
+from nyc_long_roads import LATER_ROADS, LONG_ROADS
 
 _DIR = os.path.dirname(os.path.abspath(__file__))
 CACHE_DIR = os.path.join(_DIR, '.osm_road_tiles')
@@ -565,6 +566,10 @@ def date_pieces(pieces: list, manhattan) -> None:
     for p, island in zip(pieces, on_island):
         if p.kind.endswith('_link'):
             continue
+        later = None if p.borough else later_road_year(p)
+        if later is not None and not (p.name and highway_year(p.name, p.ref, p.kind)):
+            p.year, p.highway = later, later >= 1900 or p.kind in ('motorway', 'trunk')
+            continue
         if not p.name and p.kind not in ('motorway', 'trunk'):
             continue                             # a bit of an intersection: dated by the streets it joins
         p.year = None if p.borough else outer_highway_year(p)
@@ -590,6 +595,7 @@ def date_pieces(pieces: list, manhattan) -> None:
             lead = dates.MAIN_ROAD_LEAD_YEARS if main_rank.get(id(p), 0) >= 2 else 0
             p.year = round_year(area_year(p.mid.x, p.mid.y) - lead)
     join_unnamed_highways(pieces)
+    pieces[:] = open_long_roads(pieces)
     pieces[:] = open_without_holes(pieces)
     date_ramps(pieces)
     pieces[:] = open_connected(pieces)
@@ -619,6 +625,150 @@ def outer_road_year(p, rank: int, km: float):
     return round_year(by_area)
 
 
+_LATER_ROADS = [(re.compile(pattern), box, year) for pattern, box, year in LATER_ROADS]
+_ROAD_NUMBER = re.compile(r"(?:(?:United States|U\.?S\.?|State|County|New Jersey|New York|Interstate) )?(?:Route|Highway) (?:US )?(\d+\w?)"
+                          r"(?: (?:North|South|East|West|Truck|Business))?|(?:US|NJ|NY|CR|I|CT)[ -]\d+\w?(?:[ -]\d+)?")
+
+
+def road_numbers(p) -> list:
+    """The numbers a road has ("US 46", "NY 25A")."""
+    return [' '.join(part.split()[-2:] if part.startswith('Truck') else part.split()[:2]) for part in p.ref.split(';') if part.strip()]
+
+
+def later_road_year(p):
+    """Year of a main road built after the 1830s (LATER_ROADS); None for any other. A road goes by its
+    number only where it has no other name."""
+    if p.kind.endswith('_link') or not (p.name or p.ref):
+        return None
+    called = [p.name] if p.name and not _ROAD_NUMBER.fullmatch(p.name) else road_numbers(p)
+    for pattern, box, year in _LATER_ROADS:
+        if (box is None or (box[0] <= p.mid.x <= box[2] and box[1] <= p.mid.y <= box[3])) and any(map(pattern.fullmatch, called)):
+            return year
+    return None
+
+
+ROUTE_MARGIN = 0.035          # degrees: how far beside the straight line between two places a road is followed
+ROUTE_COSTS = (1.0, 2.0, 3.5, 9.0)   # a metre on the roads known to carry it, a main road, a side street, a new highway
+ROUTE_PLACE = 0.02            # how near a place the road must pass (about 2 km)
+OTHER_SIDE = 45 / 100000      # the other side of a divided road lies this near
+
+
+def open_long_roads(pieces: list) -> list:
+    """Date the long roads of the 1830s (LONG_ROADS): each followed from place to place along today's
+    roads, those known to carry it before others. Where one was a new road, the roads known to carry
+    it open no earlier."""
+    lines = [p.line for p in pieces]
+    tree = shapely.STRtree(lines)
+    numbers = [set(road_numbers(p)) for p in pieces]
+    usable = [not p.kind.endswith('_link') and p.kind != 'motorway' for p in pieces]
+    later = [not p.borough and bool(later_road_year(p)) for p in pieces]      # (roads of the 20th century: to be kept off)
+    years, old = {}, set()
+
+    def set_year(i, k, year):
+        years.setdefault(i, [pieces[i].year] * (len(lines[i].coords) - 1))[k] = year
+
+    def year_of(i, k):
+        return years[i][k] if i in years else pieces[i].year
+
+    for name, year, new, roads, places in sorted(LONG_ROADS, key=lambda road: road[2]):     # (the older ones first)
+        pattern, known = re.compile(roads), {}
+
+        def carries(i):
+            if i not in known:
+                known[i] = usable[i] and bool(pattern.fullmatch(pieces[i].name) or any(map(pattern.fullmatch, numbers[i])))
+            return known[i]
+
+        def corner(place):
+            here = Point(place[1], place[0])
+            near = [i for i in tree.query(here, predicate='dwithin', distance=ROUTE_PLACE) if usable[i]]
+            near = [i for i in near if carries(i)] or [i for i in near if pieces[i].rank and not pieces[i].highway]
+            return min((c for i in near for c in lines[i].coords), key=lambda c: math.dist(c, here.coords[0]), default=None)
+        corners, path, missing, ways = [corner(p) for p in places], [], [], []
+        for a, b, start, end in zip(places, places[1:], corners, corners[1:]):
+            way = None
+            if start and end:
+                box = shapely.box(min(start[0], end[0]) - ROUTE_MARGIN, min(start[1], end[1]) - ROUTE_MARGIN,
+                                  max(start[0], end[0]) + ROUTE_MARGIN, max(start[1], end[1]) + ROUTE_MARGIN)
+                at = collections.defaultdict(list)
+                for i in tree.query(box):
+                    if usable[i]:
+                        p = pieces[i]
+                        cost = ROUTE_COSTS[0 if carries(i) else 3 if p.highway or later[i] else 1 if p.rank else 2]
+                        points = lines[i].coords
+                        for k, (c, d) in enumerate(zip(points, points[1:])):
+                            length = math.dist(c, d) * cost
+                            at[c].append((d, length, i, k))
+                            at[d].append((c, length, i, k))
+                way = shortest_way(at, start, end)
+            ways.append(way)
+            if way is None:
+                if all(AREA[0] < lon < AREA[2] and AREA[1] < lat < AREA[3] for lat, lon in (a, b)):
+                    missing.append((a, b))
+            else:
+                path += way
+        if missing:
+            print(f'  {name}: no road between {missing}')
+        for i, k in path:
+            p = pieces[i]
+            if p.name in dates.CROSSING_YEARS and p.borough:
+                continue
+            if not new:
+                if p.year is None or year_of(i, k) > year or p.highway:
+                    set_year(i, k, year)
+                old.add((i, k))
+            elif (i, k) not in old and (carries(i) or p.year is None or year_of(i, k) > year):
+                set_year(i, k, year)
+        # The other side of a divided road, and its nameless bits.
+        if path:
+            beside = shapely.union_all([LineString(lines[i].coords[k:k + 2]) for i, k in path]).buffer(OTHER_SIDE, quad_segs=2)
+            shapely.prepare(beside)
+            on_path = {i for i, _k in path}
+            for i in tree.query(beside, predicate='intersects'):
+                p = pieces[i]
+                if i in on_path or not carries(i) or (p.name in dates.CROSSING_YEARS and p.borough):
+                    continue
+                if shapely.intersection(lines[i], beside).length < 0.7 * lines[i].length:
+                    continue
+                for k in range(len(lines[i].coords) - 1):
+                    if (i, k) not in old and (new or p.year is None or p.highway or year_of(i, k) > year):
+                        set_year(i, k, year)
+                        if not new:
+                            old.add((i, k))
+        if not path:
+            continue
+        km = sum(math.dist(*lines[i].coords[k:k + 2]) for i, k in path) * 97
+        straight = sum(math.dist(a, b) for a, b, way in zip(corners, corners[1:], ways) if way) * 97
+        on = sum(math.dist(*lines[i].coords[k:k + 2]) for i, k in path if carries(i)) * 97
+        print(f'  {year} {name}: {km:.0f} km ({km / max(straight, 0.1):.2f} times straight, {100 * on / max(km, 0.1):.0f}% on the roads named)', flush=True)
+    for i in years:                                # (what is a highway today was a road then)
+        pieces[i].highway = False
+        if pieces[i].kind == 'trunk':
+            pieces[i].kind = 'primary'
+    return split_by_year(pieces, {
+        i: [pieces[i].year if y is None else y for y in ys] for i, ys in years.items()})
+
+
+def shortest_way(at: dict, start, end):
+    """[(piece, stretch)] of the cheapest way over ``at`` {point: [(next point, cost, piece, stretch)]}."""
+    best, came, heap, seen = {start: 0.0}, {}, [(0.0, start)], set()
+    while heap:
+        cost, c = heapq.heappop(heap)
+        if c == end:
+            way = []
+            while c != start:
+                c, i, k = came[c]
+                way.append((i, k))
+            return way[::-1]
+        if c in seen:
+            continue
+        seen.add(c)
+        for d, length, i, k in at[c]:
+            if cost + length < best.get(d, math.inf):
+                best[d], came[d] = cost + length, (c, i, k)
+                heapq.heappush(heap, (cost + length, d))
+    return None
+
+
 def join_unnamed_highways(pieces: list) -> None:
     """A nameless stretch of a highway opens with the named stretch of the same number it continues."""
     at = collections.defaultdict(list)
@@ -626,7 +776,7 @@ def join_unnamed_highways(pieces: list) -> None:
         if not p.name and p.ref and p.kind in ('motorway', 'trunk'):
             for c in (p.line.coords[0], p.line.coords[-1]):
                 at[c].append(p)
-    todo = [p for p in pieces if p.name and p.ref and p.kind in ('motorway', 'trunk')]
+    todo = [p for p in pieces if p.name and p.ref and p.highway and p.kind in ('motorway', 'trunk')]
     done = set()
     while todo:
         p = todo.pop()

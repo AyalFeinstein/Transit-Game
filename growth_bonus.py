@@ -21,6 +21,35 @@ MIN_GROWTH_RATE = 0.01               # the ratios multiply at least this (in yea
 _streets: dict = {}                  # {(file, bounds, size): (sorted years, cell number of each)}
 
 
+_PIECES_AT_A_TIME = 20_000
+
+
+def _cells_passed(x, y, counts, width: int, height: int) -> tuple:
+    """(cell number, which line) of the cells that lines of ``counts`` points each (grid x, y) pass."""
+    piece = np.repeat(np.arange(len(counts)), counts)
+    xs, ys, of = [x], [y], [piece]
+    a = np.flatnonzero(piece[:-1] == piece[1:])
+    n = np.ceil(np.maximum(np.abs(x[a + 1] - x[a]), np.abs(y[a + 1] - y[a])) / 0.5).astype(int)
+    for parts in range(2, int(n.max(initial=1)) + 1):      # (long straight stretches: places in between)
+        long = a[n == parts]
+        for k in range(1, parts):
+            xs.append(x[long] + (x[long + 1] - x[long]) * k / parts)
+            ys.append(y[long] + (y[long + 1] - y[long]) * k / parts)
+            of.append(piece[long])
+    cx, cy = np.rint(np.concatenate(xs)).astype(np.int64), np.rint(np.concatenate(ys)).astype(np.int64)
+    inside = (cx >= 0) & (cx <= width) & (cy >= 0) & (cy <= height)
+    return (cx * (height + 1) + cy)[inside], np.concatenate(of)[inside]
+
+
+def _first_openings(cell, street, years) -> tuple:
+    """Each street once a cell, with its earliest year there: (cells, streets, years)."""
+    order = np.lexsort((years, street, cell))
+    cell, street, years = cell[order], street[order], years[order]
+    first = np.ones(len(cell), dtype=bool)
+    first[1:] = (cell[1:] != cell[:-1]) | (street[1:] != street[:-1])
+    return cell[first], street[first], years[first]
+
+
 def _street_cells(game_map):
     """Every street of the map in every cell it passes through, by opening year: (years, cells), or
     None on maps without dated streets."""
@@ -34,37 +63,28 @@ def _street_cells(game_map):
     if key in _streets:
         return _streets[key]
     with np.load(os.path.join(os.path.dirname(os.path.abspath(__file__)), name)) as data:
-        names = bytes(data['names']).decode('utf-8').split('\n')
+        numbers: dict = {}           # (the pieces of one street count once in a cell)
+        street = np.array([numbers.setdefault(n.rsplit('~', 1)[0], len(numbers))
+                           for n in bytes(data['names']).decode('utf-8').split('\n')], dtype=np.int64)
         years, counts = data['years'], data['counts']
-        lat = np.cumsum(data['lat_steps'], dtype=np.int64) / 1e6
-        lon = np.cumsum(data['lon_steps'], dtype=np.int64) / 1e6
-    x = (lon - bounds['min_lon']) / (bounds['max_lon'] - bounds['min_lon']) * width
-    y = (lat - bounds['min_lat']) / (bounds['max_lat'] - bounds['min_lat']) * height
-    numbers: dict = {}               # (the pieces of one street count once in a cell)
-    street = np.array([numbers.setdefault(n.rsplit('~', 1)[0], len(numbers)) for n in names], dtype=np.int64)
-    piece = np.repeat(np.arange(len(names)), counts)
-    xs, ys, of = [x], [y], [piece]
-    a = np.flatnonzero(piece[:-1] == piece[1:])
-    n = np.ceil(np.maximum(np.abs(x[a + 1] - x[a]), np.abs(y[a + 1] - y[a])) / 0.5).astype(int)
-    for parts in range(2, int(n.max(initial=1)) + 1):      # (long straight stretches: places in between)
-        long = a[n == parts]
-        for k in range(1, parts):
-            xs.append(x[long] + (x[long + 1] - x[long]) * k / parts)
-            ys.append(y[long] + (y[long + 1] - y[long]) * k / parts)
-            of.append(piece[long])
-    cx, cy = np.rint(np.concatenate(xs)).astype(np.int64), np.rint(np.concatenate(ys)).astype(np.int64)
-    of = np.concatenate(of)
-    inside = (cx >= 0) & (cx <= width) & (cy >= 0) & (cy <= height)
-    cell, of = (cx * (height + 1) + cy)[inside], of[inside]
-    # Each street once a cell, from the year its first piece there opened.
-    order = np.lexsort((years[of], street[of], cell))
-    cell, of = cell[order], of[order]
-    first = np.ones(len(cell), dtype=bool)
-    first[1:] = (cell[1:] != cell[:-1]) | (street[of[1:]] != street[of[:-1]])
-    cell, opened = cell[first], years[of[first]]
+        lat = np.cumsum(data['lat_steps'], dtype=np.int32)
+        lon = np.cumsum(data['lon_steps'], dtype=np.int32)
+    ends = np.cumsum(counts, dtype=np.int64)
+    # Each street once a cell, from the year its first piece there opened: worked out for some
+    # pieces at a time, which takes little memory, then for what is left of them together.
+    cells, streets, opened = [], [], []
+    for first in range(0, len(counts), _PIECES_AT_A_TIME):
+        last = min(first + _PIECES_AT_A_TIME, len(counts))
+        a, b = int(ends[first] - counts[first]), int(ends[last - 1])
+        cell, of = _cells_passed((lon[a:b] / 1e6 - bounds['min_lon']) / (bounds['max_lon'] - bounds['min_lon']) * width,
+                                 (lat[a:b] / 1e6 - bounds['min_lat']) / (bounds['max_lat'] - bounds['min_lat']) * height,
+                                 counts[first:last], width, height)
+        for kept, part in zip((cells, streets, opened), _first_openings(cell, street[first + of], years[first + of])):
+            kept.append(part)
+    cell, _street, opened = _first_openings(*(np.concatenate(part) for part in (cells, streets, opened)))
     order = np.argsort(opened, kind='stable')
     _streets.clear()                 # (one map at a time)
-    _streets[key] = (opened[order], cell[order])
+    _streets[key] = (opened[order], cell[order].astype(np.int32))
     return _streets[key]
 
 

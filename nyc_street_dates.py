@@ -4,7 +4,7 @@ Used only by generate_nyc_historic_streets.py (for the city map and the metropol
 year here and run that script again.
 Exact dates are rare in OpenStreetMap, so these are estimates. A street's year is, in order:
 its bridge or highway year, its own entry in STREET_YEARS (or OUTER_ROADS), or the year its area
-was built up. The script then holds back any street that would open joined to nothing.
+was built up; then the long roads of the 1830s get theirs, from nyc_long_roads.py. The script then holds back any street that would open joined to nothing.
 """
 from nyc_city_data import LAND_CROSSINGS
 
@@ -141,6 +141,7 @@ STREET_YEARS = {
         'McDonald Avenue': 1838, '3rd Avenue': 1840, 'Fort Hamilton Parkway': 1840, 'Hamilton Avenue': 1848,
         'Coney Island Avenue': 1850, 'New Utrecht Avenue': 1864, 'Rockaway Parkway': 1868, 'Cropsey Avenue': 1870,
         'Eastern Parkway': 1874, 'Ocean Parkway': 1876, 'Surf Avenue': 1880, 'Bay Parkway': 1895, 'Linden Boulevard': 1930,
+        'Meeker Avenue': 1838,      # (the turnpike to Newtown)
     },
     'Queens': {
         'Malt Drive': 2013, 'Bridge Plaza South': 1909, 'South Bridge Plaza': 1909, 'North Basin Road': 1940,
@@ -149,7 +150,7 @@ STREET_YEARS = {
         'Main Street': 1700, 'Kissena Boulevard': 1800, 'Rockaway Boulevard': 1800, 'Springfield Boulevard': 1800,
         'Guy R. Brewer Boulevard': 1800, 'Metropolitan Avenue': 1816, 'Astoria Boulevard': 1840, 'Vernon Boulevard': 1840,
         'Merrick Boulevard': 1853, 'Myrtle Avenue': 1853, 'Jackson Avenue': 1860, 'Borden Avenue': 1860,
-        'Northern Boulevard': 1860, 'Woodhaven Boulevard': 1860, 'Hillside Avenue': 1875, 'Rockaway Beach Boulevard': 1886,
+        'Northern Boulevard': 1860, 'Woodhaven Boulevard': 1668, 'Laurel Hill Boulevard': 1838, 'Hillside Avenue': 1875, 'Rockaway Beach Boulevard': 1886,
         'Queens Boulevard': 1910, 'Union Turnpike': 1925, 'Linden Boulevard': 1930, 'Francis Lewis Boulevard': 1935,
     },
     'Bronx': {
@@ -173,7 +174,7 @@ STREET_YEARS = {
         'Belleville Turnpike': 1794, 'Saint Georges Avenue': 1800, 'Frelinghuysen Avenue': 1800, 'Hempstead Turnpike': 1800,
         'Jericho Turnpike': 1802, 'Bergen Turnpike': 1804, 'Bloomfield Avenue': 1806, 'Springfield Avenue': 1806,
         'Paterson Plank Road': 1816, 'Newark-Jersey City Turnpike': 1795, 'Merrick Road': 1853, 'Broadway': 1703,
-        'Rockaway Turnpike': 1850, 'John F Kennedy Boulevard': 1895, 'Jersey Avenue': 1850,
+        'Rockaway Turnpike': 1808, 'John F Kennedy Boulevard': 1895, 'Jersey Avenue': 1850,
     },
 }
 

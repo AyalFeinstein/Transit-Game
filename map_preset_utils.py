@@ -852,6 +852,55 @@ def fill_population_in_regions(
     return result, len(filled)
 
 
+def ai_river_crossing_candidates(preset_name: str, game_map, max_points: int = 12, places: int = 60,
+                                 max_apart: float = 5.0, min_len: float = 0.55, min_population: int = 120) -> list:
+    """Ferry route candidates straight across the water between two of the ``places`` most populated
+    places (at most ``max_apart`` grid units from each other), from shore to shore, the busiest pairs
+    first. Finds the narrow rivers that ai_ferry_segment_candidates, which joins whole water cells, cannot."""
+    import math
+    from map_preset_loader import get_preset_miles_per_grid_unit, preset_is_point_in_water
+    memo = {}
+
+    def is_water(x: float, y: float) -> bool:
+        key = (round(x, 2), round(y, 2))
+        if key not in memo:
+            try:
+                memo[key] = bool(preset_is_point_in_water(preset_name, x, y, game_map, skip_osm=True))
+            except Exception:
+                memo[key] = False
+        return memo[key]
+
+    try:
+        inland = 20.0 / (1609.34 * float(get_preset_miles_per_grid_unit(preset_name) or 1.0))
+    except Exception:
+        inland = 0.02
+    people = sorted(((int(pop), float(x), float(y)) for (x, y), pop in (getattr(game_map, "population", None) or {}).items()
+                     if pop >= min_population), reverse=True)[:places]
+    pairs = sorted(((min(p, q), p + q, (ax, ay), (bx, by)) for i, (p, ax, ay) in enumerate(people)
+                    for q, bx, by in people[i + 1:] if min_len <= math.dist((ax, ay), (bx, by)) <= max_apart),
+                   reverse=True)
+    out = []
+    for _least, _both, a, b in pairs:
+        if len(out) >= max_points:
+            break
+        length = math.dist(a, b)
+        n = max(4, int(length / 0.04))
+        wet = [is_water(a[0] + (b[0] - a[0]) * i / n, a[1] + (b[1] - a[1]) * i / n) for i in range(n + 1)]
+        # (one crossing: water once, with land at both ends of it)
+        if wet[0] or wet[-1] or sum(1 for u, v in zip(wet, wet[1:]) if v and not u) != 1:
+            continue
+        first, last = wet.index(True), n - wet[::-1].index(True)
+        t0, t1 = (first - 1) / n - inland / length, (last + 1) / n + inland / length
+        ends = [(round(a[0] + (b[0] - a[0]) * t, 6), round(a[1] + (b[1] - a[1]) * t, 6))
+                for t in (max(0.0, t0), min(1.0, t1))]
+        if (math.dist(*ends) < min_len or any(is_water(*e) for e in ends)
+                or any(max(math.dist(ends[0], s[0]), math.dist(ends[1], s[1])) < 0.3
+                       or max(math.dist(ends[0], s[1]), math.dist(ends[1], s[0])) < 0.3 for s in out)):
+            continue
+        out.append(ends)
+    return out
+
+
 def ai_ferry_segment_candidates(preset_name: str, bounds: dict, game_map, max_points: int = 12,
                                 rng=None, min_population: int = 120, pop_radius: int = 3,
                                 min_len: float = 0.8, max_len: float = 4.8, start_near=None,
