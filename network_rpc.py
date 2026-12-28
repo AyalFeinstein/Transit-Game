@@ -13,8 +13,8 @@ which only builds plain data and classes defined by this project's modules.
 
 State broadcasts (``pack_game_state``) carry, besides the Game, the server Operations' own state
 (completed builds, news, global settings...) and, after End Year, the year-end summary. They keep
-each player, line and station the same Python object on the client from one broadcast to the next,
-so tabs and dialogs holding one stay current. Each call carries a random seed so the client's local
+each player, line, station and owned vehicle the same Python object on the client from one broadcast to
+the next, so tabs and dialogs holding one stay current. Each call carries a random seed so the client's local
 run and the server's run of it roll the same dice.
 """
 from __future__ import annotations
@@ -166,13 +166,48 @@ def _signature(obj):
     return None
 
 
+# Attribute holding a vehicle's own id, the same on the server and every client.
+VEHICLE_ID = '_vehicle_id'
+
+
+def _owned_vehicles(game):
+    """Every train, bus, boat, locomotive and railcar the companies own, those in a train included."""
+    for player in game.get_players() or []:
+        for pool in ('trainsets', 'buses', 'ferries', 'locomotives', 'railcars'):
+            for vehicle in getattr(player, pool, None) or []:
+                yield vehicle
+                if pool == 'trainsets':
+                    yield from (part for part in (getattr(vehicle, 'locomotive', None),
+                                                  *(getattr(vehicle, 'cars', None) or [])) if part is not None)
+
+
+def give_vehicles_ids(game) -> None:
+    """Give every owned vehicle an id of its own (a copy of one that has an id gets a new one). They look
+    alike and move about in their lists, so nothing else tells which one a client means."""
+    import uuid
+    seen = {}
+    for vehicle in _owned_vehicles(game):
+        vehicle_id = vehicle.__dict__.get(VEHICLE_ID)
+        if vehicle_id is None or seen.get(vehicle_id, vehicle) is not vehicle:
+            vehicle_id = vehicle.__dict__[VEHICLE_ID] = uuid.uuid4().hex
+        seen[vehicle_id] = vehicle
+
+
+def _vehicles_by_id(game) -> dict:
+    return {v.__dict__[VEHICLE_ID]: v for v in _owned_vehicles(game) if VEHICLE_ID in v.__dict__}
+
+
 class _CallPickler(pickle.Pickler):
+    # (a vehicle no company owns any more is still named by its id: the server says it is gone)
+    names_gone_vehicles = True
+
     def __init__(self, file, game, earlier_games=()):
         super().__init__(file, protocol=4)
         self._game = game
         self._games = [game, *earlier_games]
         self._paths = None
         self._signature_paths = None
+        self._vehicles = None
 
     def persistent_id(self, obj):
         if isinstance(obj, _PRIMITIVES) or not _is_game_object(obj):
@@ -186,6 +221,12 @@ class _CallPickler(pickle.Pickler):
         if isinstance(obj, Line) and isinstance(getattr(obj, 'name', None), str):
             if obj.name in self._game.get_map().get_lines_by_name():
                 return ('line', obj.name)
+        vehicle_id = obj.__dict__.get(VEHICLE_ID) if hasattr(obj, '__dict__') else None
+        if vehicle_id is not None:
+            if self._vehicles is None:
+                self._vehicles = _vehicles_by_id(self._game)
+            if vehicle_id in self._vehicles:
+                return ('vehicle', vehicle_id)
         key = id(obj)
         if self._paths is None:
             # The current game first; objects a dialog kept from a replaced state are
@@ -194,6 +235,8 @@ class _CallPickler(pickle.Pickler):
             for g in reversed(self._games):
                 self._paths.update(game_object_paths(g))
         path = self._paths.get(key)
+        if vehicle_id is not None and self.names_gone_vehicles and (path is None or path[:1] == (('a', 'players'),)):
+            return ('vehicle', vehicle_id)   # (it was a company's in an earlier state, and is not now)
         if path is None:
             # An object from an older state: the current game's object with the same identity.
             signature = _signature(obj)
@@ -245,6 +288,12 @@ class RestrictedUnpickler(pickle.Unpickler):
             if line is None:
                 raise pickle.UnpicklingError(f"Unknown line {value!r}")
             return line
+        if kind == 'vehicle':
+            vehicle = _vehicles_by_id(self._game).get(value)
+            if vehicle is None:
+                from moves import MoveError
+                raise MoveError("That vehicle is gone: it was sold or taken apart. The list you clicked was out of date.")
+            return vehicle
         if kind == 'path':
             try:
                 return resolve_game_path(self._game, value)
@@ -280,6 +329,7 @@ def decode_operations_call(game, data: dict, allowed=NETWORK_OPERATIONS) -> tupl
 class _ValuePickler(_CallPickler):
     """Writes what a server call returned: game objects as references (looked up in the client's
     copy of the same state), numpy numbers and arrays as plain Python ones."""
+    names_gone_vehicles = False   # (one just sold is sent as it is)
 
     def reducer_override(self, obj):
         try:
@@ -439,7 +489,8 @@ NETWORK_OPERATIONS_STATE = '_network_operations_state'
 
 def _identity_key(obj):
     """Key under which a client keeps one Python object for a player, line or station across state
-    broadcasts, or None (other objects are simply replaced by each broadcast)."""
+    broadcasts, or None (other objects are simply replaced by each broadcast; owned vehicles are
+    kept by their id, see _StatePickler)."""
     from player import Player
     from line import Line
     from station import Station
@@ -454,11 +505,13 @@ def _identity_key(obj):
 
 
 class _StatePickler(pickle.Pickler):
-    """Writes players, lines and stations as references plus their state, so the client can update
-    the objects it already has instead of replacing them (see unpack_game_state)."""
+    """Writes players, lines, stations and owned vehicles as references plus their state, so the client can
+    update the objects it already has instead of replacing them (see unpack_game_state)."""
 
-    def __init__(self, file):
+    def __init__(self, file, game):
         super().__init__(file, protocol=4)
+        give_vehicles_ids(game)
+        self._vehicles = _vehicles_by_id(game)
         self.keyed = {}  # identity key -> object written under it
         self.pending = []  # (key, object) whose state is still to be written
 
@@ -467,7 +520,10 @@ class _StatePickler(pickle.Pickler):
             return None
         key = _identity_key(obj)
         if key is None:
-            return None
+            vehicle_id = obj.__dict__.get(VEHICLE_ID) if hasattr(obj, '__dict__') else None
+            if vehicle_id is None or self._vehicles.get(vehicle_id) is not obj:
+                return None
+            key = ('vehicle', vehicle_id)
         known = self.keyed.get(key)
         if known is None:
             self.keyed[key] = obj
@@ -482,7 +538,7 @@ def pack_game_state(game, operations=None, year_end_result=None) -> bytes:
     """Pickle the game together with the server Operations' extra state and, after End Year, the
     year-end result (pickled together so the players and lines they name are the game's own).
 
-    With ``operations`` (the server's broadcasts) players, lines and stations are written as
+    With ``operations`` (the server's broadcasts) players, lines, stations and owned vehicles are written as
     references followed by their state; ``unpack_game_state`` updates the client's existing
     objects in place, so a tab or dialog holding one keeps seeing the current state.
     """
@@ -492,7 +548,7 @@ def pack_game_state(game, operations=None, year_end_result=None) -> bytes:
     if year_end_result is not None:
         state['year_end_result'] = year_end_result
     buf = io.BytesIO()
-    pickler = _StatePickler(buf)
+    pickler = _StatePickler(buf, game)
     pickler.dump({'game': game, 'operations_state': state, 'kept_objects': True})
     while pickler.pending:
         key, obj = pickler.pending.pop()
@@ -508,7 +564,7 @@ def year_end_result_of(game):
     return state.get('year_end_result') if isinstance(state, dict) else None
 
 
-# The client's player, line and station objects by identity key (kept while anything uses them).
+# The client's player, line, station and vehicle objects by identity key (kept while anything uses them).
 _kept_objects = weakref.WeakValueDictionary()
 
 
@@ -529,7 +585,7 @@ class _StateUnpickler(pickle.Unpickler):
 def unpack_game_state(data: bytes):
     """The Game from ``pack_game_state`` data, carrying its Operations state (see take_operations_state).
 
-    Players, lines and stations the client already has are the same objects afterwards, with the
+    Players, lines, stations and owned vehicles the client already has are the same objects afterwards, with the
     server's current state.
     """
     if data[:1] == b'\x78':   # (zlib; a pickle starts with 0x80)

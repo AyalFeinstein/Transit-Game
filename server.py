@@ -595,12 +595,15 @@ BUILD_QUEUE_METHODS = frozenset({'cancel_build', 'assign_workers_to_build', 'reo
 
 def handle_operations_call(ui, player, action_data):
     """Run a client's Operations call on the server's game, as that client's player."""
+    from moves import MoveError
     from network_rpc import decode_operations_call, lines_in_call, players_in_call
     if getattr(player, 'is_eliminated', False):
         return {'success': False, 'eliminated': True,
                 'message': 'Your company is out of the game: you can watch, but not act.'}
     try:
         method, args, kwargs = decode_operations_call(ui.get_game(), action_data)
+    except MoveError as e:   # (e.g. a vehicle sold meanwhile)
+        return {'success': False, 'message': str(e), 'error_kind': 'MoveError'}
     except Exception as e:
         return {'success': False, 'message': f'Rejected action: {e}'}
     # A player may only act for themselves (the first player argument is the one acting)
