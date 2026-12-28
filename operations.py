@@ -5155,7 +5155,17 @@ class Operations:
             floor = SCHEDULE_MIN_NONZERO_FREQUENCY
             if p == 'peak':
                 floor = max(floor, float(AI_MIN_PEAK_FREQUENCY))   # (riders will not wait hours for a train)
-            out[p] = min(target, max(needed, current * revenue / cost, floor))
+            cut = min(target, max(needed, current * revenue / cost, floor))
+            out[p] = cut
+            if p == CAPACITY_PERIOD and cut < min(target, current) - 1e-9:
+                # Fewer trains also drive riders away: a cut that would lose more in fares than it
+                # saves in running costs is not made (the peak only).
+                try:
+                    from ai import ai_timetable_cut_loss
+                    if ai_timetable_cut_loss(self, line, p, current, cut, revenue, price, hours) > 0:
+                        out[p] = min(target, current)
+                except Exception:
+                    pass
         return out
 
     def _ai_full_service_targets(self, line: Line) -> dict:

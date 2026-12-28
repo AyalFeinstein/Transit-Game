@@ -1848,9 +1848,11 @@ def _ai_serve_every_line(ops, player) -> list:
 
 def _ai_run_planned_fleets(ops, player) -> None:
     """A line planned to pay with several vehicles opens with them: once it runs its first one it gets
-    the rest, while the money above AI_EARLY_EXPANSION_RESERVE lasts, and a timetable for them."""
+    the rest, while the money above AI_EARLY_EXPANSION_RESERVE lasts, and a timetable for them. Only a
+    company that made money last year takes trains on the plan's word: others wait for riders."""
     from game_presets import AI_EARLY_EXPANSION_RESERVE
     planned = dict(getattr(player, '_ai_fleet_planned', None) or {})
+    profitable = float(getattr(player, 'last_year_net', 0) or 0) > 0
     game_map = ops.get_map()
     lines = game_map.get_lines_by_name() or {}
     reserve = int(ops.inflate_economic_value(AI_EARLY_EXPANSION_RESERVE, max_factor=10.0))
@@ -1864,7 +1866,8 @@ def _ai_run_planned_fleets(ops, player) -> None:
             continue
         planned.pop(name)
         before = len(line.vehicles)
-        while len(line.vehicles) < fleet and _ai_add_vehicle_to_full_line(ops, player, game_map, name, line, reserve):
+        while len(line.vehicles) < fleet and _ai_add_vehicle_to_full_line(
+                ops, player, game_map, name, line, reserve, worth_it=profitable):
             pass
         if len(line.vehicles) > before:
             for period, share in (('peak', 1.0), ('off_peak', 0.5)):
@@ -5151,18 +5154,24 @@ AI_CROWDING_RELIEF_MIN_SHARE = 0.10
 # Cash the company keeps when buying capacity for full lines.
 AI_FULL_LINE_CASH_RESERVE = 5000
 # A line whose timetable already runs as often as its vehicles allow gets more vehicles when the
-# extra riders' fares would beat their cost (_ai_more_service_pays; more service brings more
+# extra riders' fares would beat their cost (_ai_best_service_growth; more service brings more
 # riders, not only room for the ones it has): up to AI_SERVICE_GROWTH_MAX_NEW_VEHICLES a turn,
 # until its peak service reaches AI_SERVICE_GROWTH_TARGET_PEAK trains an hour.
-AI_SERVICE_GROWTH_MAX_NEW_VEHICLES = 2
+AI_SERVICE_GROWTH_MAX_NEW_VEHICLES = 4
 AI_SERVICE_GROWTH_TARGET_PEAK = 8.0
-# Riders wait for a line only if it comes often; a line run rarely loses riders to walking. A line
-# running below AI_SERVICE_GROWTH_TARGET_PEAK at the peak gets AI_SERVICE_TRIAL_VEHICLES more
-# vehicles when the ridership model expects the extra riders' fares to beat the extra running
-# costs, vehicle upkeep and a share of the vehicles' price (1 / AI_SERVICE_TRIAL_PAYBACK_YEARS a
-# year) by AI_SERVICE_TRIAL_MARGIN. The new service is then not cut for AI_SERVICE_TRIAL_YEARS
-# years, so riders have time to come.
-AI_SERVICE_TRIAL_VEHICLES = 2
+# Riders wait for a line only if it comes often; a line run rarely loses riders to walking. For a
+# line running below AI_SERVICE_GROWTH_TARGET_PEAK at the peak the company compares running its own
+# vehicles as often as they can go with doing so and adding each number of vehicles up to
+# AI_SERVICE_GROWTH_MAX_NEW_VEHICLES, and picks the one that adds the most profit: the extra riders'
+# fares (ridership model) must beat the extra running costs, vehicle upkeep, engineers and a share of
+# the vehicles' price (1 / AI_SERVICE_TRIAL_PAYBACK_YEARS a year) by AI_SERVICE_TRIAL_MARGIN. The new
+# service is then not cut for AI_SERVICE_TRIAL_YEARS years, so riders have time to come.
+# The model is least sure of lines that hardly run: it never counts on more than
+# AI_SERVICE_MAX_RIDER_GROWTH times last year's riders.
+AI_SERVICE_MAX_RIDER_GROWTH = 8.0
+# A company that made money last year keeps this share of a year's costs when it buys vehicles for
+# more service (its fares pay the rest); one that lost money keeps the whole year.
+AI_GROWTH_RESERVE_SHARE_PROFITABLE = 0.33
 AI_SERVICE_TRIAL_PAYBACK_YEARS = 5
 AI_SERVICE_TRIAL_MARGIN = 1.2
 AI_SERVICE_TRIAL_YEARS = 2
@@ -5304,8 +5313,11 @@ def _ai_buy_road_or_water_vehicle(ops, player, cls, attr: str, reserve: int):
     return None
 
 
-def _ai_add_vehicle_to_full_line(ops, player, game_map, line_name: str, line, reserve: int) -> bool:
-    """Put one more vehicle on the line (a spare one, else buy one). True if the line got one."""
+def _ai_add_vehicle_to_full_line(ops, player, game_map, line_name: str, line, reserve: int, *,
+                                 worth_it: bool = False) -> bool:
+    """Put one more vehicle on the line (a spare one, else buy one). True if the line got one.
+    ``worth_it``: the caller has worked out that it pays with the riders more service brings, so a
+    train is not judged again by last year's riders alone (_ai_trainset_purchase_pays)."""
     from vehicle import Bus as BusVehicle, Ferry as FerryVessel
     current_year = ops.get_year()
     before = len(getattr(line, 'vehicles', None) or [])
@@ -5328,7 +5340,7 @@ def _ai_add_vehicle_to_full_line(ops, player, game_map, line_name: str, line, re
     wanted = _ai_line_vehicle_class(line_name, line)
     if not _ai_owns_free_vehicle_of_class(ops, player, wanted):
         if int(ops.get_player_money(player)) > reserve:
-            _ai_buy_vehicle_for_line(ops, player, line, wanted)
+            _ai_buy_vehicle_for_line(ops, player, line, wanted, worth_it=worth_it)
     _ai_try_assign_trainset_to_line(ops, player, game_map, line_name, require_empty_line=False)
     return len(getattr(line, 'vehicles', None) or []) > before
 
@@ -5467,6 +5479,21 @@ def ai_timetable_gain(ops, line, period: str, current: float, proposed: float,
     return float(period_revenue) * (more / now - 1.0) - extra_cost
 
 
+def ai_timetable_cut_loss(ops, line, period: str, current: float, cut: float,
+                          period_revenue: float, price_per_train_hour: float, hours: float) -> float:
+    """Profit a year the line loses in ``period`` by running only ``cut`` trains/hour instead of
+    ``current``: the fares of the riders the ridership model expects to leave, less the running
+    cost saved. Negative when the cut pays."""
+    busy_now = float(line.busy_vehicles(period, current))
+    busy_cut = float(line.busy_vehicles(period, cut))
+    saved = max(0.0, busy_now - busy_cut) * float(hours) * float(price_per_train_hour)
+    now = _ai_line_riders_with_vehicles(ops, line, busy_now)
+    if now <= 0:
+        return -saved
+    left = min(1.0, _ai_line_riders_with_vehicles(ops, line, max(busy_cut, 1e-3)) / now)
+    return float(period_revenue) * (1.0 - left) - saved
+
+
 def _ai_line_service_return(ops, line_name: str, line) -> float:
     """What last year's riders paid on the line for each dollar its trains cost to run then
     (0 when unknown)."""
@@ -5490,7 +5517,8 @@ def _ai_line_service_return(ops, line_name: str, line) -> float:
 
 def _ai_growth_cash_reserve(ops, player) -> float:
     """Money the company keeps when it buys vehicles for more service: a year of its costs
-    (taxes, upkeep, workers and running its trains), at least AI_FULL_LINE_CASH_RESERVE."""
+    (taxes, upkeep, workers and running its trains), or AI_GROWTH_RESERVE_SHARE_PROFITABLE of it when
+    it made money last year; at least AI_FULL_LINE_CASH_RESERVE."""
     year = int(ops.get_year())
     try:
         costs = float(ops.estimate_annual_costs_for_player(player, year + 1) or 0)
@@ -5500,6 +5528,8 @@ def _ai_growth_cash_reserve(ops, player) -> float:
         costs += float(ops.game.calc_resource_costs(player, year, line_parts=ops.line_service_parts) or 0)
     except Exception:
         pass
+    if float(getattr(player, 'last_year_net', 0) or 0) > 0:
+        costs *= AI_GROWTH_RESERVE_SHARE_PROFITABLE
     return max(float(AI_FULL_LINE_CASH_RESERVE), costs)
 
 
@@ -5532,64 +5562,93 @@ def _ai_line_riders_with_vehicles(ops, line, vehicles: float) -> float:
         return 0.0
 
 
-def _ai_more_service_pays(ops, player, line_name: str, line) -> bool:
-    """Would AI_SERVICE_TRIAL_VEHICLES more vehicles on the line pay (see AI_SERVICE_TRIAL_*)?
-    Last year's riders are scaled by how much the ridership model expects more service to add."""
-    from game_presets import CAPACITY_PERIOD
-    n = len(getattr(line, 'vehicles', None) or [])
-    if n <= 0:
-        return False
+def _ai_best_service_growth(ops, player, line_name: str, line,
+                            most: int = AI_SERVICE_GROWTH_MAX_NEW_VEHICLES) -> Optional[int]:
+    """How many more vehicles the line should get, every one of its vehicles then running as often as
+    it can at the peak: 0 (only run its own more often) up to ``most``,
+    whichever adds the most profit a year (see AI_SERVICE_TRIAL_*). None when more service would not
+    pay, or cannot be paid for. Last year's peak riders are scaled by how many more the ridership
+    model expects than with the service that ran."""
+    from game_presets import CAPACITY_PERIOD, HOURS_PER_YEAR, SCHEDULE_PERIOD_YEAR_FRACTIONS
+    vehicles = list(getattr(line, 'vehicles', None) or [])
+    n = len(vehicles)
+    if n <= 0 or not hasattr(line, 'busy_vehicles'):
+        return None
     try:
         history = ops._year_end_history()
         last = history.get(max(history)) if history else None
     except Exception:
         last = None
-    riders = int(((last or {}).get('ridership') or {}).get(line_name, 0) or 0)
+    riders = float(((last or {}).get('ridership') or {}).get(line_name, 0) or 0)
     if riders <= 0:
-        return False   # (no riders seen yet: nothing to scale the model by)
+        return None   # (no riders seen yet: nothing to scale the model by)
     # A line not running right now (its timetable empty, e.g. while its vehicles change during the
     # turn) has no running cost to compare with, and last year's riders came from another fleet:
     # decide once it runs again.
-    if float(ops.get_line_operating_cost(line) or 0) <= 0:
-        return False
-    now = _ai_line_riders_with_vehicles(ops, line, n)
-    more = _ai_line_riders_with_vehicles(ops, line, n + AI_SERVICE_TRIAL_VEHICLES)
-    seats = float(ops.get_line_annual_capacity(line) or 0)
-    if seats > 0:   # (no more riders than seats)
-        now, more = min(now, seats), min(more, seats * (n + AI_SERVICE_TRIAL_VEHICLES) / n)
-    if now <= 0 or more <= now:
-        return False
-    base = riders
-    fare = float(ops.get_line_fare(line) or 0)
+    busy = float(line.busy_vehicles(CAPACITY_PERIOD))
+    if busy <= 0 or float(ops.get_line_operating_cost(line) or 0) <= 0:
+        return None
+    # Only the peak's service grows: only its riders do.
+    by_period = (getattr(ops, 'last_line_period_riders', None) or {}).get(line_name) or {}
+    counted = sum(float(v or 0) for v in by_period.values())
+    if counted > 0:
+        riders *= float(by_period.get(CAPACITY_PERIOD, 0) or 0) / counted
+    now = _ai_line_riders_with_vehicles(ops, line, busy)
+    if now <= 0 or riders <= 0:
+        return None
+    year = int(ops.get_year())
+    hours = SCHEDULE_PERIOD_YEAR_FRACTIONS.get(CAPACITY_PERIOD, 0) * HOURS_PER_YEAR
+    per_vehicle_run = hours * float(ops.get_schedule_operating_cost_per_train_hour(year, line) or 0)
     # (what is left of the fares after income tax)
-    extra_revenue = base * (more / now - 1.0) * fare * ops.fare_keep_share(player, against_costs=True)
-    # Running costs grow with the extra vehicles kept busy; each also pays upkeep and its price.
-    run_cost = float(ops.get_line_operating_cost(line) or 0)
-    extra_run = run_cost * AI_SERVICE_TRIAL_VEHICLES / n
-    sample = (getattr(line, 'vehicles', None) or [None])[0]
+    fare = float(ops.get_line_fare(line) or 0) * ops.fare_keep_share(player, against_costs=True)
+    full = max(busy, float(line.busy_vehicles(CAPACITY_PERIOD, line.get_max_frequency_per_hour(CAPACITY_PERIOD))))
+    full_share = full / n   # (of its vehicles, how much the fullest timetable keeps running)
+    seats = float((ops.get_line_capacity_by_period(line) or {}).get(CAPACITY_PERIOD, 0) or 0)
+    sample = vehicles[0]
     upkeep = float(sample.get_maitnance_costs() or 0) if hasattr(sample, 'get_maitnance_costs') else 0.0
     upkeep += ops.train_line_upkeep(sample) + _ai_train_rent(ops, line)
     price = 0.0
     try:
         offers = _ai_vehicle_offers(ops, player, line, _ai_line_vehicle_class(line_name, line))
         if offers:
-            price = float(ops.get_effective_marketplace_price_for_player(player, offers[0].get_price(ops.get_year())))
+            price = float(ops.get_effective_marketplace_price_for_player(player, offers[0].get_price(year)))
     except Exception:
         price = 0.0
-    extra_cost = extra_run + AI_SERVICE_TRIAL_VEHICLES * (upkeep + price / AI_SERVICE_TRIAL_PAYBACK_YEARS)
-    new_engineers = max(0, AI_SERVICE_TRIAL_VEHICLES - max(0, _ai_spare_engineers(ops, player)))
-    extra_cost += new_engineers * _ai_engineer_annual_cost(ops, int(ops.get_year()), player)
-    if extra_revenue <= AI_SERVICE_TRIAL_MARGIN * extra_cost:
-        return False
-    # Only with money to spare: after buying, a year of the company's costs is still covered.
-    spend = AI_SERVICE_TRIAL_VEHICLES * price + extra_run
-    return float(ops.get_player_money(player)) - spend >= _ai_growth_cash_reserve(ops, player)
+    engineer = _ai_engineer_annual_cost(ops, year, player)
+    spare_engineers = max(0, _ai_spare_engineers(ops, player))
+    money, reserve = float(ops.get_player_money(player)), _ai_growth_cash_reserve(ops, player)
+    top = float(line.get_max_frequency_per_hour(CAPACITY_PERIOD) or 0)
+    best, best_gain = None, 0.0
+    for added in range(0, most + 1):
+        if added and top * (n + added - 1) / n >= AI_SERVICE_GROWTH_TARGET_PEAK:
+            break   # (often enough without this one)
+        running = (n + added) * full_share
+        if running <= busy * 1.02:
+            continue
+        extra_run = (running - busy) * per_vehicle_run
+        new_engineers = max(0, added - spare_engineers)
+        if added:
+            # Only with money to spare after buying.
+            if money - added * price - extra_run - new_engineers * engineer < reserve:
+                break
+        elif money < 2.0 * extra_run:
+            continue   # (nothing to buy: its fares come in as the trains run)
+        growth = min(AI_SERVICE_MAX_RIDER_GROWTH, _ai_line_riders_with_vehicles(ops, line, running) / now)
+        expected = riders * growth
+        if seats > 0:   # (no more riders than seats)
+            expected = min(expected, max(riders, seats * running / busy))
+        extra_fares = (expected - riders) * fare
+        extra_cost = extra_run + added * (upkeep + price / AI_SERVICE_TRIAL_PAYBACK_YEARS) + new_engineers * engineer
+        gain = extra_fares - extra_cost
+        if extra_fares > AI_SERVICE_TRIAL_MARGIN * extra_cost and gain > best_gain:
+            best, best_gain = added, gain
+    return best
 
 
 def _ai_grow_paying_lines(ops, player, game_map) -> list:
-    """Lines that pay well for their running costs but already run as often as their vehicles
-    allow get more vehicles and the most service at the peak those allow (best-paying lines
-    first, keeping AI_FULL_LINE_CASH_RESERVE). Returns a summary per line."""
+    """Lines whose riders would pay for more service get it (_ai_best_service_growth): their own
+    vehicles run as often as they can at the peak, and more vehicles are added where those pay too
+    (best-paying lines first, keeping _ai_growth_cash_reserve). Returns a summary per line."""
     from game_presets import CAPACITY_PERIOD
     if not game_map:
         return []
@@ -5602,38 +5661,30 @@ def _ai_grow_paying_lines(ops, player, game_map) -> list:
         if ops.is_line_damaged(line) if hasattr(ops, 'is_line_damaged') else False:
             continue
         top = float(line.get_max_frequency_per_hour(CAPACITY_PERIOD) or 0)
-        if top <= 0 or top >= AI_SERVICE_GROWTH_TARGET_PEAK:
+        if top <= 0:
             continue
-        current = float(_ai_planned_schedule(ops, line).get(CAPACITY_PERIOD, 0) or 0)
-        if current < 0.9 * top:
-            # Its own vehicles can still run more often: run them (riders come with service).
-            if _ai_more_service_pays(ops, player, ln, line):
-                _ai_set_schedule(ops, line, CAPACITY_PERIOD, AI_SCHEDULE_MAX)
-                line._ai_service_trial_year = int(ops.get_year())
+        wanted = _ai_best_service_growth(ops, player, ln, line)
+        if wanted is None:
             continue
-        # More vehicles only when the extra riders' fares beat what the vehicles cost (more
-        # service only when it adds profit); best-paying lines first.
-        if _ai_more_service_pays(ops, player, ln, line):
-            candidates.append((-_ai_line_service_return(ops, ln, line), ln, line))
+        candidates.append((-_ai_line_service_return(ops, ln, line), ln, line, wanted))
     summary = []
-    # Growth spends only money the company can spare: a year of its costs stays in hand.
+    # Growth spends only money the company can spare.
     reserve = int(_ai_growth_cash_reserve(ops, player))
-    for _r, ln, line in sorted(candidates, key=lambda c: (c[0], c[1])):
+    for _r, ln, line, wanted in sorted(candidates, key=lambda c: (c[0], c[1])):
         if _ai_turn_time_low(ops, 10.0):
             break
         added = 0
-        for _ in range(AI_SERVICE_GROWTH_MAX_NEW_VEHICLES):
-            # (the vehicle and a year of running it must fit above the reserve)
+        for _ in range(wanted):
             if int(ops.get_player_money(player)) - _ai_cheapest_vehicle_price(ops, player, ln, line) <= reserve:
                 break
-            if float(line.get_max_frequency_per_hour(CAPACITY_PERIOD) or 0) >= AI_SERVICE_GROWTH_TARGET_PEAK:
-                break
-            if not _ai_add_vehicle_to_full_line(ops, player, game_map, ln, line, reserve):
+            if not _ai_add_vehicle_to_full_line(ops, player, game_map, ln, line, reserve, worth_it=True):
                 break
             added += 1
-        if added:
+        # (nothing bought: its own vehicles run in full only where that alone pays)
+        if added or wanted == 0 or _ai_best_service_growth(ops, player, ln, line, most=0) is not None:
             _ai_set_schedule(ops, line, CAPACITY_PERIOD, AI_SCHEDULE_MAX)
             line._ai_service_trial_year = int(ops.get_year())
+        if added:
             summary.append({'line': ln, 'vehicles': added, 'return': round(-_r, 1),
                             'peak': float(line.get_max_frequency_per_hour(CAPACITY_PERIOD) or 0)})
     return summary
@@ -5738,7 +5789,8 @@ def _ai_try_express_line(ops, player, game_map) -> Optional[dict]:
         _ai_serve_every_line(ops, player)
         express = lines[new_name]
         while not moved and 0 < len(express.vehicles) < fleet:
-            if not _ai_add_vehicle_to_full_line(ops, player, game_map, new_name, express, int(reserve)):
+            if not _ai_add_vehicle_to_full_line(
+                    ops, player, game_map, new_name, express, int(reserve), worth_it=True):
                 break
         if express.vehicles:
             for period, share in busy.items():
@@ -6454,8 +6506,10 @@ def _ai_vehicle_offers(ops, player, line, wanted: str, *, only_matching: bool = 
     return [o[3] for o in sorted(offers, key=lambda o: (o[0], o[1], o[2]))]
 
 
-def _ai_buy_vehicle_for_line(ops, player, line, wanted: str, *, only_matching: bool = False) -> bool:
-    """Buy the best-suited affordable vehicle for the line. True if one was bought."""
+def _ai_buy_vehicle_for_line(ops, player, line, wanted: str, *, only_matching: bool = False,
+                             worth_it: bool = False) -> bool:
+    """Buy the best-suited affordable vehicle for the line. True if one was bought. ``worth_it``:
+    see _ai_buy_vehicle_sale."""
     refused = {}   # (model: the least price it would not pay at; other copies as dear are not tried)
     for sale in _ai_vehicle_offers(ops, player, line, wanted, only_matching=only_matching):
         item = sale.get_item()
@@ -6465,15 +6519,16 @@ def _ai_buy_vehicle_for_line(ops, player, line, wanted: str, *, only_matching: b
         price = float(sale.get_price(ops.get_year()) or 0)
         if model in refused and price >= refused[model]:
             continue
-        if _ai_buy_vehicle_sale(ops, player, sale):
+        if _ai_buy_vehicle_sale(ops, player, sale, worth_it=worth_it):
             return True
         refused[model] = price
     return False
 
 
-def _ai_buy_vehicle_sale(ops, player, sale, budget_share: float = 0.5) -> bool:
+def _ai_buy_vehicle_sale(ops, player, sale, budget_share: float = 0.5, *, worth_it: bool = False) -> bool:
     """Buy a marketplace vehicle; a self-propelled locomotive becomes a one-unit trainset, and a
-    multiple unit is bought as large as the budget allows (half the company's money)."""
+    multiple unit is bought as large as the budget allows (half the company's money).
+    ``worth_it``: the caller already knows that a train pays, counting the riders it will bring."""
     from vehicle import Locomotive, Trainset, is_multiple_unit
     item = sale.get_item() if hasattr(sale, 'get_item') else None
     unit_size = None
@@ -6485,7 +6540,7 @@ def _ai_buy_vehicle_sale(ops, player, sale, budget_share: float = 0.5) -> bool:
         unit_size, price, train = choice
     elif isinstance(item, Locomotive):
         train = Trainset(locomotive=item, cars=[])
-    if isinstance(train, Trainset):
+    if isinstance(train, Trainset) and not worth_it:
         # A train is bought only when it will pay (a line that has none, or a profit gain that
         # repays its price): every trainset costs upkeep and property tax, used or not.
         try:
@@ -6857,9 +6912,42 @@ def _ai_additional_trainset_net(ops, line, year: int, trainset=None, already=(),
     return net
 
 
+def _ai_more_frequent_fares(ops, line, fleet: int) -> float:
+    """Extra fares a year (before tax) from the riders one vehicle more than ``fleet`` should attract
+    by coming more often at the peak: last year's peak riders scaled by the ridership model, within
+    the seats. 0 once the line runs AI_SERVICE_GROWTH_TARGET_PEAK trains an hour, or when unknown."""
+    from game_presets import CAPACITY_PERIOD
+    n = len(getattr(line, 'vehicles', None) or [])
+    if n <= 0 or not hasattr(line, 'busy_vehicles'):
+        return 0.0
+    top = float(line.get_max_frequency_per_hour(CAPACITY_PERIOD) or 0)
+    busy = float(line.busy_vehicles(CAPACITY_PERIOD))
+    if top <= 0 or busy <= 0 or top * fleet / n >= AI_SERVICE_GROWTH_TARGET_PEAK:
+        return 0.0
+    history = ops._year_end_history()
+    last = (history.get(max(history)) or {}) if history else {}
+    riders = float((last.get('ridership') or {}).get(line.name, 0) or 0)
+    by_period = (getattr(ops, 'last_line_period_riders', None) or {}).get(line.name) or {}
+    counted = sum(float(v or 0) for v in by_period.values())
+    if counted > 0:
+        riders *= float(by_period.get(CAPACITY_PERIOD, 0) or 0) / counted
+    now = _ai_line_riders_with_vehicles(ops, line, busy)
+    if riders <= 0 or now <= 0:
+        return 0.0
+    share = float(line.busy_vehicles(CAPACITY_PERIOD, top)) / n
+    seats = float((ops.get_line_capacity_by_period(line) or {}).get(CAPACITY_PERIOD, 0) or 0)
+
+    def expected(vehicles):
+        growth = min(AI_SERVICE_MAX_RIDER_GROWTH, _ai_line_riders_with_vehicles(ops, line, vehicles * share) / now)
+        carried = riders * growth
+        return min(carried, max(riders, seats * vehicles * share / busy)) if seats > 0 else carried
+    return max(0.0, expected(fleet + 1) - expected(fleet)) * float(ops.get_line_fare(line) or 0)
+
+
 def _ai_trainset_fares_less_costs(ops, line, year: int, trainset=None, already=()) -> Optional[float]:
-    """Extra fare revenue at full service (demand held at last year's ridership) with one more
-    trainset on the line, minus that trainset's real yearly cost (maintenance, fuel, property
+    """Extra fare revenue at full service with one more trainset on the line (the larger of what it
+    brings with demand held at last year's ridership, more seats for the same riders, and what the
+    riders its more frequent service should attract pay, _ai_more_frequent_fares), minus that trainset's real yearly cost (maintenance, fuel, property
     tax, rent for other companies' track). None when the line has no ridership record yet."""
     try:
         demand = _ai_line_demand(ops, line)
@@ -6881,7 +6969,8 @@ def _ai_trainset_fares_less_costs(ops, line, year: int, trainset=None, already=(
         more = ops.estimate_line_gross_at_full_service(
             line, year, vehicles=base + [extra], demand=demand,
         )
-        return (float(more - now) * ops.fare_keep_share(getattr(line, 'owner', None), year, against_costs=True)
+        extra_fares = max(float(more - now), _ai_more_frequent_fares(ops, line, len(base)))
+        return (extra_fares * ops.fare_keep_share(getattr(line, 'owner', None), year, against_costs=True)
                 - float(ops.trainset_annual_cost(extra, year)) - ops.train_line_upkeep(extra, year)
                 - _ai_train_rent(ops, line, year))
     except Exception:
