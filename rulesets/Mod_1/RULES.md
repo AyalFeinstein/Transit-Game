@@ -163,7 +163,7 @@ You can build several kinds of lines depending on the map preset. Each mode has 
 - **Locomotives**: Individual locomotives
 - **Ferries**: Water-only vehicles
 - **Railcars**: Passenger cars to attach to locomotives
-- **Resources**: Fuel costs (Coal, Wood, Oil, Electricity, Food)
+- **Resources**: Fuel costs (Coal, Wood, Oil, Electricity, Gasoline, Hydrogen, Food)
 - **Workers**: Engineers, construction workers, maintenance workers, lawyers
 
 ### Sales and Pricing
@@ -436,6 +436,7 @@ You can build several kinds of lines depending on the map preset. Each mode has 
 - Boats restock on their own each year: every boat model on sale gets **3** more copies, up to **4** in stock
 
 ### Giving money
+- An AI company buying a **boat** picks the one its ferry line should earn the most with: the riders expected at the boat's **speed** and with its seats, less its running, upkeep and a fifth of its price a year
 - An AI company buys no bus or boat while it has a spare one of that kind. It puts a spare one on a line that already runs vehicles only where the extra riders would pay for running it, its upkeep and an engineer, and sells those that have run on no line for a year, keeping one for each of its lines with no vehicle (at least one of each kind)
 - AI companies take their turns one after another, and a different one goes **first** each year, so each gets its share of first picks of the workers and vehicles for sale
 - While AI companies take their turns, the **Finance** tab shows forecasts with the riders expected as the year began; they are updated once every AI has finished

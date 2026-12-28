@@ -947,6 +947,13 @@ Water-only vehicles that cannot traverse land. Used for ferry lines.
 - Quality: 6.0
 - Fast battery-electric catamaran
 
+### Sea Change Hydrogen Ferry (2024)
+- Fuel: Hydrogen
+- Top Speed: 17 mph, Average: 14 mph
+- Capacity: 75 passengers
+- Quality: 6.5
+- Small, comfortable fuel-cell ferry; its fuel is dear until 2040
+
 ## Vehicle Selection Guide
 
 ### Early Game (1830-1850)

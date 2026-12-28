@@ -32,3 +32,8 @@ class Food(Resource):
 class Gasoline(Resource):
     def __init__(self):
         super().__init__('Gasoline')
+
+
+class Hydrogen(Resource):
+    def __init__(self):
+        super().__init__('Hydrogen')

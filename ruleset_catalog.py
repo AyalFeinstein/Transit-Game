@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 from typing import Any, Optional
 
-from game_resource import Coal, Electricity, Food, Gasoline, Oil, Wood
+from game_resource import Coal, Electricity, Food, Gasoline, Hydrogen, Oil, Wood
 from vehicle import Bus, Ferry, Locomotive, Railcar
 
 _FUEL_BY_NAME = {
@@ -15,6 +15,7 @@ _FUEL_BY_NAME = {
     "Electricity": Electricity,
     "Food": Food,
     "Gasoline": Gasoline,
+    "Hydrogen": Hydrogen,
 }
 
 
