@@ -1,5 +1,5 @@
 from vehicle import Locomotive, Railcar, Ferry, Bus
-from game_resource import Coal, Wood, Oil, Electricity, Food, Gasoline
+from game_resource import Coal, Wood, Oil, Electricity, Food, Gasoline, Hydrogen
 
 # Local Passenger Rail Locomotives - Historically Accurate
 
@@ -314,6 +314,8 @@ river_class_ferry = Ferry(name="NYC Ferry River-class", object_id=19, fuel=Oil()
 ollis_ferry = Ferry(name="Ollis-class Ferry", object_id=19, fuel=Oil(), miles_per_unit=0.5, top_speed=21, average_speed=17, capacity=1150, maitnance_costs=290, year_introduced=2022, quality=5.8, base_price=1250)
 
 medstraum_ferry = Ferry(name="MS Medstraum Electric Catamaran", object_id=19, fuel=Electricity(), miles_per_unit=1.2, top_speed=26, average_speed=21, capacity=147, maitnance_costs=130, year_introduced=2022, quality=6.0, base_price=380)
+
+sea_change_ferry = Ferry(name="Sea Change Hydrogen Ferry", object_id=19, fuel=Hydrogen(), miles_per_unit=1.0, top_speed=17, average_speed=14, capacity=75, maitnance_costs=70, year_introduced=2024, quality=6.5, base_price=220)
 
 """ Bus Vehicles """
 early_motor_bus = Bus(name="Benz Motor Omnibus", object_id=21, fuel=Gasoline(), miles_per_unit=0.1, top_speed=15, average_speed=10, capacity=25, maitnance_costs=20, year_introduced=1895, quality=1.5, base_price=180)

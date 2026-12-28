@@ -1832,7 +1832,7 @@ def _ai_serve_every_line(ops, player) -> list:
                     break
         if not ok and _line_is_ferry(line):
             from vehicle import Ferry as FerryVessel
-            if _ai_buy_road_or_water_vehicle(ops, player, FerryVessel, 'ferries', 0) is not None:
+            if _ai_buy_road_or_water_vehicle(ops, player, FerryVessel, 'ferries', 0, line) is not None:
                 ok = _ai_assign_vehicle(ops, player, game_map, name, line)
         if not ok:
             continue
@@ -5283,9 +5283,53 @@ def _ai_spare_road_or_water_vehicle(player, game_map, attr: str, cls):
     return None
 
 
-def _ai_buy_road_or_water_vehicle(ops, player, cls, attr: str, reserve: int):
-    """Buy the bus or boat with the most seats per dollar; returns it or None. None is bought while
-    the company has a spare one: that one could not be used either (for want of an engineer, say)."""
+def _ai_vehicle_upkeep(vehicle) -> float:
+    """What the vehicle's own maintenance costs a year. (A trainset's already counts
+    VEHICLE_MAINTENANCE_COST_MULTIPLIER; a bus's or boat's is charged with its line's.)"""
+    from game_presets import VEHICLE_MAINTENANCE_COST_MULTIPLIER
+    from vehicle import Trainset
+    if not hasattr(vehicle, 'get_maitnance_costs'):
+        return 0.0
+    cost = float(vehicle.get_maitnance_costs() or 0)
+    return cost if isinstance(vehicle, Trainset) else cost * float(VEHICLE_MAINTENANCE_COST_MULTIPLIER)
+
+
+def _ai_boat_yearly_value(ops, player, line, boat, price: float) -> Optional[float]:
+    """What the ferry line should earn a year with this boat added: the fares of the riders the
+    ridership model expects at its speed (averaged with the line's other boats) and with its seats,
+    less running it at the peak, its upkeep and a share of its price
+    (1 / AI_SERVICE_TRIAL_PAYBACK_YEARS). None when the riders cannot be estimated."""
+    import ridership_matrix
+    from game_presets import CAPACITY_PERIOD, HOURS_PER_YEAR, SCHEDULE_PERIOD_YEAR_FRACTIONS, train_hour_flat_rate
+    from line import vehicle_train_hour_price
+    try:
+        year = int(ops.get_year())
+        route = [tuple(p[:2]) for p in (line.get_route() or [])]
+        stops = [(float(st.get_x()), float(st.get_y())) for st in (line.get_stations() or [])]
+        fleet = list(getattr(line, 'vehicles', None) or []) + [boat]
+        speed = sum(float(getattr(v, 'average_speed', 0) or 0) for v in fleet) / len(fleet)
+        fare = float(ops.get_line_fare(line) or 0)
+        if len(route) < 2 or len(stops) < 2 or speed <= 0 or fare <= 0:
+            return None
+        riders = float(ridership_matrix.estimate_planned_route_riders(
+            ops, route, year, speed_mph=speed, vehicles=len(fleet), fare=fare, exclude_lines=(line.name,),
+            stops=stops, seats=int(boat.get_capacity() or 0)))
+        if riders <= 0:
+            return None
+        hours = SCHEDULE_PERIOD_YEAR_FRACTIONS.get(CAPACITY_PERIOD, 0) * HOURS_PER_YEAR
+        running = hours * vehicle_train_hour_price(boat, ops.game.resource_prices(year), train_hour_flat_rate(year))
+        return (riders * fare * ops.fare_keep_share(player, year, against_costs=True)
+                - running - _ai_vehicle_upkeep(boat) - float(price) / AI_SERVICE_TRIAL_PAYBACK_YEARS)
+    except Exception:
+        return None
+
+
+def _ai_buy_road_or_water_vehicle(ops, player, cls, attr: str, reserve: int, line=None):
+    """Buy a bus or boat; returns it or None. A bus: the one with the most seats per dollar. A boat:
+    the one the ferry ``line`` should earn the most with, fast ones bringing more riders
+    (_ai_boat_yearly_value), or without an estimate the one that moves the most seats a mile an hour
+    per dollar. None is bought while the company has a spare one: that one could not be used either
+    (for want of an engineer, say)."""
     if _ai_spare_road_or_water_vehicle(player, ops.get_map(), attr, cls) is not None:
         return None
     year = ops.get_year()
@@ -5308,8 +5352,14 @@ def _ai_buy_road_or_water_vehicle(ops, player, cls, attr: str, reserve: int):
             continue
         seats = float(getattr(v, 'capacity', 0) or 0)
         if seats > 0 and sale.get_quantity_available() > 0:
-            offers.append((-seats / max(1.0, float(price)), price, id(sale), sale))
-    for *_k, sale in sorted(offers, key=lambda o: o[:3]):
+            worth = seats / max(1.0, float(price))
+            value = None
+            if attr == 'ferries':
+                worth *= float(getattr(v, 'average_speed', 0) or 0)
+                if line is not None:
+                    value = _ai_boat_yearly_value(ops, player, line, v, float(price))
+            offers.append((-value if value is not None else math.inf, -worth, price, id(sale), sale))
+    for *_k, sale in sorted(offers, key=lambda o: o[:4]):
         before = list(getattr(player, attr, None) or [])
         try:
             ops.submit_move(player, 'buy_vehicle', sale_item=sale)
@@ -5331,7 +5381,7 @@ def _ai_add_vehicle_to_full_line(ops, player, game_map, line_name: str, line, re
     if _line_is_bus(line) or _line_is_ferry(line):
         cls, attr = (BusVehicle, 'buses') if _line_is_bus(line) else (FerryVessel, 'ferries')
         v = (_ai_spare_road_or_water_vehicle(player, game_map, attr, cls)
-             or _ai_buy_road_or_water_vehicle(ops, player, cls, attr, reserve))
+             or _ai_buy_road_or_water_vehicle(ops, player, cls, attr, reserve, line))
         if v is None:
             return False
         try:
@@ -5461,7 +5511,7 @@ def _ai_vehicle_year_cost(ops, line) -> float:
         run = 0.0
     sample = (getattr(line, 'vehicles', None) or [None])[0]
     try:
-        upkeep = float(sample.get_maitnance_costs() or 0) if hasattr(sample, 'get_maitnance_costs') else 0.0
+        upkeep = _ai_vehicle_upkeep(sample)
         upkeep += ops.train_line_upkeep(sample) + _ai_train_rent(ops, line)
     except Exception:
         upkeep = 0.0
@@ -5612,7 +5662,7 @@ def _ai_best_service_growth(ops, player, line_name: str, line,
     full_share = full / n   # (of its vehicles, how much the fullest timetable keeps running)
     seats = float((ops.get_line_capacity_by_period(line) or {}).get(CAPACITY_PERIOD, 0) or 0)
     sample = vehicles[0]
-    upkeep = float(sample.get_maitnance_costs() or 0) if hasattr(sample, 'get_maitnance_costs') else 0.0
+    upkeep = _ai_vehicle_upkeep(sample)
     upkeep += ops.train_line_upkeep(sample) + _ai_train_rent(ops, line)
     price = 0.0
     try:
@@ -6654,11 +6704,11 @@ def _ai_put_vehicle_on_line(ops, player, game_map, line_name: str, line) -> bool
     """Put a vehicle that suits the line on it: a free one of the right kind, else buy the
     best-suited affordable one, else any free vehicle."""
     if _line_is_ferry(line):
-        # Ferry lines run boats: a spare one, else buy the best-value boat. Never trains.
+        # Ferry lines run boats: a spare one, else buy the one it should earn the most with. Never trains.
         from vehicle import Ferry as FerryVessel
         if _ai_assign_vehicle(ops, player, game_map, line_name, line):
             return True
-        if _ai_buy_road_or_water_vehicle(ops, player, FerryVessel, 'ferries', AI_FULL_LINE_CASH_RESERVE) is None:
+        if _ai_buy_road_or_water_vehicle(ops, player, FerryVessel, 'ferries', AI_FULL_LINE_CASH_RESERVE, line) is None:
             return False
         return _ai_assign_vehicle(ops, player, game_map, line_name, line)
     wanted = _ai_line_vehicle_class(line_name, line)
@@ -7097,7 +7147,7 @@ def _ai_one_more_vehicle_pays(ops, player, line) -> bool:
         hours = SCHEDULE_PERIOD_YEAR_FRACTIONS.get(CAPACITY_PERIOD, 0) * HOURS_PER_YEAR
         cost = (float(line.busy_vehicles(CAPACITY_PERIOD, top)) / len(vehicles) * hours
                 * float(ops.get_schedule_operating_cost_per_train_hour(year, line) or 0))
-        cost += float(vehicles[0].get_maitnance_costs() or 0) if hasattr(vehicles[0], 'get_maitnance_costs') else 0.0
+        cost += _ai_vehicle_upkeep(vehicles[0])
         cost += ops.train_line_upkeep(vehicles[0])
         if _ai_spare_engineers(ops, player) <= 0:
             cost += _ai_engineer_annual_cost(ops, year, player)
@@ -13628,17 +13678,14 @@ def _try_buy_marketplace(
     player_line_names = list(player.get_line_names() or [])
     has_lines = len(player_line_names) > 0
     has_bus_line = False
-    has_ferry_line = False
     has_rail_line = False
     if has_lines:
         from line import Ferry as FerryLine, Bus as BusLine
         for ln in player_line_names:
             lobj = map_lines.get(ln)
-            if lobj is None:
+            if lobj is None or isinstance(lobj, FerryLine):
                 continue
-            if isinstance(lobj, FerryLine):
-                has_ferry_line = True
-            elif isinstance(lobj, BusLine):
+            if isinstance(lobj, BusLine):
                 has_bus_line = True
             elif isinstance(lobj, Line):
                 has_rail_line = True
@@ -13682,8 +13729,8 @@ def _try_buy_marketplace(
                 continue
             if isinstance(vehicle, Bus) and not has_bus_line:
                 continue
-            if isinstance(vehicle, Ferry) and not has_ferry_line:
-                continue
+            if isinstance(vehicle, Ferry):
+                continue   # (bought for the line it will run on: _ai_buy_road_or_water_vehicle)
             # Rolling stock is bought for profit, not capacity: every trainset costs
             # maintenance, fuel and tax each year whether or not it carries anyone.
             if isinstance(vehicle, Trainset) and not _ai_trainset_purchase_pays(

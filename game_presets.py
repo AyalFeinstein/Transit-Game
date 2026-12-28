@@ -807,6 +807,7 @@ RESOURCE_BASE_PRICES = {
     'Oil': 80,
     'Electricity': 50,
     'Gasoline': 90,
+    'Hydrogen': 100,
     'Food': 30,
 }
 # Per train-hour: was 2.0 per vehicle per year; charged per train-hour that would be thousands
@@ -836,6 +837,8 @@ def resource_year_adjustment(resource: str, year: int) -> float:
         return 0.3 if y < 1880 else 0.7 if y < 1920 else 1.0 if y < 1950 else 1.2
     if resource == 'Gasoline':
         return 1.5 if y < 1900 else 1.2 if y < 1920 else 1.0 if y < 1970 else 1.3 if y < 2000 else 1.5
+    if resource == 'Hydrogen':
+        return 2.0 if y < 2030 else 1.5 if y < 2040 else 1.0   # (dear until it is made in quantity)
     return 1.0
 
 

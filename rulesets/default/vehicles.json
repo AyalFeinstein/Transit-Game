@@ -2266,6 +2266,21 @@
       "year_introduced": 2022,
       "base_price": 380,
       "obsolete_by": null
+    },
+    {
+      "kind": "ferry",
+      "name": "Sea Change Hydrogen Ferry",
+      "object_id": 19,
+      "fuel": "Hydrogen",
+      "miles_per_unit": 1.0,
+      "top_speed": 17,
+      "average_speed": 14,
+      "capacity": 75,
+      "quality": 6.5,
+      "maitnance_costs": 70,
+      "year_introduced": 2024,
+      "base_price": 220,
+      "obsolete_by": null
     }
   ],
   "buses": [
