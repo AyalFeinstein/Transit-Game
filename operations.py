@@ -3401,14 +3401,15 @@ class Operations:
         player._ai_in_year_turn_year = self.get_year()
 
     def get_ai_players_needing_in_year_turn(self) -> list:
-        """Living AIs that have not yet acted during the current calendar year."""
+        """Living AIs that have not yet acted during the current calendar year, in the order they
+        play. A different one goes first each year (the rest follow in turn), so the same company
+        does not always get the first pick of the workers and vehicles for sale."""
         year = self.get_year()
-        return [
-            p for p in self.get_players()
-            if getattr(p, 'is_ai', False)
-            and not self.is_player_eliminated(p)
-            and getattr(p, '_ai_in_year_turn_year', None) != year
-        ]
+        living = [p for p in self.get_players()
+                  if getattr(p, 'is_ai', False) and not self.is_player_eliminated(p)]
+        first = int(year) % len(living) if living else 0
+        return [p for p in living[first:] + living[:first]
+                if getattr(p, '_ai_in_year_turn_year', None) != year]
 
     def human_ready_for_year_end(self, player) -> bool:
         """True if this human player clicked End Year for the current calendar year."""

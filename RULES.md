@@ -436,6 +436,7 @@ You can build several kinds of lines depending on the map preset. Each mode has 
 - Boats restock on their own each year: every boat model on sale gets **3** more copies, up to **4** in stock
 
 ### Giving money
+- AI companies take their turns one after another, and a different one goes **first** each year, so each gets its share of first picks of the workers and vehicles for sale
 - While AI companies take their turns, the **Finance** tab shows forecasts with the riders expected as the year began; they are updated once every AI has finished
 - The New York maps show the names of boroughs, towns and neighborhoods (more of them as you zoom in); the map key can hide them
 - In the **Finance** tab you can give any amount of your money to another company still in the game (it cannot be undone)
