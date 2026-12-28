@@ -1730,6 +1730,9 @@ AI_EXPRESS_MOVED_SHARES = (0.33, 0.5)
 # many years, keeping AI_MAINTENANCE_CASH_RESERVE (1830 dollars, inflated) in hand.
 AI_MAINTENANCE_PAYBACK_YEARS = 3
 AI_MAINTENANCE_CASH_RESERVE = 5000
+# New engineers for hire a year (between these, before the worker replenishment setting) at the
+# starting population; the number grows with the population (Game.population_growth_since_start).
+ENGINEERS_NEW_PER_YEAR = (4, 10)
 # An AI company hires enough construction workers to finish the lines it builds in about this many years.
 AI_LINE_BUILD_YEARS = 1.5
 # AI companies check their estimates of planned lines against what running lines really earn (every
