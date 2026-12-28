@@ -822,14 +822,24 @@ class Game:
                     })
         return warnings
     
+    def population_growth_since_start(self) -> float:
+        """How many times the map's starting population lives there now (at least 1)."""
+        history = getattr(self, 'economy_history', None) or {}
+        start = float((history.get(min(history)) or {}).get('population', 0) or 0) if history else 0.0
+        game_map = self.get_map()
+        now = float(sum((getattr(game_map, 'population', None) or {}).values()))
+        return max(1.0, now / start) if start > 0 else 1.0
+
     def process_end_of_year(self, current_year: int):
         """Process end of year operations: replenish supplies, generate excuses, etc."""
         import random
+        from game_presets import ENGINEERS_NEW_PER_YEAR
         from worker import ENGINEER
         from lawsuit import LAWSUIT_EXCUSES
         
-        base_replenishment = random.randint(2, 5)
-        replenishment = int(base_replenishment * self.worker_replenishment_rate)
+        # New engineers come from the city's people: as many times more as it has grown.
+        base_replenishment = random.randint(*ENGINEERS_NEW_PER_YEAR) * self.population_growth_since_start()
+        replenishment = int(round(base_replenishment * self.worker_replenishment_rate))
         self.marketplace.add_worker_supply(ENGINEER.name, replenishment)
         
         base_construction_replenishment = random.randint(1, 3)

@@ -146,7 +146,7 @@ You can build several kinds of lines depending on the map preset. Each mode has 
 - No company's station may stand in water
 
 ### Worker Management
-- Workers are rented from the marketplace: right where they are used (construction workers in the Construction tab, engineers in Rolling Stock, maintenance workers in Lines, lawyers in Law). Every company, AI or human, hires the same way: only as many as the marketplace has, paying the hiring price at once (dearer when few are left). The marketplace has **60** maintenance workers for each company at the start
+- Workers are rented from the marketplace: right where they are used (construction workers in the Construction tab, engineers in Rolling Stock, maintenance workers in Lines, lawyers in Law). Every company, AI or human, hires the same way: only as many as the marketplace has, paying the hiring price at once (dearer when few are left). The marketplace has **60** maintenance workers for each company at the start. **4 to 10** new engineers come up for hire each year at the starting population, and more as the city grows: three times the people bring three times as many (times the worker replenishment setting)
 - New lawyers join the marketplace every 5 years (1–3 at a time)
 - **Salary inflation**: Base worker rent (raised 30% with the other recurring costs on 18 December 2026, and 20%, then 50%, on 20 December 2026; cut 40% on 24 December 2026) uses the same calendar inflation curve as marketplace prices (about **1× in 1830 to 10× by 2050**), before your company's per-type salary multiplier setting (each company sets its own pay, **0.5×–5×**)
 - **Base pay** (1830 money, a year): engineer **\$353**, construction worker **\$471**, maintenance worker **\$176**, lawyer **\$1,412**
