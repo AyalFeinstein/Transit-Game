@@ -251,6 +251,12 @@ def _sell_trainset(ops, player, trainset):
     return ops.sell_trainset_for_half_price(trainset, player)
 
 
+def _sell_vehicle(ops, player, vehicle):
+    """Sell a bus, ferry or boat."""
+    _own_vehicle(player, vehicle)
+    return ops.sell_road_or_water_vehicle_for_half_price(vehicle, player)
+
+
 def _sell_locomotive(ops, player, locomotive):
     _own_rolling_stock(player, locomotive, 'locomotives')
     return ops.sell_locomotive_for_half_price(locomotive, player)
@@ -459,6 +465,7 @@ MOVES: dict[str, Callable] = {
     'assign_vehicle': _assign_vehicle,
     'unassign_vehicle': _unassign_vehicle,
     'sell_trainset': _sell_trainset,
+    'sell_vehicle': _sell_vehicle,
     'sell_locomotive': _sell_locomotive,
     'sell_railcar': _sell_railcar,
     'sell_to_historical_society': _sell_to_historical_society,
@@ -503,6 +510,7 @@ GAME_CHANGING_METHODS = frozenset({
     'repay_loan', 'reorder_build_queue', 'replace_trainset_locomotive_for_player', 'sell_line_complete',
     'sell_line_segment_complete', 'sell_locomotive_for_half_price', 'sell_player_line_to_marketplace',
     'sell_railcar_for_half_price', 'sell_to_historical_society_complete', 'sell_trainset_for_half_price',
+    'sell_road_or_water_vehicle_for_half_price',
     'set_line_fare', 'set_line_maintenance_workers', 'set_line_schedule', 'set_worker_salary_multiplier',
     'start_law_draft', 'submit_law_draft', 'take_loan', 'give_money', 'try_file_lawsuit', 'try_lobby',
     'unassign_trainset_complete', 'assign_vehicle_to_line', 'unassign_vehicle_from_line',
