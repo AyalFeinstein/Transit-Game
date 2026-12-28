@@ -278,6 +278,43 @@ catamaran_ferry = Ferry(name="Westamaran 95", object_id=19, fuel=Oil(), miles_pe
 # High-speed ferry (1980s+) - fast passenger ferry
 high_speed_ferry = Ferry(name="Incat Wave-Piercing Catamaran", object_id=20, fuel=Oil(), miles_per_unit=0.6, top_speed=45, average_speed=25, capacity=300, maitnance_costs=240, year_introduced=1990, quality=5.0, base_price=500)
 
+# More ferries, by year
+horse_team_boat = Ferry(name="Horse Team Boat", object_id=19, fuel=Food(), miles_per_unit=0.1, top_speed=5, average_speed=4, capacity=50, maitnance_costs=40, year_introduced=1814, quality=0.8, base_price=110)
+
+westfield_ferry = Ferry(name="Westfield-class Sidewheel Ferry", object_id=19, fuel=Coal(), miles_per_unit=0.15, top_speed=13, average_speed=9, capacity=280, maitnance_costs=140, year_introduced=1862, quality=1.7, base_price=400)
+
+bergen_ferry = Ferry(name="Bergen Double-Ended Screw Ferry", object_id=19, fuel=Coal(), miles_per_unit=0.2, top_speed=15, average_speed=11, capacity=300, maitnance_costs=145, year_introduced=1888, quality=2.0, base_price=400)
+
+borough_ferry = Ferry(name="Borough-class Ferry", object_id=19, fuel=Coal(), miles_per_unit=0.2, top_speed=18, average_speed=13, capacity=550, maitnance_costs=215, year_introduced=1905, quality=2.4, base_price=580)
+
+kalakala_ferry = Ferry(name="Kalakala Streamlined Ferry", object_id=19, fuel=Oil(), miles_per_unit=0.4, top_speed=21, average_speed=16, capacity=500, maitnance_costs=200, year_introduced=1935, quality=3.2, base_price=560)
+
+mary_murray_ferry = Ferry(name="Mary Murray-class Ferry", object_id=19, fuel=Oil(), miles_per_unit=0.35, top_speed=18, average_speed=14, capacity=650, maitnance_costs=225, year_introduced=1937, quality=2.9, base_price=680)
+
+merrell_ferry = Ferry(name="Merrell-class Ferry", object_id=19, fuel=Oil(), miles_per_unit=0.35, top_speed=19, average_speed=15, capacity=700, maitnance_costs=230, year_introduced=1951, quality=3.1, base_price=730)
+
+pt50_hydrofoil = Ferry(name="Supramar PT.50 Hydrofoil", object_id=19, fuel=Oil(), miles_per_unit=0.5, top_speed=40, average_speed=28, capacity=130, maitnance_costs=190, year_introduced=1958, quality=4.0, base_price=420)
+
+kennedy_ferry = Ferry(name="Kennedy-class Ferry", object_id=19, fuel=Oil(), miles_per_unit=0.4, top_speed=20, average_speed=16, capacity=900, maitnance_costs=260, year_introduced=1965, quality=3.6, base_price=920)
+
+srn4_hovercraft = Ferry(name="SR.N4 Hovercraft", object_id=19, fuel=Oil(), miles_per_unit=0.25, top_speed=75, average_speed=38, capacity=254, maitnance_costs=420, year_introduced=1968, quality=3.8, base_price=1100)
+
+jetfoil = Ferry(name="Boeing 929 Jetfoil", object_id=19, fuel=Oil(), miles_per_unit=0.4, top_speed=52, average_speed=34, capacity=250, maitnance_costs=330, year_introduced=1974, quality=4.8, base_price=850)
+
+barberi_ferry = Ferry(name="Barberi-class Ferry", object_id=19, fuel=Oil(), miles_per_unit=0.4, top_speed=20, average_speed=16, capacity=1200, maitnance_costs=310, year_introduced=1981, quality=4.0, base_price=1250)
+
+seastreak_catamaran = Ferry(name="Seastreak Commuter Catamaran", object_id=19, fuel=Oil(), miles_per_unit=0.6, top_speed=44, average_speed=29, capacity=400, maitnance_costs=270, year_introduced=2001, quality=5.5, base_price=720)
+
+molinari_ferry = Ferry(name="Molinari-class Ferry", object_id=19, fuel=Oil(), miles_per_unit=0.45, top_speed=20, average_speed=17, capacity=1100, maitnance_costs=300, year_introduced=2005, quality=5.0, base_price=1180)
+
+ampere_ferry = Ferry(name="MF Ampere Electric Ferry", object_id=19, fuel=Electricity(), miles_per_unit=1.5, top_speed=12, average_speed=10, capacity=360, maitnance_costs=150, year_introduced=2015, quality=5.5, base_price=520)
+
+river_class_ferry = Ferry(name="NYC Ferry River-class", object_id=19, fuel=Oil(), miles_per_unit=0.8, top_speed=29, average_speed=20, capacity=150, maitnance_costs=120, year_introduced=2017, quality=5.5, base_price=280)
+
+ollis_ferry = Ferry(name="Ollis-class Ferry", object_id=19, fuel=Oil(), miles_per_unit=0.5, top_speed=21, average_speed=17, capacity=1150, maitnance_costs=290, year_introduced=2022, quality=5.8, base_price=1250)
+
+medstraum_ferry = Ferry(name="MS Medstraum Electric Catamaran", object_id=19, fuel=Electricity(), miles_per_unit=1.2, top_speed=26, average_speed=21, capacity=147, maitnance_costs=130, year_introduced=2022, quality=6.0, base_price=380)
+
 """ Bus Vehicles """
 early_motor_bus = Bus(name="Benz Motor Omnibus", object_id=21, fuel=Gasoline(), miles_per_unit=0.1, top_speed=15, average_speed=10, capacity=25, maitnance_costs=20, year_introduced=1895, quality=1.5, base_price=180)
 
