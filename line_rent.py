@@ -242,7 +242,7 @@ def planned_track_rents(game_map, player, edges: list, metres_per_unit: float, y
     from game_presets import LINE_MAINTENANCE_COST_MULTIPLIER, TRACK_RENT_SHARE, TRACK_UPKEEP_PER_UNIT
     from operations import _ground_track_upkeep, _normalize_route_edge
     by_name = game_map.get_lines_by_name() or {}
-    ground = _ground_track_upkeep(game_map, edges) or {}
+    ground = _ground_track_upkeep(game_map, edges, year) or {}
     # (upkeep factor of the ground-level track nearest each piece)
     centres = [((a[0] + b[0]) / 2, (a[1] + b[1]) / 2, float(ground.get(_normalize_route_edge(a, b), 1.0)))
                for a, b, _level in edges] if ground else []

@@ -73,7 +73,7 @@ from PyQt6.QtCore import Qt, QRectF, QPointF, QEvent, QSize
 from operations import Operations
 from game_presets import STARTING_MONEY
 
-from qt_auxilliary import APP_LOGO_PATH, APP_SPLASH_PATH, LINE_EXTENSION_MAX_MS_PER_SEGMENT, MAP_DISPLAY_MAX_ROADS, MAP_JS_CLEAR_PENDING_ADD_STATION, MAP_JS_CLEAR_PENDING_EXTEND_LINE, MAP_JS_FINISH_LINE_CREATION, MAP_JS_READ_AND_CLEAR_PENDING_ADD_STATION, MAP_JS_READ_AND_CLEAR_PENDING_SEGMENT_SELL, MAP_JS_READ_PENDING_EXTEND_LINE, MAP_REFRESH_MAX_MS, SAVEGAMES_DIR, _MAP_ENSURE_VISIBLE_JS, _get_embedded_leaflet, _locomotive_is_self_contained, _parse_rules_markdown_sections, _write_map_html_for_osm, build_map_overview_text, build_osm_map_html, historic_streets_scripts, map_place_labels, build_roads_overlay_data, compute_map_view_config, filter_population_within_bounds, grid_point_to_map_latlon, grid_route_to_map_line_points, group_marketplace_listings, marketplace_sale_html_suffix, osm_map_html_timeout_placeholder, parse_map_latlon_points_json, player_owned_line_combo_entries
+from qt_auxilliary import APP_LOGO_PATH, APP_SPLASH_PATH, LINE_EXTENSION_MAX_MS_PER_SEGMENT, MAP_DISPLAY_MAX_ROADS, MAP_JS_CLEAR_PENDING_ADD_STATION, MAP_JS_CLEAR_PENDING_EXTEND_LINE, MAP_JS_FINISH_LINE_CREATION, MAP_JS_READ_AND_CLEAR_PENDING_ADD_STATION, MAP_JS_READ_AND_CLEAR_PENDING_DUPLICATE_LINE, MAP_JS_READ_AND_CLEAR_PENDING_SEGMENT_SELL, MAP_JS_READ_PENDING_EXTEND_LINE, MAP_REFRESH_MAX_MS, SAVEGAMES_DIR, _MAP_ENSURE_VISIBLE_JS, _get_embedded_leaflet, _locomotive_is_self_contained, _parse_rules_markdown_sections, _write_map_html_for_osm, build_map_overview_text, build_osm_map_html, historic_streets_scripts, map_place_labels, build_roads_overlay_data, compute_map_view_config, filter_population_within_bounds, grid_point_to_map_latlon, grid_route_to_map_line_points, group_marketplace_listings, marketplace_sale_html_suffix, osm_map_html_timeout_placeholder, parse_map_latlon_points_json, player_owned_line_combo_entries
 
 
 def use_xwayland_on_wayland(environ=None) -> bool:
@@ -4448,6 +4448,30 @@ class MainWindow(QMainWindow):
 
         map_sidebar_layout.addWidget(QLabel(""))
 
+        duplicate_label = QLabel("Duplicate Line")
+        duplicate_label.setStyleSheet("font-weight: bold; font-size: 14px;")
+        map_sidebar_layout.addWidget(duplicate_label)
+        duplicate_line_combo = QComboBox()
+        duplicate_line_combo.addItem("Select line...")
+        map_sidebar_layout.addWidget(duplicate_line_combo)
+        duplicate_line_btn = QPushButton("Duplicate…")
+        duplicate_line_btn.setToolTip("A second line on the same track, free: choose its name and stations.")
+        map_sidebar_layout.addWidget(duplicate_line_btn)
+        duplicate_segment_btn = QPushButton("Duplicate Segment…")
+        duplicate_segment_btn.setToolTip("A new line on part of this one's track, free: click where it starts and ends.")
+        map_sidebar_layout.addWidget(duplicate_segment_btn)
+        duplicate_points_label = QLabel("Clicks: 0/2")
+        map_sidebar_layout.addWidget(duplicate_points_label)
+        cancel_duplicate_btn = QPushButton("Cancel Duplicate Segment")
+        cancel_duplicate_btn.setEnabled(False)
+        map_sidebar_layout.addWidget(cancel_duplicate_btn)
+        player_tabs_dict.update(
+            duplicate_line_combo=duplicate_line_combo, duplicate_line_btn=duplicate_line_btn,
+            duplicate_segment_btn=duplicate_segment_btn, duplicate_points_label=duplicate_points_label,
+            cancel_duplicate_btn=cancel_duplicate_btn)
+
+        map_sidebar_layout.addWidget(QLabel(""))
+
         sell_segment_label = QLabel("Sell Line Segment")
         sell_segment_label.setStyleSheet("font-weight: bold; font-size: 14px;")
         map_sidebar_layout.addWidget(sell_segment_label)
@@ -5446,7 +5470,7 @@ class MainWindow(QMainWindow):
                 continue
             if player_tabs.get('line_creation_active') or player_tabs.get('line_extension_active'):
                 return True
-            if player_tabs.get('line_segment_sell_active'):
+            if player_tabs.get('line_segment_sell_active') or player_tabs.get('duplicate_segment_active'):
                 return True
             if player_tabs.get('line_creation_finishing') or player_tabs.get('line_extension_finishing'):
                 return True
@@ -5986,7 +6010,7 @@ class MainWindow(QMainWindow):
                    "Off the streets, use ground level (on land) or underground.")
             ))
         elif is_bus_line:
-            elev_layout.addWidget(QLabel("Over-water segments: above-ground or underground only (default above-ground)."))
+            elev_layout.addWidget(QLabel("Over-water segments: above-ground or underground only (default above-ground), at 5x the price and upkeep."))
         else:
             elev_layout.addWidget(QLabel(
                 "Ground level can run anywhere on land: half the street price in empty country, but far\n"
@@ -7777,11 +7801,11 @@ class MainWindow(QMainWindow):
             label.setText("Last year: no data yet")
             return label
         label.setText(
-            f"Last year ({prev_year}) riders: {self.operations.displayed_riders(riders):,} · Fare profit: ${profit:,}"
+            f"Last year ({prev_year}) riders{' at this station' if line is None else ''}: {self.operations.displayed_riders(riders):,} · Fare profit: ${profit:,}"
         )
         label.setToolTip(
             "Ridership and fare revenue from the previous calendar year. "
-            "Station figures split each line's totals evenly across its stops."
+            "A station's riders are those who boarded there; its fare profit is their share of each line's."
         )
         return label
     
@@ -8241,21 +8265,100 @@ class MainWindow(QMainWindow):
             name_edit.returnPressed.connect(do_rename)
         return panel
     
-    def _show_duplicate_line_dialog(self, line_name: str) -> None:
+    def _duplicate_from_map(self, player_id, line_name) -> None:
+        """Duplicate Line was clicked in a line's pop-up on the map."""
+        if not line_name or line_name in ("null", "undefined"):
+            return
+        player = self._acting_player()
+        if player is None or line_name not in (player.get_line_names() or []):
+            QMessageBox.warning(self, "Duplicate Line", "You can only duplicate your own lines, once they are built.")
+            return
+        self._show_duplicate_line_dialog(str(line_name))
+
+    def _show_map_tab(self, player_id) -> None:
+        tabs = self.player_tabs_dict.get(player_id) or {}
+        player_tabs, map_tab = tabs.get('player_tabs'), tabs.get('map_tab')
+        if player_tabs is not None and map_tab is not None and player_tabs.indexOf(map_tab) >= 0:
+            player_tabs.setCurrentWidget(map_tab)
+
+    def _start_duplicate_segment(self, player_id, line_name: str) -> None:
+        """Let the player click the two ends of the stretch to duplicate on the map."""
+        import json
+        tabs = self.player_tabs_dict.get(player_id) or {}
+        if (self.operations.get_map_lines() or {}).get(line_name) is None:
+            QMessageBox.warning(self, "Duplicate Segment", f"Line '{line_name}' is not built yet.")
+            return
+        page = self._safe_get_webview_page(tabs.get(f'map_web_view_{player_id}') or self.map_web_view)
+        if not page:
+            QMessageBox.warning(self, "Duplicate Segment", "Open the Map tab first.")
+            return
+        if self._any_map_edit_in_progress() and not tabs.get('duplicate_segment_active'):
+            QMessageBox.warning(self, "Duplicate Segment", "Finish or cancel what you are drawing or selling on the map first.")
+            return
+        page.runJavaScript(f"window.startLineSegmentSell({json.dumps(line_name)});")
+        tabs['duplicate_segment_active'] = True
+        for key, on in (('duplicate_segment_btn', False), ('cancel_duplicate_btn', True)):
+            if tabs.get(key) is not None:
+                tabs[key].setEnabled(on)
+        if tabs.get('duplicate_points_label') is not None:
+            tabs['duplicate_points_label'].setText(f"Click 2 points on {line_name}.")
+
+    def _end_duplicate_segment(self, player_id) -> None:
+        tabs = self.player_tabs_dict.get(player_id) or {}
+        tabs['duplicate_segment_active'] = False
+        page = self._safe_get_webview_page(tabs.get(f'map_web_view_{player_id}') or self.map_web_view)
+        if page:
+            page.runJavaScript("window.cancelLineSegmentSell();")
+        for key, on in (('duplicate_segment_btn', True), ('cancel_duplicate_btn', False)):
+            if tabs.get(key) is not None:
+                tabs[key].setEnabled(on)
+        if tabs.get('duplicate_points_label') is not None:
+            tabs['duplicate_points_label'].setText("Clicks: 0/2")
+
+    def _show_duplicate_clicks(self, player_id, count) -> None:
+        tabs = self.player_tabs_dict.get(player_id) or {}
+        label = tabs.get('duplicate_points_label')
+        if label is not None and tabs.get('duplicate_segment_active') and count:
+            label.setText(f"Clicks: {int(count)}/2")
+
+    def _duplicate_segment_clicked(self, player_id, result) -> None:
+        """Both ends were clicked: ask for the new line's name and stations."""
+        import json
+        tabs = self.player_tabs_dict.get(player_id) or {}
+        if not tabs.get('duplicate_segment_active') or not result or result in ("null", "undefined"):
+            return
+        self._end_duplicate_segment(player_id)
+        try:
+            data = json.loads(result)
+            ends = self.operations.convert_latlon_points_to_grid(data['points'][:2])
+            line_name = data['lineName']
+        except Exception as e:
+            QMessageBox.warning(self, "Duplicate Segment", str(e))
+            return
+        # (not inside the web page's callback: the dialog waits for the player)
+        QTimer.singleShot(0, lambda: self._show_duplicate_line_dialog(line_name, stretch=tuple(ends)))
+
+    def _show_duplicate_line_dialog(self, line_name: str, stretch: tuple = None) -> None:
         """Ask for a name and the stations to serve, then duplicate the line (free, the same track
-        and fare, an empty timetable)."""
+        and fare, an empty timetable), or only the ``stretch`` of it between two places."""
         ops = self.operations
         line = (ops.get_map_lines() or {}).get(line_name)
         if line is None:
             QMessageBox.warning(self, "Duplicate Line", f"Line '{line_name}' is not built yet.")
             return
 
-        stations = ops.line_stations_in_order(line)
+        try:
+            stations = ops.stretch_of_line(line, *stretch)[2] if stretch else ops.line_stations_in_order(line)
+        except ValueError as e:
+            QMessageBox.warning(self, "Duplicate Line", str(e))
+            return
+        least = 0 if stretch else 2
         dlg = QDialog(self)
-        dlg.setWindowTitle(f"Duplicate {line_name}")
+        dlg.setWindowTitle(f"Duplicate {'a segment of ' if stretch else ''}{line_name}")
         dlg.resize(380, 460)
         layout = QVBoxLayout(dlg)
-        about = QLabel("Free. The new line runs on the same track with the same fare. "
+        about = QLabel("Free. The new line runs on the same track" +
+                       (" between the two places you clicked," if stretch else "") + " with the same fare. "
                        "Its timetable starts empty and it has no vehicles yet.")
         about.setWordWrap(True)
         layout.addWidget(about)
@@ -8288,6 +8391,19 @@ class MainWindow(QMainWindow):
             btn.clicked.connect(lambda _checked=False, state=state: set_all(state))
             pick_row.addWidget(btn)
         pick_row.addStretch()
+        if not stretch:
+            segment_btn = QPushButton("Only a Segment…")
+            segment_btn.setToolTip("Click where the new line starts and ends on the map.")
+            segment_btn.setAutoDefault(False)
+
+            def pick_segment():
+                dlg.reject()
+                player_id = ops.get_player_id(self._acting_player())
+                self._show_map_tab(player_id)
+                self._start_duplicate_segment(player_id, line_name)
+
+            segment_btn.clicked.connect(pick_segment)
+            pick_row.addWidget(segment_btn)
         layout.addLayout(pick_row)
         buttons = QHBoxLayout()
         create_btn, cancel_btn = QPushButton("Create Line"), QPushButton("Cancel")
@@ -8301,14 +8417,15 @@ class MainWindow(QMainWindow):
         def refresh():
             n = len(chosen())
             count_label.setText(f"Stations it serves: {n} of {len(stations)}"
-                                + ("" if n >= 2 else " (at least two are needed)"))
-            create_btn.setEnabled(n >= 2 and bool(name_edit.text().strip()))
+                                + ("" if n >= 2 else " (at least two are needed)" if least
+                                   else " (it needs two to carry riders: you can add stations later)"))
+            create_btn.setEnabled(n >= least and bool(name_edit.text().strip()))
 
         def create():
             new_name = name_edit.text().strip()
             try:
                 ops.submit_move(self._acting_player(), 'duplicate_line', line_name=line_name,
-                                new_name=new_name, stations=chosen())
+                                new_name=new_name, stations=chosen(), stretch=stretch)
             except Exception as e:
                 QMessageBox.warning(dlg, "Duplicate Line", str(e))
                 return
@@ -9849,6 +9966,7 @@ class MainWindow(QMainWindow):
             for combo_key, entries in (
                 ('station_line_combo', owned_with_queue),
                 ('extend_line_combo', owned_with_queue),
+                ('duplicate_line_combo', owned_only),
                 ('sell_segment_combo', owned_only),
                 ('sell_line_combo', owned_only),
             ):
@@ -10694,6 +10812,7 @@ class MainWindow(QMainWindow):
             # Read-only map view: disable all sidebar buttons
             for key in ('create_line_btn', 'finish_line_btn', 'cancel_line_btn', 'extend_line_btn',
                         'finish_extend_btn', 'cancel_extend_btn', 'line_name_input', 'extend_line_combo',
+                        'duplicate_line_combo', 'duplicate_line_btn', 'duplicate_segment_btn', 'cancel_duplicate_btn',
                         'sell_segment_btn', 'sell_segment_combo', 'cancel_sell_segment_btn',
                         'sell_line_btn', 'sell_line_combo',
                         'station_name_input', 'station_line_combo'):
@@ -11344,6 +11463,31 @@ class MainWindow(QMainWindow):
                 
                 cancel_extend_btn.clicked.connect(cancel_extend_line)
 
+        for key, action in (
+            ('duplicate_line_btn', self._show_duplicate_line_dialog),
+            ('duplicate_segment_btn', lambda name: self._start_duplicate_segment(player_id, name)),
+        ):
+            button = player_tabs_dict.get(key)
+            if button is None:
+                continue
+            if button.receivers(button.clicked) > 0:
+                button.clicked.disconnect()
+
+            def chosen_line(_checked=False, action=action):
+                combo = (self.player_tabs_dict.get(player_id) or {}).get('duplicate_line_combo')
+                name = combo.currentText() if combo is not None else ''
+                if not name or name == "Select line...":
+                    QMessageBox.warning(self, "Duplicate Line", "Please select a line first.")
+                    return
+                action(name)
+
+            button.clicked.connect(chosen_line)
+        cancel_duplicate_btn = player_tabs_dict.get('cancel_duplicate_btn')
+        if cancel_duplicate_btn is not None:
+            if cancel_duplicate_btn.receivers(cancel_duplicate_btn.clicked) > 0:
+                cancel_duplicate_btn.clicked.disconnect()
+            cancel_duplicate_btn.clicked.connect(lambda: self._end_duplicate_segment(player_id))
+
         sell_segment_btn = player_tabs_dict.get('sell_segment_btn')
         cancel_sell_segment_btn = player_tabs_dict.get('cancel_sell_segment_btn')
         if sell_segment_btn:
@@ -11376,6 +11520,8 @@ class MainWindow(QMainWindow):
                     QMessageBox.warning(self, "Error", "Map is not ready.")
                     return
                 import json
+                if current_player_tabs_dict.get('duplicate_segment_active'):
+                    self._end_duplicate_segment(player_id)
                 page.runJavaScript(f"window.startLineSegmentSell({json.dumps(selected_line)});")
                 self._set_line_segment_sell_active(current_player_tabs_dict, True)
                 sell_segment_btn.setEnabled(False)
@@ -11896,6 +12042,23 @@ class MainWindow(QMainWindow):
             if pending_page:
                 pending_page.runJavaScript(MAP_JS_READ_AND_CLEAR_PENDING_SEGMENT_SELL, handle_segment_sell)
 
+        def check_duplicate_requests():
+            """The map pop-up's Duplicate Line button, and the two clicks of Duplicate Segment."""
+            tabs = self.player_tabs_dict.get(player_id) or {}
+            if self.operations is None or tabs.get('for_other_player'):
+                return
+            page = self._safe_get_webview_page(web_view)
+            if not page:
+                return
+            if tabs.get('duplicate_segment_active'):
+                page.runJavaScript("window.segmentSellClicks ? window.segmentSellClicks.length : 0;",
+                                   lambda n: self._show_duplicate_clicks(player_id, n))
+                page.runJavaScript(MAP_JS_READ_AND_CLEAR_PENDING_SEGMENT_SELL,
+                                   lambda result: self._duplicate_segment_clicked(player_id, result))
+            elif not self._any_map_edit_in_progress():
+                page.runJavaScript(MAP_JS_READ_AND_CLEAR_PENDING_DUPLICATE_LINE,
+                                   lambda name: self._duplicate_from_map(player_id, name))
+
         def check_segment_sell_click_count():
             if self.operations is None:
                 return
@@ -12211,6 +12374,7 @@ class MainWindow(QMainWindow):
             (500, check_add_station_request),
             (200, check_station_clicked),
             (300, check_segment_sell_request),
+            (300, check_duplicate_requests),
             (200, check_segment_sell_click_count),
             (500, check_close_station),
             (500, check_rename_station),

@@ -419,6 +419,16 @@ def route_length_bounds(specialty: Optional[str], game_map=None) -> tuple:
     return lo, hi
 
 
+def horse_bus_length_bounds(specialty: Optional[str], year: int, game_map=None) -> tuple:
+    """(shortest, longest) bus line in grid units while coaches are drawn by horses
+    (AI_HORSE_BUS_LAST_YEAR), or (None, None) for other kinds of line and later years."""
+    from game_presets import AI_HORSE_BUS_LAST_YEAR, AI_HORSE_BUS_MAX_MILES, AI_HORSE_BUS_MIN_MILES
+    if (PROFILES.get(specialty or '') or {}).get('mode') != 'bus' or int(year) > AI_HORSE_BUS_LAST_YEAR:
+        return None, None
+    mpg = miles_per_grid_unit(game_map)
+    return float(AI_HORSE_BUS_MIN_MILES) / mpg, float(AI_HORSE_BUS_MAX_MILES) / mpg
+
+
 def first_line_length_bounds(specialty: Optional[str], game_map=None) -> tuple:
     """(shortest, longest) first line for the specialty in grid units, or (None, None) when it
     has no separate first-line lengths."""

@@ -9,8 +9,9 @@ from vehicle_names import railcar_model_name
 from timeline import Timeline
 import math
 import random
+import weakref
 from marketplace import Marketplace, SaleItem
-from game_presets import AI_DIFFICULTIES, AI_FOCUSES, FERRY_LENGTH_COST_PER_UNIT, LOAN_BASE_INTEREST_RATE, LINE_NIMBY_ELEVATION_CHANCE_MULTIPLIER, LINE_NIMBY_LAWSUIT_BASE_CHANCE, STARTING_MONEY, STATION_MAX_DISTANCE_FROM_LAND_M, FERRY_MAX_DISTANCE_FROM_WATER_M
+from game_presets import WATER_CROSSING_COST_FACTOR, AI_DIFFICULTIES, AI_FOCUSES, FERRY_LENGTH_COST_PER_UNIT, LOAN_BASE_INTEREST_RATE, LINE_NIMBY_ELEVATION_CHANCE_MULTIPLIER, LINE_NIMBY_LAWSUIT_BASE_CHANCE, STARTING_MONEY, STATION_MAX_DISTANCE_FROM_LAND_M, FERRY_MAX_DISTANCE_FROM_WATER_M
 from money_format import fmt_money
 
 # NIMBY line-build excuses (noise / property / environment).
@@ -1067,14 +1068,70 @@ def _ground_segment_crosses_water(game_map: Map, x1: float, y1: float, x2: float
     return False
 
 
-def _ground_track_upkeep(game_map: Map, edges: list) -> dict:
-    """Yearly upkeep of ground-level track built now, as a factor of street track's:
-    {edge: game_presets.ground_cost_factor averaged on the way}. ``edges``: [(point, point, level)]."""
-    from game_presets import ground_cost_factor
-    return {
-        _normalize_route_edge(a, b): game_map.average_population_along([a, b], ground_cost_factor)
-        for a, b, level in edges if level == 'ground'
-    }
+def _is_built_water_crossing(game_map: Map, a, b, level: str, current_year: int) -> bool:
+    """True for a train line's own bridge or tunnel: a segment above ground or underground over open
+    water, where no street has a bridge or tunnel."""
+    if level not in _WATER_SEGMENT_ELEVATIONS:
+        return False
+    x1, y1, x2, y2 = float(a[0]), float(a[1]), float(b[0]), float(b[1])
+    return (_route_segment_is_water_crossing(game_map, x1, y1, x2, y2, skip_osm=True)
+            and not _segment_on_bridge_or_tunnel(game_map, x1, y1, x2, y2, int(current_year)))
+
+
+def _ground_track_upkeep(game_map: Map, edges: list, current_year: int) -> dict:
+    """Yearly upkeep of track built now, as a factor of street track's, where it is not 1:
+    {edge: factor}: ground level, game_presets.ground_cost_factor averaged on the way; bridges and
+    tunnels over open water, WATER_CROSSING_UPKEEP_FACTOR. ``edges``: [(point, point, level)]."""
+    from game_presets import WATER_CROSSING_UPKEEP_FACTOR, ground_cost_factor
+    factors = {}
+    for a, b, level in edges:
+        if level == 'ground':
+            factors[_normalize_route_edge(a, b)] = game_map.average_population_along([a, b], ground_cost_factor)
+        elif _is_built_water_crossing(game_map, a, b, level, current_year):
+            factors[_normalize_route_edge(a, b)] = float(WATER_CROSSING_UPKEEP_FACTOR)
+    return factors
+
+
+def _note_water_crossings(game_map: Map, line, current_year: int) -> None:
+    """Lines built before bridges and tunnels over water had their own upkeep get it too (looked for once
+    for each route a line has)."""
+    levels = getattr(line, 'elevation_levels', None) or []
+    if game_map is None or not any(level in _WATER_SEGMENT_ELEVATIONS for level in levels):
+        return
+    route = line.get_route() or []
+    key = hash((tuple((float(p[0]), float(p[1])) for p in route), tuple(levels)))
+    if getattr(line, '_water_crossings_noted', None) == key:
+        return
+    known = dict(getattr(line, 'ground_upkeep', None) or {})
+    missing = [(a, b, level) for a, b, level in zip(route, route[1:], levels)
+               if level in _WATER_SEGMENT_ELEVATIONS and _normalize_route_edge(a, b) not in known]
+    line.ground_upkeep = {**known, **_ground_track_upkeep(game_map, missing, current_year)}
+    line._water_crossings_noted = key
+
+
+_OPEN_WATER_LENGTHS = weakref.WeakKeyDictionary()   # {map: {(points, year): length}}
+
+
+def _open_water_length(game_map: Map, points: list, current_year: int) -> float:
+    """Length of a planned train line that will need its own bridges and tunnels (grid units). A segment of
+    a finished route over water counts whole; a straight guess between two places, by its share of water."""
+    points = tuple((round(float(p[0]), 3), round(float(p[1]), 3)) for p in points)
+    key = (points, int(current_year))
+    cache = _OPEN_WATER_LENGTHS.setdefault(game_map, {})
+    if key not in cache:
+        if len(cache) > 4000:
+            cache.clear()
+        total = 0.0
+        for a, b in zip(points, points[1:]):
+            if _is_built_water_crossing(game_map, a, b, 'underground', current_year):
+                length = _grid_segment_length(*a, *b)
+                if len(points) == 2:
+                    n = max(4, min(60, int(length / 0.15)))
+                    length *= sum(_ai_station_point_in_water(
+                        game_map, a[0] + (b[0] - a[0]) * i / n, a[1] + (b[1] - a[1]) * i / n) for i in range(n + 1)) / (n + 1)
+                total += length
+        cache[key] = total
+    return cache[key]
 
 
 def _ground_segment_cost_factor(game_map: Map, x1: float, y1: float, x2: float, y2: float) -> float:
@@ -1227,8 +1284,9 @@ def _route_off_street_length_fraction(
 
 def _line_off_street_length_fraction(game_map: Map, line, route: list, current_year: int, levels: list = None) -> float:
     """_route_off_street_length_fraction of a built line, kept with it in saved games (working it
-    out for every line took most of the time to load one)."""
-    from map_preset_loader import get_preset_road_network_epoch
+    out for every line took most of the time to load one), with which pieces of the line are off
+    the streets: where streets only ever open, a new year needs a look at those only."""
+    from map_preset_loader import get_preset_road_data_file, get_preset_road_network_epoch
     try:
         key = (getattr(game_map, 'map_preset_name', None),
                get_preset_road_network_epoch(getattr(game_map, 'map_preset_name', None), current_year, game_map),
@@ -1239,18 +1297,30 @@ def _line_off_street_length_fraction(game_map: Map, line, route: list, current_y
     kept = getattr(line, '_off_street_kept', None)
     if kept is not None and kept[0] == key:
         return kept[1]
-    value = _route_off_street_length_fraction(game_map, route, current_year, levels)
-    line._off_street_kept = (key, value)
+    among = None
+    if kept is not None and kept[0][0] == key[0] and kept[0][2:] == key[2:] and get_preset_road_data_file(game_map):
+        among = kept[2] if len(kept) > 2 else () if kept[1] == 0.0 else None
+    value, off_street = _off_street_pieces(game_map, route, current_year, levels, among)
+    line._off_street_kept = (key, value, tuple(off_street))
     return value
 
 
 def _route_off_street_length_fraction_uncached(
     game_map: Map, route_points: list, current_year: int, elevation_levels: list = None,
 ) -> float:
+    return _off_street_pieces(game_map, route_points, current_year, elevation_levels)[0]
+
+
+def _off_street_pieces(
+    game_map: Map, route_points: list, current_year: int, elevation_levels: list = None, among=None,
+) -> tuple:
+    """(share of the route's length off the streets, the numbers of its pieces that are).
+    ``among``: only these pieces can be (None: any)."""
     from game_presets import AI_OFF_STREET_FREE_SEGMENT_GRID
 
     if not route_points or len(route_points) < 2:
-        return 0.0
+        return 0.0, []
+    off_street = []
     total_len = 0.0
     penalized_len = 0.0
     free_len = float(AI_OFF_STREET_FREE_SEGMENT_GRID)
@@ -1260,6 +1330,8 @@ def _route_off_street_length_fraction_uncached(
         x2, y2 = float(route_points[i + 1][0]), float(route_points[i + 1][1])
         seg_len = _grid_segment_length(x1, y1, x2, y2)
         total_len += seg_len
+        if among is not None and i not in among:
+            continue
         if elevation_levels and i < len(elevation_levels) and elevation_levels[i] == 'ground':
             continue
         # Water is not off-street (ferries / bridges over water).
@@ -1269,9 +1341,10 @@ def _route_off_street_length_fraction_uncached(
             continue
         if not _route_land_segment_follows_street(game_map, x1, y1, x2, y2, cy, skip_osm=True):
             penalized_len += seg_len
+            off_street.append(i)
     if total_len <= 0.0:
-        return 0.0
-    return penalized_len / total_len
+        return 0.0, []
+    return penalized_len / total_len, off_street
 
 
 def _route_street_water_and_connector_lengths(
@@ -1552,6 +1625,7 @@ def calc_line_maintenance_with_off_street_surcharge(
         return _bus_or_ferry_line_maintenance(game_map, line, current_year)
     from line_duplicates import crossing_users, refresh_upkeep_shares
     refresh_upkeep_shares(game_map, line)
+    _note_water_crossings(game_map, line, current_year)
     base = line.calc_maitnance(current_year)
     route = line.get_route() if hasattr(line, 'get_route') else []
     if route and len(route) >= 2 and game_map is not None:
@@ -4630,6 +4704,7 @@ class Operations:
         from game_presets import (
             AI_LINE_EXPECTED_SERVICE_HOURS, BUS_STOP_MAINTENANCE_PER_YEAR, LINE_MAINTENANCE_COST_MULTIPLIER,
             RAIL_STATION_MAINTENANCE_PER_YEAR, TRACK_UPKEEP_PER_UNIT, VEHICLE_MAINTENANCE_COST_MULTIPLIER,
+            WATER_CROSSING_UPKEEP_FACTOR,
         )
         from inflation_utils import get_inflation_factor
         from worker import ENGINEER
@@ -4639,6 +4714,8 @@ class Operations:
         inflation = get_inflation_factor(year, max_factor=5.5)
         costs = stops * inflation * float(BUS_STOP_MAINTENANCE_PER_YEAR if is_bus else RAIL_STATION_MAINTENANCE_PER_YEAR)
         if not is_bus:
+            if not isinstance(route, (int, float)):
+                length += (float(WATER_CROSSING_UPKEEP_FACTOR) - 1.0) * _open_water_length(self.get_map(), route, self.get_year())
             costs += length * float(TRACK_UPKEEP_PER_UNIT) * float(LINE_MAINTENANCE_COST_MULTIPLIER)
             if player is not None and not isinstance(route, (int, float)):
                 # (each train pays rent, in full whatever share of costs the company pays)
@@ -4900,6 +4977,9 @@ class Operations:
         """Highest feasible trains/hour in every period (limited by trainsets and track)."""
         if not line or not getattr(line, 'vehicles', None) or not hasattr(line, 'get_max_frequency_per_hour'):
             return {'peak': 0.0, 'off_peak': 0.0, 'night': 0.0}
+        from line import Bus
+        if not isinstance(line, Bus):      # (off the roads the same all day)
+            return dict.fromkeys(('peak', 'off_peak', 'night'), float(line.get_max_frequency_per_hour() or 0))
         return {p: float(line.get_max_frequency_per_hour(p) or 0) for p in ('peak', 'off_peak', 'night')}
 
     def estimate_line_gross_at_full_service(
@@ -5200,7 +5280,10 @@ class Operations:
         history[int(finished_year)] = {
             'ridership': {k: int(v or 0) for k, v in (ridership_data or {}).items()},
             'profit': {k: int(v or 0) for k, v in (line_profits or {}).items()},
+            'stations': dict(getattr(self, 'last_station_shares', None) or {}) if ridership_data else {},
         }
+        for old in sorted(history)[:-2]:   # (stations show last year's riders only)
+            history[old].pop('stations', None)
         for old in sorted(history)[:-40]:  # keep the last 40 years
             del history[old]
 
@@ -5328,8 +5411,22 @@ class Operations:
             return 0
         return profit
 
+    def _station_share_of_line(self, station, line, year: int) -> float:
+        """The share of the line's riders in a finished year who boarded at this station
+        (ridership_matrix._station_shares). Where the year has no such record (a game saved
+        before there were any), every station of the line counts alike."""
+        shares = (self._year_end_history().get(int(year)) or {}).get('stations')
+        here = (shares or {}).get(self.get_line_name(line))
+        if here:
+            return float(here.get((round(float(station.get_x()), 6), round(float(station.get_y()), 6)), 0.0))
+        stations = (
+            line.get_stations() if hasattr(line, 'get_stations')
+            else (getattr(line, 'stations', None) or [])
+        )
+        return 1.0 / max(1, len(stations))
+
     def get_station_ridership_for_year(self, station, year: int) -> int:
-        """Estimated annual passenger throughput at a station for one calendar year."""
+        """Riders who boarded at this station in one calendar year, on all its lines."""
         line_names = getattr(station, 'line_names', None) or (
             station.get_line_names() if hasattr(station, 'get_line_names') else []
         )
@@ -5343,16 +5440,11 @@ class Operations:
             if not line:
                 continue
             passengers = int(self.get_line_ridership_for_year(line, year) or 0)
-            stations = (
-                line.get_stations() if hasattr(line, 'get_stations')
-                else (getattr(line, 'stations', None) or [])
-            )
-            share = max(1, len(stations))
-            total += passengers // share
+            total += round(passengers * self._station_share_of_line(station, line, year))
         return int(total)
 
     def get_station_previous_year_ridership(self, station) -> int:
-        """Estimated station throughput in the previous calendar year."""
+        """Riders who boarded at this station in the previous calendar year."""
         prev_year = self.get_year() - 1
         if prev_year < self.get_timeline_start_year():
             return 0
@@ -5373,12 +5465,7 @@ class Operations:
             if not line:
                 continue
             profit = int(self.get_line_profit_for_year(line, year) or 0)
-            stations = (
-                line.get_stations() if hasattr(line, 'get_stations')
-                else (getattr(line, 'stations', None) or [])
-            )
-            share = max(1, len(stations))
-            total += profit // share
+            total += round(profit * self._station_share_of_line(station, line, year))
         return int(total)
 
     def get_station_previous_year_fare_profit(self, station) -> int:
@@ -10359,7 +10446,7 @@ class Operations:
         crossed = [0] * len(levels)
         for i, _x, _y in ground['ground_crossings']:
             crossed[i] += 1
-        factors = _ground_track_upkeep(game_map, list(zip(points, points[1:], on_ground)))
+        factors = _ground_track_upkeep(game_map, list(zip(points, points[1:], on_ground)), year)
         # The cheapest choice along the whole route: each change of level costs half a crossing, so
         # that a line does not hop to street level just to step over a street.
         best = {'street': (0.0, []), 'ground': (0.0, [])}
@@ -10451,7 +10538,7 @@ class Operations:
         Cost factors:
         - On roads: cheapest (base cost)
         - On land with buildings: 2x cost (only if population > 0)
-        - On water: 2x cost (unless on a bridge)
+        - On water: 2x cost, times WATER_CROSSING_COST_FACTOR (unless on a street's bridge or tunnel)
         - Elevation: street (1x), above_ground (1.5x), underground (2x)
         - Ground level: game_presets.ground_cost_factor of the street price, by population, plus a
           fixed sum for every street crossed (``ground_crossings``: those already counted when
@@ -10695,6 +10782,8 @@ class Operations:
                     elevation_mult = elevation_multipliers.get(elevation, 1.0)
                     base_cost *= elevation_mult
                     base_cost *= event_cost_multiplier
+                    if not is_ferry_line and segment_in_water and not on_bridge_or_tunnel:
+                        base_cost *= WATER_CROSSING_COST_FACTOR
                     if not is_ferry_line and not (segment_in_water and not on_bridge_or_tunnel):
                         base_cost *= _track_population_cost_factor(game_map, mid_x, mid_y)
                     if not is_ferry_line:
@@ -11445,7 +11534,7 @@ class Operations:
                 segment_data['upgrades'] = list(upgrades)
                 segment_data['upgrade_cost'] = upgrade_cost / len(batches)
             segment_data['ground_upkeep'] = _ground_track_upkeep(self.get_map(), list(zip(
-                batch['points'], batch['points'][1:], batch.get('elevation_levels') or [])))
+                batch['points'], batch['points'][1:], batch.get('elevation_levels') or [])), self.get_year())
             self.add_to_build_queue('line', segment_data, player, construction_workers)
 
         nimby_lawsuit = self._maybe_nimby_lawsuit_for_line_build(
@@ -12088,7 +12177,9 @@ class Operations:
                 seg_cost = base_cost_per_unit * seg_length
                 seg_cost *= elevation_multipliers.get(elevation, 1.0)
                 seg_cost *= event_cost_multiplier
-                if not (seg_in_water and not seg_on_bridge_or_tunnel):
+                if seg_in_water and not seg_on_bridge_or_tunnel:
+                    seg_cost *= WATER_CROSSING_COST_FACTOR
+                else:
                     seg_cost *= _track_population_cost_factor(game_map, mid_x, mid_y)
                 seg_cost *= _off_street_segment_cost_multiplier(
                     game_map, x1, y1, x2, y2, current_year, is_bus_line=False,
@@ -12309,7 +12400,7 @@ class Operations:
                 'ground_crossings': [(x, y) for i, x, y in cost_info.get('ground_crossings') or [] if first <= i < end],
                 'paid': int(effective_cost * _polyline_metrics(joined[first:end + 1])[0] / joined_length),
             }
-            extension_data['ground_upkeep'] = _ground_track_upkeep(self.get_map(), extension_data['edge_levels'])
+            extension_data['ground_upkeep'] = _ground_track_upkeep(self.get_map(), extension_data['edge_levels'], self.get_year())
             self.add_to_build_queue('line_extension', extension_data, player, construction_workers)
 
         _, ext_segment_lengths = _polyline_metrics(additional_points)
@@ -12416,9 +12507,28 @@ class Operations:
         thousands of calls per AI turn). The key covers everything the result depends on:
         the route contents, the build queue entries and the line's destroyed edges.
         """
+        return [list(portion) for portion in self._route_portions(line)]
+
+    def _route_portions(self, line) -> list:
+        """get_line_operational_route_portions, the kept list itself (not to be changed)."""
         route = self.get_line_route(line) if line else []
         line_name = self.get_line_name(line) if line else ''
         bq = self.get_build_queue()
+        # The same question as last time about this line (comparing a list with its copy is quick).
+        latest = self.__dict__.setdefault('_latest_route_portions', {})
+        last = latest.get(id(line))
+        state = (line_name, [id(b) for b in bq], getattr(line, '_destroyed_edges', None) or (),
+                 getattr(line, '_built_long_edges', None) or ())
+        if last is not None and last[0] is line and last[1] == route and last[2] == state:
+            return last[3]
+        portions = self._route_portions_kept(line, route, line_name, bq)
+        if len(latest) > 512:
+            latest.clear()
+        built = getattr(line, '_built_long_edges', None) or ()      # (may have grown just now)
+        latest[id(line)] = (line, list(route or []), (state[0], state[1], type(state[2])(state[2]), type(built)(built)), portions)
+        return portions
+
+    def _route_portions_kept(self, line, route, line_name, bq) -> list:
         try:
             route_key = tuple(
                 (float(p[0]), float(p[1])) if isinstance(p, (list, tuple)) else (float(p.x), float(p.y))
@@ -12441,7 +12551,7 @@ class Operations:
             key = make_key()
             hit = cache.get(key)
             if hit is not None:
-                return [list(portion) for portion in hit]
+                return hit
         # (Only on a cache miss: this is asked hundreds of thousands of times per AI turn.)
         self._count_complete_long_edges_as_built(line, line_name, route)
         if route_key is not None:
@@ -12454,7 +12564,7 @@ class Operations:
         if key is not None:
             if len(cache) > 512:
                 cache.clear()
-            cache[key] = [list(portion) for portion in portions]
+            cache[key] = portions
         return portions
 
     def _count_complete_long_edges_as_built(self, line, line_name: str, route: list) -> None:
@@ -12471,7 +12581,7 @@ class Operations:
 
     def line_is_operationally_split(self, line) -> bool:
         """True when incomplete construction leaves multiple operational route portions."""
-        return len(self.get_line_operational_route_portions(line)) > 1
+        return len(self._route_portions(line)) > 1
 
     # Attributes a service part keeps for itself; everything else follows the whole line.
     _SERVICE_PART_OWN_ATTRS = frozenset((
@@ -12492,7 +12602,7 @@ class Operations:
         """
         if line is None or getattr(line, '_service_part_of', None) is not None:
             return [line]
-        portions = self.get_line_operational_route_portions(line)
+        portions = self._route_portions(line)
         if len(portions) <= 1:
             return [line]
         stations = list(line.get_stations() or []) if hasattr(line, 'get_stations') else []
@@ -12619,7 +12729,7 @@ class Operations:
     def _operational_portion_index_uncached(self, line, station) -> int | None:
         sx = float(station.get_x()) if hasattr(station, 'get_x') else float(getattr(station, 'x', 0))
         sy = float(station.get_y()) if hasattr(station, 'get_y') else float(getattr(station, 'y', 0))
-        for idx, portion in enumerate(self.get_line_operational_route_portions(line)):
+        for idx, portion in enumerate(self._route_portions(line)):
             if _point_on_route_polyline(portion, sx, sy):
                 return idx
         return None
@@ -13988,11 +14098,36 @@ class Operations:
                 continue
         return [st for _at, st in sorted(placed, key=lambda p: p[0])]
 
-    def duplicate_line(self, player: Player, line_name: str, new_name: str, stations: list = None) -> dict:
+    def stretch_of_line(self, line, point_a, point_b) -> tuple:
+        """((position, point), (position, point), stations) of the stretch of a line between two places
+        on it, in order along its track. An end within SELL_SEGMENT_END_SNAP_GRID of the line's end or
+        of a station means that place: it is hard to click exactly."""
+        route = [_normalize_route_point(p) for p in line.get_route() or []]
+        spots = []
+        for x, y in (point_a, point_b):
+            at, point = self._locate_position_on_route(route, float(x), float(y))
+            near = [(math.dist(point, end), at_end, end) for at_end, end in
+                    ((0.0, route[0]), (float(len(route) - 1), route[-1]))]
+            near += [(math.dist(point, stop[1]), *stop) for stop in (
+                self._locate_position_on_route(route, st.get_x(), st.get_y(), max_distance=5.0)
+                for st in self.line_stations_in_order(line))]
+            best = min(near)
+            spots.append((best[1], best[2]) if best[0] <= SELL_SEGMENT_END_SNAP_GRID else (at, point))
+        lo, hi = min(spots), max(spots)
+        if hi[0] - lo[0] < 1e-6 or math.dist(lo[1], hi[1]) < 1e-6:
+            raise ValueError("That stretch is too short: choose two different places on the line.")
+        stations = [st for st in self.line_stations_in_order(line)
+                    if lo[0] - 1e-6 <= self._locate_position_on_route(
+                        route, st.get_x(), st.get_y(), max_distance=5.0)[0] <= hi[0] + 1e-6]
+        return lo, hi, stations
+
+    def duplicate_line(self, player: Player, line_name: str, new_name: str, stations: list = None,
+                       stretch: tuple = None) -> dict:
         """A second line on ``line_name``'s track, free and at once, stopping only at ``stations``
         (some of the line's; None: all) and running between the outermost of them. It starts with
         the same fare, an empty timetable and no vehicles or maintenance workers. The two share
-        the track: see line_duplicates."""
+        the track: see line_duplicates. ``stretch``: two places on the line; the new line then runs
+        from one to the other, with only stations between them (or none yet)."""
         from line import Bus, Line
         from line_duplicates import track_group
         if line_name not in (player.get_line_names() or []):
@@ -14006,11 +14141,15 @@ class Operations:
         new_name = (new_name or '').strip()
         self.assert_line_name_globally_available(new_name)
         own = self.line_stations_in_order(line)   # (riders' times go by their order)
+        ends = None
+        if stretch is not None:
+            *ends, own = self.stretch_of_line(line, *stretch)
         wanted = own if stations is None else list(stations)
         if any(not any(st is s for s in own) for st in wanted):
-            raise ValueError(f"A duplicate can only serve finished stations of '{line_name}'.")
+            raise ValueError(f"A duplicate can only serve finished stations of '{line_name}'"
+                             + (" on that stretch." if ends else "."))
         served = [st for st in own if any(st is w for w in wanted)]
-        if len(served) < 2:
+        if len(served) < 2 and not ends:
             raise ValueError("A line needs at least two stations.")
 
         # Its route: the stretch between its outermost stations (a loop is kept whole).
@@ -14018,8 +14157,8 @@ class Operations:
         if len(route) < 2:
             raise ValueError(f"'{line_name}' has no route to duplicate.")
         source = list(range(len(route) - 1))   # the original's edge each of its edges lies on
-        if len(route) < 4 or not _points_close(route[0], route[-1]):
-            spots = [self._locate_position_on_route(route, st.get_x(), st.get_y(), max_distance=5.0)
+        if ends or len(route) < 4 or not _points_close(route[0], route[-1]):
+            spots = ends or [self._locate_position_on_route(route, st.get_x(), st.get_y(), max_distance=5.0)
                      for st in served]
             (lo, pt_lo), (hi, pt_hi) = min(spots), max(spots)
             if hi - lo < 1e-6:
@@ -14038,7 +14177,7 @@ class Operations:
                                          if _point_on_polyline(route, *c)]
             new_line.ground_upkeep = {
                 _normalize_route_edge(route[i], route[i + 1]): line.ground_upkeep_factor(s)
-                for i, s in enumerate(source) if new_line.elevation_levels[i] == 'ground'}
+                for i, s in enumerate(source) if line.ground_upkeep_factor(s) != 1.0 or new_line.elevation_levels[i] == 'ground'}
             if getattr(line, 'rented_track', None):   # (rent for the stretches it runs on)
                 new_line.rented_track = list(line.rented_track)
                 new_line.rent_metres_per_unit = line.rent_metres_per_unit
