@@ -2,6 +2,7 @@ import os
 import re
 import sys
 import threading
+import time
 from map_preset_loader import DEFAULT_PRESET_NAME
 import pickle
 import logging
@@ -919,6 +920,57 @@ def install_ok_only_popups_as_messages():
             setattr(QMessageBox, kind, staticmethod(_ok_only_popup_as_message(kind)))
 
 
+def _tab_close_button_style() -> str:
+    """Style sheet of the red x that closes a tab (Qt draws it from a picture: it takes no colour)."""
+    from qt_auxilliary import APP_LOGO_PATH
+    normal, hover = ((APP_LOGO_PATH.parent / name).as_posix() for name in ("tab_close.png", "tab_close_hover.png"))
+    return (
+        "QTabBar::close-button { outline: none; border: none; background: transparent; width: 16px; height: 16px; "
+        f"image: url(\"{normal}\"); }} "
+        f"QTabBar::close-button:hover {{ image: url(\"{hover}\"); }}"
+    )
+
+
+TAB_CLOSE_BUTTON_STYLE = _tab_close_button_style()
+
+# The lists in Assets (Lines, Workers, Rolling Stock) are not made again while the player is clicking,
+# only once there has been no click for this long.
+ASSETS_REFRESH_QUIET_SECONDS = 5.0
+
+
+class _ClickWatcher(QObject):
+    """Notes when the mouse was last pressed or released anywhere in the program."""
+
+    CLICKS = (QEvent.Type.MouseButtonPress, QEvent.Type.MouseButtonRelease, QEvent.Type.MouseButtonDblClick)
+
+    def __init__(self, app):
+        super().__init__(app)
+        self.last_click = float('-inf')
+        app.installEventFilter(self)
+
+    def eventFilter(self, _watched, event):
+        if event.type() in self.CLICKS:
+            self.last_click = time.monotonic()
+        return False
+
+    def seconds_to_wait(self) -> float:
+        """How long until there was no click for ASSETS_REFRESH_QUIET_SECONDS (0: now)."""
+        if QGuiApplication.mouseButtons() != Qt.MouseButton.NoButton:
+            return ASSETS_REFRESH_QUIET_SECONDS
+        return max(0.0, self.last_click + ASSETS_REFRESH_QUIET_SECONDS - time.monotonic())
+
+
+def _click_watcher():
+    """The program's _ClickWatcher (None without an application)."""
+    app = QApplication.instance()
+    if app is None:
+        return None
+    watcher = getattr(app, '_transit_click_watcher', None)
+    if watcher is None:
+        watcher = app._transit_click_watcher = _ClickWatcher(app)
+    return watcher
+
+
 class MainWindow(QMainWindow):
     def __init__(self):
         super().__init__()
@@ -944,22 +996,16 @@ class MainWindow(QMainWindow):
         central_layout = QVBoxLayout()
         central_widget.setLayout(central_layout)
         self.setCentralWidget(central_widget)
+        _click_watcher()   # (from the start: see _when_not_clicking)
         self.tabs = QTabWidget()
         self.tabs.setTabsClosable(True)
         self.tabs.tabCloseRequested.connect(self._on_tab_close_requested)
-        # Tab close button: visible on dark theme (light grey x); overridden when light theme is on
+        # Tab close button: a red x, on both themes
         self._light_theme = False
-        self._tab_close_button_style_dark = (
-            "QTabBar::close-button { outline: none; border: none; color: #ffffff; background: transparent; min-width: 16px; min-height: 16px; } "
-            "QTabBar::close-button:hover { color: #ffffff; }"
-        )
-        self._tab_close_button_style_light = (
-            "QTabBar::close-button { outline: none; border: none; color: #ffffff; background: transparent; min-width: 16px; min-height: 16px; } "
-            "QTabBar::close-button:hover { color: #ffffff; }"
-        )
+        self._tab_close_button_style_dark = self._tab_close_button_style_light = TAB_CLOSE_BUTTON_STYLE
         self._tab_close_button_style = self._tab_close_button_style_dark
         self.tabs.setStyleSheet(self._tab_close_button_style)
-        # Apply tab close button style app-wide so all tab bars (including player subtabs) show visible x on dark
+        # Apply tab close button style app-wide so all tab bars (including player sub(including player subtabs) show it
         app = QApplication.instance()
         if app is not None and app.styleSheet() in (None, ""):
             app.setStyleSheet(self._tab_close_button_style_dark)
@@ -3367,12 +3413,12 @@ class MainWindow(QMainWindow):
         self._strip_controls_batch = getattr(self, '_strip_controls_batch', 0) + 1
         try:
             for player in players:
-                self.DisplayRollingStockInfo(player)
+                self._refresh_assets_now('DisplayRollingStockInfo', player)
             self.DisplayMarketplaceInfo()
             self.DisplayMapInfo()
             for player in players:
-                self.DisplayLinesControls(player)
-                self.DisplayWorkersControls(player)
+                self._refresh_assets_now('DisplayLinesControls', player)
+                self._refresh_assets_now('DisplayWorkersControls', player)
                 self.DisplayGovernmentInfo(player)
                 try:
                     self.DisplayLawInfo(player)
@@ -3494,9 +3540,8 @@ class MainWindow(QMainWindow):
             self._other_players_container.setTabIcon(sub_idx, player_color_icon(self.operations.get_player_color_index(new_player)))
             self._other_players_container.currentChanged.connect(self._on_game_session_other_subtab_changed)
             self.tabs.insertTab(1, self._other_players_container, "Other Players")
-        self.DisplayRollingStockInfo(new_player)
-        self.DisplayLinesControls(new_player)
-        self.DisplayWorkersControls(new_player)
+        for name in ('DisplayRollingStockInfo', 'DisplayLinesControls', 'DisplayWorkersControls'):
+            self._refresh_assets_now(name, new_player)
         self.DisplayGovernmentInfo(new_player)
         try:
             self.DisplayLawInfo(new_player)
@@ -4668,15 +4713,9 @@ class MainWindow(QMainWindow):
                     self._on_finance_tab_shown()
 
             player_tabs.currentChanged.connect(on_player_tab_changed)
-            # Player subtabs closable; reopen via Corporation menu; lighter grey x for visibility
+            # Player subtabs closable; reopen via Corporation menu
             player_tabs.setTabsClosable(True)
-            if hasattr(self, '_tab_close_button_style'):
-                player_tabs.setStyleSheet(self._tab_close_button_style)
-            else:
-                player_tabs.setStyleSheet(
-                    "QTabBar::close-button { outline: none; border: none; color: #ffffff; background: transparent; min-width: 16px; min-height: 16px; } "
-                    "QTabBar::close-button:hover { color: #ffffff; }"
-                )
+            player_tabs.setStyleSheet(TAB_CLOSE_BUTTON_STYLE)
             player_tabs.tabCloseRequested.connect(
                 lambda idx, pt=player_tabs: self._on_player_subtab_close_requested(pt, idx)
             )
@@ -8049,7 +8088,11 @@ class MainWindow(QMainWindow):
         self._open_active_player_subtab("Lines")
         d = self.player_tabs_dict.get(self.current_player_index, {})
         if (d.get('line_sections') or {}).get(line_name) is None:
-            return
+            # (a line built a moment ago: the list has not been made again since)
+            self._refresh_assets_now('DisplayLinesControls',
+                                     self.operations.get_current_player(self.current_player_index))
+            if (d.get('line_sections') or {}).get(line_name) is None:
+                return
         QTimer.singleShot(0, lambda: self._scroll_to_line_section(self.current_player_index, line_name))
 
     def _line_details_panel(self, line, line_name: str, owner, editable: bool) -> QWidget:
@@ -12694,6 +12737,35 @@ Static map (PyQt6-WebEngine not available). Run: poetry install && poetry run py
                     self._refresh_opened_subtab(pid)
                     return
 
+    def _refresh_assets_now(self, name: str, player) -> None:
+        """Make one of the Assets lists again even while the player is clicking (its Refresh button,
+        or a new game's tabs)."""
+        before = getattr(self, '_assets_refresh_now', False)
+        self._assets_refresh_now = True
+        try:
+            getattr(self, name)(player)
+        finally:
+            self._assets_refresh_now = before
+
+    def _refresh_waiting_assets(self) -> None:
+        """Make the Assets lists that waited for the clicking to stop, if it has."""
+        waiting = getattr(self, '_assets_waiting', None) or {}
+        if not waiting or not self.operations:
+            return
+        watcher = _click_watcher()
+        wait = watcher.seconds_to_wait() if watcher is not None else 0.0
+        if wait > 0:
+            self._assets_timer.start(int(wait * 1000) + 20)
+            return
+        self._assets_waiting = {}
+        players = {self.operations.get_player_id(p): p for p in self.operations.get_players()}
+        for player_id, name in waiting:
+            if player_id in players:
+                try:
+                    self._refresh_assets_now(name, players[player_id])
+                except Exception:
+                    logger.exception("Refreshing %s failed", name)
+
     def _refresh_opened_subtab(self, player_id) -> None:
         """Refresh the Lines, Workers or Rolling Stock list now showing in a company's tab."""
         d = self.player_tabs_dict.get(player_id) if hasattr(self, 'player_tabs_dict') else None
@@ -13322,7 +13394,7 @@ Static map (PyQt6-WebEngine not available). Run: poetry install && poetry run py
         if not any(isinstance(w, QPushButton) and w.text() == "Refresh" for i in range(lines_layout.count()) for w in [lines_layout.itemAt(i).widget()] if w):
             refresh_btn = QPushButton("Refresh")
             def refresh_with_player():
-                self.DisplayLinesControls(player)
+                self._refresh_assets_now('DisplayLinesControls', player)
             refresh_btn.clicked.connect(refresh_with_player)
             lines_layout.insertWidget(0, refresh_btn)
         scroll_layout = lines_scroll_layout
@@ -13612,7 +13684,7 @@ Static map (PyQt6-WebEngine not available). Run: poetry install && poetry run py
         if not any(isinstance(w, QPushButton) and w.text() == "Refresh Rolling Stock" for i in range(rolling_stock_trainsets_layout.count()) for w in [rolling_stock_trainsets_layout.itemAt(i).widget()] if w):
             refresh_btn = QPushButton("Refresh Rolling Stock")
             def refresh_with_player():
-                self.DisplayRollingStockInfo(player)
+                self._refresh_assets_now('DisplayRollingStockInfo', player)
             refresh_btn.clicked.connect(refresh_with_player)
             rolling_stock_trainsets_layout.insertWidget(0, refresh_btn)
         
@@ -13906,7 +13978,7 @@ Static map (PyQt6-WebEngine not available). Run: poetry install && poetry run py
         if not any(isinstance(w, QPushButton) and w.text() == "Refresh Workers Controls" for i in range(workers_layout.count()) for w in [workers_layout.itemAt(i).widget()] if w):
             refresh_btn = QPushButton("Refresh Workers Controls")
             def refresh_with_player():
-                self.DisplayWorkersControls(player)
+                self._refresh_assets_now('DisplayWorkersControls', player)
             refresh_btn.clicked.connect(refresh_with_player)
             workers_layout.insertWidget(1, refresh_btn)
         
@@ -16243,6 +16315,48 @@ def _hide_other_player_controls_after(method):
             logger.debug("could not hide other-player controls", exc_info=True)
         return result
     return wrapper
+
+
+def _when_not_clicking(method):
+    """Wrap a MainWindow method that makes an Assets list: while the player is clicking it waits until
+    there was no click for ASSETS_REFRESH_QUIET_SECONDS, so the list does not change under the mouse. A
+    list never made yet, or asked for with _refresh_assets_now, is made at once."""
+    import functools
+    name = method.__name__
+
+    @functools.wraps(method)
+    def wrapper(self, player=None):
+        try:
+            watcher = _click_watcher()
+            if player is None:
+                player = self.operations.get_current_player(self.current_player_index)
+            player_id = self.operations.get_player_id(player) if player is not None else None
+            tabs = self.player_tabs_dict.get(player_id)
+        except (AttributeError, RuntimeError):   # (no game or window yet)
+            return method(self, player)
+        if not isinstance(tabs, dict):
+            return method(self, player)
+        waiting = self.__dict__.setdefault('_assets_waiting', {})
+        made = tabs.setdefault('assets_lists_made', set())
+        if (watcher is not None and name in made and not getattr(self, '_assets_refresh_now', False)
+                and (wait := watcher.seconds_to_wait()) > 0):
+            waiting[(player_id, name)] = True
+            timer = getattr(self, '_assets_timer', None)
+            if timer is None:
+                timer = self._assets_timer = QTimer(self)
+                timer.setSingleShot(True)
+                timer.timeout.connect(self._refresh_waiting_assets)
+            if not timer.isActive():
+                timer.start(int(wait * 1000) + 20)
+            return None
+        waiting.pop((player_id, name), None)
+        made.add(name)
+        return method(self, player)
+    return wrapper
+
+
+for _name in ('DisplayLinesControls', 'DisplayWorkersControls', 'DisplayRollingStockInfo', 'DisplayRailcarsInfo'):
+    setattr(MainWindow, _name, _when_not_clicking(getattr(MainWindow, _name)))
 
 
 for _name in (

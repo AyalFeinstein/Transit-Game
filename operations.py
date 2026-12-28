@@ -1093,16 +1093,22 @@ def _ground_track_upkeep(game_map: Map, edges: list, current_year: int) -> dict:
 
 
 def _note_water_crossings(game_map: Map, line, current_year: int) -> None:
-    """Lines built before bridges and tunnels over water had their own upkeep get it too (looked for once
-    for each route a line has)."""
+    """Lines built before bridges and tunnels over water had their own upkeep, or while it was another
+    one, get today's too (looked for once for each route a line has)."""
+    from game_presets import WATER_CROSSING_UPKEEP_FACTOR
     levels = getattr(line, 'elevation_levels', None) or []
     if game_map is None or not any(level in _WATER_SEGMENT_ELEVATIONS for level in levels):
         return
     route = line.get_route() or []
-    key = hash((tuple((float(p[0]), float(p[1])) for p in route), tuple(levels)))
+    key = hash((tuple((float(p[0]), float(p[1])) for p in route), tuple(levels), float(WATER_CROSSING_UPKEEP_FACTOR)))
     if getattr(line, '_water_crossings_noted', None) == key:
         return
     known = dict(getattr(line, 'ground_upkeep', None) or {})
+    # (of track above or under the ground, only that over open water has an upkeep of its own)
+    for a, b, level in zip(route, route[1:], levels):
+        edge = _normalize_route_edge(a, b)
+        if level in _WATER_SEGMENT_ELEVATIONS and float(known.get(edge, 1.0)) != 1.0:
+            known[edge] = float(WATER_CROSSING_UPKEEP_FACTOR)
     missing = [(a, b, level) for a, b, level in zip(route, route[1:], levels)
                if level in _WATER_SEGMENT_ELEVATIONS and _normalize_route_edge(a, b) not in known]
     line.ground_upkeep = {**known, **_ground_track_upkeep(game_map, missing, current_year)}

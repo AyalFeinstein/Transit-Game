@@ -473,6 +473,11 @@ AI_EARLY_EXPANSION_MONEY_PER_LINE = 8000
 # company's money (a train costs far more a year to keep than a coach).
 AI_EARLY_HOLD_PER_RAIL_LINE = 22000
 AI_EARLY_HOLD_PER_ROAD_LINE = 9000
+# A company making no money with more than AI_IDLE_CASH (1830 money, inflated) in hand, enough for
+# AI_IDLE_CASH_LOSS_YEARS years of its loss, may have this many on the way: idle money is taxed every year.
+AI_IDLE_CASH = 120000
+AI_IDLE_CASH_LOSS_YEARS = 10
+AI_IDLE_CASH_LINES_AT_ONCE = 4
 AI_EARLY_LINES_AT_ONCE = 2      # lines a new company may have on the way before it makes money
 # (once a line has a full year behind it: this many years of what it lost instead, if less)
 AI_EARLY_HOLD_LOSS_YEARS = 3
@@ -971,7 +976,7 @@ GROUND_STREET_CROSSING_COST = 500
 # A train line's own bridge (above ground) or tunnel (underground) across open water costs this many times
 # the usual price, and its track this many times the usual upkeep. Not ferries, nor streets' bridges and tunnels.
 WATER_CROSSING_COST_FACTOR = 5.0
-WATER_CROSSING_UPKEEP_FACTOR = 5.0
+WATER_CROSSING_UPKEEP_FACTOR = 9.0   # (5 until 28 December 2026: the increase over usual track was doubled)
 GROUND_STREET_CROSSING_UPKEEP_PER_YEAR = 50
 # The upkeep of ground-level track is the same factor (ground_cost_factor) of what track on a street
 # costs to maintain, by the people who lived there when it was built, however the place grows since.
@@ -1736,8 +1741,10 @@ AI_MAINTENANCE_CASH_RESERVE = 5000
 # New engineers for hire a year (between these, before the worker replenishment setting) at the
 # starting population; the number grows with the population (Game.population_growth_since_start).
 ENGINEERS_NEW_PER_YEAR = (4, 10)
-# An AI company hires enough construction workers to finish the lines it builds in about this many years.
-AI_LINE_BUILD_YEARS = 1.5
+# An AI company hires enough construction workers to finish the lines it builds in about this many
+# years, at most so many at a time.
+AI_LINE_BUILD_YEARS = 1.0
+AI_LINE_BUILD_CREW_MAX = 30
 # AI companies check their estimates of planned lines against what running lines really earn (every
 # company's lines of that kind, up to AI_EXPERIENCE_LINES of them): the estimates are corrected by
 # real / estimated fares of a line a little below the middle, less a margin, within these limits.
