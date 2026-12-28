@@ -9,7 +9,6 @@ package-mode = false
 [tool.poetry.dependencies]
 python = "^3.12,<3.13"
 pyqt6 = "^6.10.0"
-pyside6 = "^6.7.2"
 requests = "^2.32.5"
 pyqt6-webengine = "^6.10.0"
 aiohttp = "^3.13.3"
@@ -20,6 +19,7 @@ numpy = "^2.0"
 
 [tool.poetry.group.dev.dependencies]
 ipykernel = "^7.1.0"
+shapely = "^2.0"
 
 [build-system]
 requires = ["poetry-core"]
