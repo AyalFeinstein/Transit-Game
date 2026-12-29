@@ -17,7 +17,7 @@ STATION_AREA_MAX_LIFT = 2.0
 # Railroad stations draw people to the blocks right around them most of all: on top of the above,
 # a place gets STATION_NEAR_GROWTH more a year at a railroad station, falling off much faster
 # (scale STATION_NEAR_SCALE_MILES: about 80% of it an eighth of a mile away, a third a quarter
-# mile away, almost none past half a mile). It counts toward the same 1 + STATION_AREA_MAX_LIFT limit. (Added 20 December 2026.)
+# mile away, almost none past half a mile; long bus and ferry lines: growth_bonus.LONG_LINE_STRENGTH). It counts toward the same 1 + STATION_AREA_MAX_LIFT limit. (Added 20 December 2026.)
 STATION_NEAR_GROWTH = 0.05
 STATION_NEAR_SCALE_MILES = 0.25
 # Neighbourhoods grow at different rates: the yearly random growth of each cell comes from a
@@ -185,8 +185,11 @@ class Map:
             try:
                 for preset_name in list_available_presets():
                     if is_map_preset(preset_name, map_center_lat, map_center_lon, width, height):
-                        preset_name = get_replacement_preset(preset_name)
+                        found, preset_name = preset_name, get_replacement_preset(preset_name)
                         self.map_preset_name = preset_name
+                        if preset_name != found:   # (the map that takes its place may be larger)
+                            size = get_map_bounds(preset_name) or {}
+                            self.width, self.height = size.get('width', width), size.get('height', height)
                         self.has_preset_water = preset_has_water_areas(preset_name)
                         self.has_preset_population = preset_has_population_init(preset_name)
                         break
@@ -424,11 +427,16 @@ class Map:
             mask = get_preset_water_mask(preset_name)
             # A loaded game was cleaned when it was made (or first loaded): nothing to do unless
             # the map data has changed or people live somewhere new since.
-            stamp = (preset_name, w, h, mask.data_stamp() if mask is not None else None)
+            stamp = (preset_name, w, h, mask.data_stamp() if mask is not None else None, 'all land filled')
             checked = getattr(self, '_water_checked', None)
             if checked is not None and checked[0] == stamp and all(
                     pt in checked[1] for pt, pop in self.population.items() if pop):
                 return
+            # (shore cells, which have people on their land though their centre is water, stay as they are)
+            deleted = getattr(self, '_deleted_population_points', None) or set()
+            spots = dict(getattr(self, '_shore_spots', None) or {})
+            shore = {c: self.population[c] for c in spots if self.population.get(c)}
+            self.population = {c: n for c, n in self.population.items() if c not in shore}
             # Land a preset must cover even where its stored data has gaps.
             fill_fn = getattr(preset, 'population_fill_regions', None) if preset else None
             fill_regions = fill_fn() if callable(fill_fn) else None
@@ -436,7 +444,7 @@ class Map:
                 from map_preset_utils import fill_population_in_regions
                 self.population, _filled = fill_population_in_regions(
                     self.population, w, h, to_latlon, fill_regions, cache_key=f"{preset_name}_{w}x{h}",
-                    mask=mask,
+                    mask=mask, uninhabited=getattr(preset, 'UNINHABITED_AREAS', ()),
                 )
             # Areas a preset leaves out entirely.
             regions = getattr(preset, 'EXCLUDED_POPULATION_REGIONS', ()) if preset else ()
@@ -448,6 +456,16 @@ class Map:
             self.population, _removed = remove_water_population_cells(
                 self.population, to_latlon, cache_key=f"{preset_name}_{w}x{h}", mask=mask,
             )
+            self.population.update(shore)
+            for cell in deleted:
+                self.population.pop(cell, None)
+            # Any other land without people: 1 person in each cell.
+            from map_preset_utils import fill_missing_land_cells
+            self.population, more = fill_missing_land_cells(
+                self.population, w, h, to_latlon, mask, excluded=regions,
+                uninhabited=getattr(preset, 'UNINHABITED_AREAS', ()), skip=deleted, cache_key=f"{preset_name}_{w}x{h}",
+            )
+            self._shore_spots = {**spots, **more}   # {cell: where its land is} (drawn there)
             self._water_checked = (stamp, frozenset(self.population))
         except Exception as e:
             import warnings
@@ -597,7 +615,7 @@ class Map:
         
         # Special locations follow their own schedule: out before growth, back in at the end.
         from special_locations import add_special_location_population, apply_uninhabited_areas, \
-            remove_special_location_population
+            open_special_locations, remove_special_location_population
         remove_special_location_population(self)
 
         # Base year for population growth
@@ -641,18 +659,25 @@ class Map:
                         station_points.add((round(float(station.get_x()), 3), round(float(station.get_y()), 3)))
         pull_sums = {}
         station_pull = station_area_weights(station_points, self.population, self.miles_per_grid_unit(), sums=pull_sums)
-        # Railroad stations only (not bus stops or ferry terminals): the strong pull close by.
-        from line import Bus as _BusLine, Ferry as _FerryLine
-        rail_points = {(round(float(st.get_x()), 3), round(float(st.get_y()), 3))
-                       for line in self.lines.values() if not isinstance(line, (_BusLine, _FerryLine))
-                       for st in (getattr(line, 'stations', None) or [])
-                       if hasattr(st, 'get_x') and hasattr(st, 'get_y')}
-        near_pull = station_area_weights(rail_points, self.population, self.miles_per_grid_unit(),
-                                         scale_miles=STATION_NEAR_SCALE_MILES) if rail_points else {}
+        # Train stations, and less the stops of long bus and ferry lines: the strong pull close by,
+        # and the towns that spring up around them in empty country (growth_bonus).
+        from growth_bonus import TOWN_GROWTH, strong_stops, town_people
+        near_pull, town_pull, rail_pull = {}, {}, {}
+        for strength, points in strong_stops(list(self.lines.values()), self.miles_per_grid_unit()).items():
+            for pulls, scale in ((near_pull, STATION_NEAR_SCALE_MILES), (town_pull, STATION_AREA_SCALE_MILES)):
+                for cell, w in station_area_weights(points, self.population, self.miles_per_grid_unit(),
+                                                    scale_miles=scale).items():
+                    pulls[cell] = max(pulls.get(cell, 0.0), strength * w)
+                    if strength >= 1.0 and pulls is town_pull:   # (trains)
+                        rail_pull[cell] = max(rail_pull.get(cell, 0.0), w)
+        everyone = max(1, sum(self.population.values()))
+        station_towns = self.__dict__.setdefault('_station_towns', {})   # {cell: its townspeople's share of the map's}
+        no_town = getattr(self, '_uninhabited_cell_caps', None) or {}
         station_lifts = self._station_lift_record()
         # Streets open by now in each place (growth_bonus: people settle along them too).
-        from growth_bonus import extra_growth, road_lift_step, street_counts
+        from growth_bonus import extra_growth, new_street_miles, road_lift_step, street_counts, street_settlers
         streets = street_counts(self, current_year)
+        new_miles = new_street_miles(self, current_year) if rail_pull and years_passed > 0 else {}
         road_lifts = self.__dict__.setdefault('_road_lifts', {})
         
         import math
@@ -716,7 +741,10 @@ class Map:
         # Maps with a census history by town: each town has its own growth, the swing only moves
         # people inside it, and part of its new people settle where there are still few.
         import population_areas
-        area_of, area_growth = population_areas.growth(self, current_year) if years_passed > 0 else (None, None)
+        import counterfactual_population
+        cell_growth = counterfactual_population.growth(self, current_year) if years_passed > 0 else None
+        area_of, area_growth = (population_areas.growth(self, current_year)
+                                if years_passed > 0 and cell_growth is None else (None, None))
         area_people, area_lean, area_cells, no_houses = {}, {}, {}, None
         grown, area_after, street_people = {}, {}, {}
         if area_of is not None:
@@ -769,7 +797,7 @@ class Map:
                             bounds['min_lon'] <= lon <= bounds['max_lon']):
                             area_multiplier *= (1.0 + area_change['change_percent'])
             
-            own_growth = growth_factor * lean / swing_mean
+            own_growth = (growth_factor if cell_growth is None else cell_growth.get((x, y), 1.0)) * lean / swing_mean
             settled = 1.0
             area = area_of.get((x, y)) if area_of is not None and (x, y) not in no_houses else None
             if area is not None:
@@ -803,6 +831,15 @@ class Map:
                     location_growth *= station_lift_step(
                         station_lifts, (x, y), pull,
                         1.0 + for_stations + STATION_NEAR_GROWTH * near_pull.get((x, y), 0.0))
+                town = town_pull.get((x, y), 0.0)
+                if town and (x, y) not in no_town and years_passed > 0:
+                    settlers = TOWN_GROWTH * (town_people(
+                        town, everyone, self.miles_per_grid_unit(), STATION_AREA_SCALE_MILES) - current_pop)
+                    settlers = max(0.0, settlers) + street_settlers(   # (its new streets bring people too)
+                        new_miles.get((x, y), 0.0), rail_pull.get((x, y), 0.0), current_pop, self.miles_per_grid_unit())
+                    if settlers > 0:
+                        location_growth += settlers / current_pop
+                        station_towns[(x, y)] = station_towns.get((x, y), 0.0) + settlers / everyone
 
             if area is not None:
                 grown[(x, y)] = current_pop * location_growth, area
@@ -850,6 +887,7 @@ class Map:
                             new_val = min(max_pop_int, new_val)
                         self.population[(x, y)] = new_val
         apply_uninhabited_areas(self)
+        open_special_locations(self, current_year)
         add_special_location_population(self, current_year)
     
     def get_lines_by_name(self):

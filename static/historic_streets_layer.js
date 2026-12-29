@@ -1,6 +1,9 @@
 // Background of maps with dated streets (preset HISTORIC_STREETS_FILE): land, water and the parks,
 // special locations' grounds and streets open in the game year, drawn on canvas tiles, so only what is in view is drawn.
-// window.setHistoricYear(year) redraws the tiles in place when the year changes: no reload.
+// window.setHistoricYear(year, changes) redraws the tiles in place when the year changes: no reload.
+// changes: null, or the streets standing in this game where they are not history's
+// (street_growth.changes_for_drawing): {open: a bit for each, partly: the standing shares of roads built
+// in part, cuts: parts of streets ending at tracks, grid: streets history never had, missing: special locations that are not there}.
 window.addHistoricStreets = function(map, data, startYear, options) {
     var TILE = 256, CELL_ZOOM = 14, MAX_LAT_SIN = 0.9999;
     var WATER = '#a9cfe3', LAND = '#f3efe6', EDGE = '#b9b09c', FILL = '#ffffff', PARKS = ['#c5e0ae', '#d5e2c4'], GROUND = '#e3dbe6', RUNWAY = '#b9b3c4', OUTSIDE = '#e4e4e4';
@@ -59,15 +62,69 @@ window.addHistoricStreets = function(map, data, startYear, options) {
     });
     // On a map with very many streets the lighter ones are left out when zoomed out: a grey blur, and slow.
     function lightest(zoom) { return ways.length < 100000 || zoom >= 13 ? 0 : zoom >= 11 ? 1 : 2; }
-    function open(item) { return item.year <= year && !(item.closes && item.closes <= year); }
+    function open(item) { return item.year <= year && !(item.closes && item.closes <= year) && !item.missing; }
     var cellScale = Math.pow(2, CELL_ZOOM) / TILE, READY_YEARS = 5, waiting = [], readyTo = -Infinity;
     data.streets.forEach(function(s, id) { waiting.push(id); });
+    var streetYears = data.streets.map(function(s) { return s[2]; });
+    var placeOf = null, standing = null, cuts = {}, partly = {}, gridWays = [], changesKey = 'null';
+    function setChanges(changes) {           // true when they are new
+        var key = JSON.stringify(changes || null);
+        if (key === changesKey) return false;
+        changesKey = key;
+        standing = null; cuts = {}; partly = {}; gridWays = [];
+        // The grounds of a special location that is not there: those around its middle.
+        var gone = ((changes && changes.missing) || []).map(function(m) {
+            var p = decode([Math.round(m[1] * 1e5), Math.round(m[0] * 1e5)]);
+            return [p[0], p[1], m[2] * 1.6 * TILE / (40075 * Math.cos(m[0] * Math.PI / 180))];
+        });
+        grounds.concat(runways).forEach(function(a) {
+            var x = (a.box[0] + a.box[2]) / 2, y = (a.box[1] + a.box[3]) / 2;
+            a.missing = gone.some(function(m) { return Math.hypot(x - m[0], y - m[1]) <= m[2]; });
+        });
+        if (!changes || !changes.open) return true;
+        // The game numbers the streets by historical year, the drawing by size: [id] -> its number.
+        var byYear = streetYears.map(function(y, id) { return id; }).sort(function(a, b) {
+            return streetYears[a] - streetYears[b] || a - b;
+        });
+        if (!placeOf) { placeOf = new Int32Array(byYear.length); byYear.forEach(function(id, n) { placeOf[id] = n; }); }
+        var bits = atob(changes.open);
+        standing = function(id) { var n = placeOf[id]; return !!(bits.charCodeAt(n >> 3) >> (n & 7) & 1); };
+        changes.partly.forEach(function(c) { partly[byYear[c[0]]] = c[1]; });
+        changes.cuts.forEach(function(c) { cuts[byYear[c[0]]] = c[1].map(decode); });
+        gridWays = changes.grid.map(function(g, n) {
+            var p = decode(g[1]);
+            return {id: -1 - n, name: g[0], rank: 0, year: -Infinity, pts: p, box: boundsOf(p)};
+        });
+        return true;
+    }
+    function streetOpen(w) { return w.id < 0 || (standing ? standing(w.id) : w.year <= year); }
+    // The stretches of a line between shares of its length: [from, to, from, to, ...].
+    function stretches(p, shares) {
+        var at = [0], out = [];
+        for (var i = 2; i < p.length; i += 2) at.push(at[at.length - 1] + Math.hypot(p[i] - p[i - 2], p[i + 1] - p[i - 1]));
+        var all = at[at.length - 1];
+        function spot(d) {
+            var j = 1;
+            while (j < at.length - 1 && at[j] < d) j++;
+            var t = at[j] > at[j - 1] ? (d - at[j - 1]) / (at[j] - at[j - 1]) : 0;
+            return [p[2 * j - 2] + (p[2 * j] - p[2 * j - 2]) * t, p[2 * j - 1] + (p[2 * j + 1] - p[2 * j - 1]) * t];
+        }
+        for (var s = 0; s < shares.length; s += 2) {
+            var from = shares[s] * all, to = shares[s + 1] * all, line = spot(from);
+            for (var k = 0; k < at.length; k++) if (at[k] > from && at[k] < to) line.push(p[2 * k], p[2 * k + 1]);
+            out.push(line.concat(spot(to)));
+        }
+        return out;
+    }
+    function traceStreet(ctx, w, k, ox, oy) {
+        if (partly[w.id] && !cuts[w.id]) cuts[w.id] = stretches(w.pts, partly[w.id]);
+        (cuts[w.id] || [w.pts]).forEach(function(p) { trace(ctx, p, k, ox, oy); });
+    }
     // Streets are unpacked a few years before they open: in the early years most have not.
     function prepare() {
-        if (year <= readyTo) return;
-        readyTo = year + READY_YEARS;
+        if (year > readyTo) readyTo = year + READY_YEARS;
         waiting = waiting.filter(function(id) {
-            if (data.streets[id][2] > readyTo) return true;
+            if (standing ? !standing(id) : data.streets[id][2] > readyTo) return true;
             addStreet(data.streets[id], id);
             data.streets[id] = null;
             return false;
@@ -75,26 +132,27 @@ window.addHistoricStreets = function(map, data, startYear, options) {
     }
     function addStreet(s, id) {
         var p = decode(s[3]), b = boundsOf(p);
-        ways[id] = {name: data.names[s[0]], rank: s[1], year: s[2], pts: p, box: b};
+        ways[id] = {id: id, name: data.names[s[0]], rank: s[1], year: s[2], pts: p, box: b};
         for (var x = Math.floor(b[0] * cellScale); x <= Math.floor(b[2] * cellScale); x++) {
             for (var y = Math.floor(b[1] * cellScale); y <= Math.floor(b[3] * cellScale); y++) {
                 (cells[x + ':' + y] = cells[x + ':' + y] || []).push(id);
             }
         }
     }
+    setChanges(options.changes);
     prepare();
 
     function touches(b, v) { return b[0] <= v[2] && b[2] >= v[0] && b[1] <= v[3] && b[3] >= v[1]; }
     function waysIn(v) {
         var x0 = Math.floor(v[0] * cellScale), x1 = Math.floor(v[2] * cellScale);
         var y0 = Math.floor(v[1] * cellScale), y1 = Math.floor(v[3] * cellScale);
-        if ((x1 - x0 + 1) * (y1 - y0 + 1) > 1024) return ways.filter(function(w) { return touches(w.box, v); });
+        if ((x1 - x0 + 1) * (y1 - y0 + 1) > 1024) return gridWays.concat(ways).filter(function(w) { return touches(w.box, v); });
         var found = {}, ids = [];
         for (var x = x0; x <= x1; x++) for (var y = y0; y <= y1; y++) {
             (cells[x + ':' + y] || []).forEach(function(id) { if (!found[id]) { found[id] = true; ids.push(id); } });
         }
         ids.sort(function(a, b) { return a - b; });   // data order: side streets first, highways on top
-        return ids.map(function(id) { return ways[id]; }).filter(function(w) { return touches(w.box, v); });
+        return gridWays.concat(ids.map(function(id) { return ways[id]; })).filter(function(w) { return touches(w.box, v); });
     }
     function trace(ctx, p, k, ox, oy) {
         ctx.moveTo(p[0] * k - ox, p[1] * k - oy);
@@ -176,7 +234,8 @@ window.addHistoricStreets = function(map, data, startYear, options) {
         var near = zoom >= 15 ? waysIn(area) : [];
         for (var n = near.length - 1; n >= 0; n--) {
             var w = near[n], p = w.pts;
-            if (!w.name || w.year > year) continue;
+            if (!w.name || !streetOpen(w)) continue;
+            if (partly[w.id]) continue;          // (its middle may not stand yet)
             var length = longest(w) * k, at = w.at;
             var x = (p[at] + p[at + 2]) / 2 * k, y = (p[at + 1] + p[at + 3]) / 2 * k;
             if (length < 12 || x < left || y < top || x > left + side || y > top + side) continue;
@@ -211,11 +270,11 @@ window.addHistoricStreets = function(map, data, startYear, options) {
         ctx.strokeStyle = RUNWAY; ctx.lineWidth = Math.max(1.5, 6 * Math.pow(2, zoom - 14)); ctx.stroke();
         ctx.lineCap = ctx.lineJoin = 'round';
         var least = lightest(zoom);
-        var shown = waysIn(v).filter(function(w) { return w.year <= year && w.rank >= least; });
+        var shown = waysIn(v).filter(function(w) { return streetOpen(w) && w.rank >= least; });
         function stroke(list, color, extra) {
             for (var rank = 0; rank < 4; rank++) {
                 ctx.beginPath();
-                list.forEach(function(w) { if (w.rank === rank) trace(ctx, w.pts, k, ox, oy); });
+                list.forEach(function(w) { if (w.rank === rank) traceStreet(ctx, w, k, ox, oy); });
                 ctx.strokeStyle = color; ctx.lineWidth = widthOf(rank, zoom) + extra; ctx.stroke();
             }
         }
@@ -269,9 +328,10 @@ window.addHistoricStreets = function(map, data, startYear, options) {
     note.onAdd = function() { this._box = L.DomUtil.create('div', 'map-key'); return this._box; };
     note.addTo(map);
     function showYear() { note._box.textContent = 'Streets in ' + year + ' (dates estimated)'; }
-    window.setHistoricYear = function(newYear) {
-        if (newYear === year) return;
+    window.setHistoricYear = function(newYear, changes) {
+        if (!setChanges(changes) && newYear === year) return;
         year = newYear;
+        labelCache = {};
         prepare();
         showYear();
         Object.keys(layer._tiles).forEach(function(key) {

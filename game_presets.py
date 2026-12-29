@@ -1,6 +1,11 @@
 """Game Presets
 All game configuration values should be defined here."""
 
+# Every yearly cost (running, crew, upkeep of lines, stations and vehicles; workers' pay in worker.py)
+# times this: cut on 28 December 2026, when the base fare began to rise along a compounding curve and
+# riders on long and good lines stopped paying several times as much. Building and buying cost the same as before.
+RECURRING_COST_LEVEL = 0.3
+
 import functools
 STARTING_MONEY = 100000   # (100,000 on 20 December 2026) (50,000, doubled, cut to 70,000 on 13 December 2026, back to 50,000 the same day; 35,000 on 15 December 2026; 50,000 on 16 December 2026)
 # A game set to have no end (the New Game setting) plays on past the timeline's end year; from
@@ -344,7 +349,7 @@ STATION_SHARE_MAX_DISTANCE_M = 10.0
 AI_LINE_END_SEPARATION_MIN_SHARE = 0.3
 AI_LINE_RETURN_CHECK_MIN_LENGTH_GRID = 1.0
 # Annual line-maintenance savings per multi-line merged station hub (nominal; inflation applied in ops).
-STATION_MERGE_MAINTENANCE_SAVINGS = 50 * 1.3 * 1.2 * 1.5   # (recurring costs x1.2, then x1.5, on 20 December 2026) (x1.3 with the recurring costs on 18 December 2026)
+STATION_MERGE_MAINTENANCE_SAVINGS = RECURRING_COST_LEVEL * 50 * 1.3 * 1.2 * 1.5   # (recurring costs x1.2, then x1.5, on 20 December 2026) (x1.3 with the recurring costs on 18 December 2026)
 AI_LINE_NAME_MAX_DISTANCE_M = 10.0
 # A line is named after a street only when that street's polyline covers at least this fraction of route length.
 AI_LINE_NAME_MIN_ROUTE_FRACTION = 0.5
@@ -459,23 +464,28 @@ GOVERNMENT_RELIEF_GRANT_CHANCE_TIERS = (
     (0.25, 0.70),   # 25-50%
     (0.50, 0.85),   # half its costs or more
 )
+# Money an AI company keeps back from everything it buys: its base amounts by the game's age times this
+# (they were set when recurring costs were three times as high), or this share of a year's costs if it made
+# money last year (a whole year's otherwise), whichever is more.
+AI_RESERVE_LEVEL = 0.4
+AI_RESERVE_COSTS_SHARE_IN_PROFIT = 0.35
 # AI companies with idle cash expand quickly: above this reserve (1830 money) they try one extra
 # line per AI_CASH_EXPANSION_MONEY_PER_LINE each turn, up to the per-turn maximum.
-AI_CASH_EXPANSION_RESERVE = 30000
-AI_CASH_EXPANSION_MONEY_PER_LINE = 15000
+AI_CASH_EXPANSION_RESERVE = 10000
+AI_CASH_EXPANSION_MONEY_PER_LINE = 8000
 AI_CASH_EXPANSION_MAX_LINES_PER_TURN = 10
 # A company's first years (from the start, or from when it joined): it keeps back less and opens
 # more lines, before the best places are taken.
 AI_EARLY_EXPANSION_YEARS = 6
-AI_EARLY_EXPANSION_RESERVE = 12000
-AI_EARLY_EXPANSION_MONEY_PER_LINE = 8000
+AI_EARLY_EXPANSION_RESERVE = 15000
+AI_EARLY_EXPANSION_MONEY_PER_LINE = 5000
 # Fares take years to build up: each line that does not yet earn holds back this much more of the
 # company's money (a train costs far more a year to keep than a coach).
-AI_EARLY_HOLD_PER_RAIL_LINE = 22000
-AI_EARLY_HOLD_PER_ROAD_LINE = 9000
+AI_EARLY_HOLD_PER_RAIL_LINE = 8000
+AI_EARLY_HOLD_PER_ROAD_LINE = 4000
 # A company making no money with more than AI_IDLE_CASH (1830 money, inflated) in hand, enough for
 # AI_IDLE_CASH_LOSS_YEARS years of its loss, may have this many on the way: idle money is taxed every year.
-AI_IDLE_CASH = 120000
+AI_IDLE_CASH = 40000
 AI_IDLE_CASH_LOSS_YEARS = 10
 AI_IDLE_CASH_LINES_AT_ONCE = 4
 AI_EARLY_LINES_AT_ONCE = 2      # lines a new company may have on the way before it makes money
@@ -492,8 +502,8 @@ AI_RICH_LINE_MAX_MILES = 9.0
 # The cash expansion (and help for full lines) gets its own time on top of the normal turn: a line
 # search on a large street map can take a minute, so it would otherwise never run. Seconds per
 # extra line it may open, and the most extra time one turn can take.
-AI_CASH_EXPANSION_SECONDS_PER_LINE = 20.0
-AI_CASH_EXPANSION_MAX_EXTRA_SECONDS = 30.0
+AI_CASH_EXPANSION_SECONDS_PER_LINE = 30.0
+AI_CASH_EXPANSION_MAX_EXTRA_SECONDS = 90.0
 # AI searches for new lines and extensions stop once they have found enough, instead of running
 # until the turn clock is out: this many good new lines/extensions a turn (plus the extra lines
 # a cash-rich company may open), a line search given up after this many misses in a row, and
@@ -509,8 +519,8 @@ AI_ROUTE_SECONDS = 10.0
 AI_ROUTE_TIME_TIMES = 2
 # One search for a new line draws places at random up to this many times, until it has this many
 # pairs of them worth joining; the best are tried first.
-AI_NEW_LINE_SEARCH_DRAWS = 5
-AI_NEW_LINE_ENOUGH_PAIRS = 12
+AI_NEW_LINE_SEARCH_DRAWS = 8
+AI_NEW_LINE_ENOUGH_PAIRS = 6
 AI_SEARCH_MAX_FAILED_EXTENSIONS_PER_LINE = 1
 # While coaches are drawn by horses (up to AI_HORSE_BUS_LAST_YEAR) only routes between busy places pay.
 # AI bus lines are then this long (miles), whatever the company's kind of bus line, and join two of the
@@ -520,15 +530,20 @@ AI_HORSE_BUS_MIN_MILES = 0.6
 AI_HORSE_BUS_MAX_MILES = 7.5
 AI_HORSE_BUS_PLACES = 40
 # (and must be expected to make this much a year, at 1830 prices: they lose money until travel has grown)
-AI_HORSE_BUS_MIN_PROFIT = 2000
-# A bus or ferry company opens with a line expected to pay: of either of its own kinds. Each kind
-# gets at least this much time on the turn clock. (If none would pay it opens with its own kind anyway.)
+AI_HORSE_BUS_MIN_PROFIT = 1000
+# A company opens with a line expected to pay: of one of its own kinds, else in-city rail. Each kind
+# gets at least this much time on the turn clock. (If none would pay it opens with the best railway there is.)
 AI_PAYING_OPENER_SECONDS = 45.0
 # A company in its first years that does not make money yet puts at most this share of its money in one
 # railway, and more than AI_EARLY_RAIL_LINE_SURE_MONEY_SHARE of it only in one that should pay its price
 # back in 10 years at what it earns AI_EARLY_NEAR_YEARS years from now, not in the long run.
 AI_EARLY_RAIL_LINE_MAX_MONEY_SHARE = 0.3
 AI_EARLY_RAIL_LINE_SURE_MONEY_SHARE = 0.1
+# One whose lines all lose money may put this share in a railway that should pay its price back in
+# AI_RESCUE_RAIL_LINE_PAYBACK_YEARS years at those near earnings: waiting costs it the money anyway.
+AI_RESCUE_RAIL_LINE_MAX_MONEY_SHARE = 0.6
+AI_RESCUE_RAIL_LINE_PAYBACK_YEARS = 5
+AI_RESCUE_LOSS_YEARS_HELD = 2       # (it keeps this many years of its losses in hand)
 # During the cash expansion a new line only has to pay back its cost within this many years.
 AI_CASH_EXPANSION_PAYBACK_YEARS = 40
 # Government favour leans away from richer companies: at elections a seat changing hands goes to
@@ -745,7 +760,7 @@ ANTI_TRANSIT_PARTY_SUPPORTED_LAWS = frozenset({'increase_property_tax_5', 'audit
 # with WORKER_PROTECTION_GLOBAL_BILL_CHANCE a year; its seats vote for it and every company's seats
 # against, with the usual law committee pass chance.
 WORKER_PROTECTION_LAW_RAISE = 0.05
-WORKER_PAY_FLOOR_MAX = 5.0
+WORKER_PAY_FLOOR_MAX = 20.0   # (5x until 28 December 2026)
 WORKER_PROTECTION_GLOBAL_BILL_CHANCE = 1.0
 # Property tax laws (from PROPERTY_TAX_LAW_START_YEAR), passed the same way as worker protection
 # laws: one against a company the government does not favour as often as a tax audit, and the
@@ -782,7 +797,7 @@ TRACK_RENT_SHARE = 0.5
 STATION_RENT_SHARE = 0.5
 PUBLIC_TA_STATION_SPACING_MILES = 1.0   # (stations the Authority opens on its train lines)
 TRACK_UPKEEP_PER_UNIT = 50   # yearly upkeep of a grid unit of track, before the multiplier below
-LINE_MAINTENANCE_COST_MULTIPLIER = 3.5 * 0.85 * 1.2 * 0.9 * 1.05 * 0.9 * 1.1 * 0.9 * 1.1 * 1.4 * 1.2 * 1.5 * 1.3 * 1.2 * 1.5 * 0.5   # 9.75 (halved later on 20 December 2026) (19.5 after recurring costs x1.2, then x1.5, on 20 December 2026; was 10.83) (recurring costs x1.3 on 18 December 2026) (recurring costs x1.5 on 16 December 2026; recurring costs raised 20% on 13 December 2026, after 40% earlier that day; raised 10% on 13 December 2026; recurring costs cut 10% on 12 December 2026; raised 10% on 11 December 2026; cut 10% on 7 December 2026, night; raised 5% later on 7 December 2026; cut 10% on 7 December 2026; raised 20% on 6 December 2026; was 2.975x, 5x, 3x, 2x, 4.56x, 2.28x, 4.5x and 3.5x)
+LINE_MAINTENANCE_COST_MULTIPLIER = RECURRING_COST_LEVEL * 3.5 * 0.85 * 1.2 * 0.9 * 1.05 * 0.9 * 1.1 * 0.9 * 1.1 * 1.4 * 1.2 * 1.5 * 1.3 * 1.2 * 1.5 * 0.5   # 9.75 (halved later on 20 December 2026) (19.5 after recurring costs x1.2, then x1.5, on 20 December 2026; was 10.83) (recurring costs x1.3 on 18 December 2026) (recurring costs x1.5 on 16 December 2026; recurring costs raised 20% on 13 December 2026, after 40% earlier that day; raised 10% on 13 December 2026; recurring costs cut 10% on 12 December 2026; raised 10% on 11 December 2026; cut 10% on 7 December 2026, night; raised 5% later on 7 December 2026; cut 10% on 7 December 2026; raised 20% on 6 December 2026; was 2.975x, 5x, 3x, 2x, 4.56x, 2.28x, 4.5x and 3.5x)
 # Building a line or extension costs this many times the base construction cost.
 LINE_CONSTRUCTION_COST_MULTIPLIER = 1.575  # +40%, x1.5, then 3/4
 # On top of that, by kind of line: train lines (and their extensions) cost three times as much,
@@ -798,7 +813,7 @@ def line_construction_cost_factor(is_bus_or_ferry: bool) -> float:
 VEHICLE_PRICE_MULTIPLIER = 1.125  # x1.5, then 3/4
 # Yearly trainset maintenance is the vehicles' own maintenance cost times this (tripled, halved,
 # doubled, 3/4 twice, halved, doubled, x1.5, x0.9, doubled, halved, doubled, then set to 2x).
-VEHICLE_MAINTENANCE_COST_MULTIPLIER = 2.75 * 0.85 * 1.2 * 0.9 * 1.05 * 0.9 * 1.1 * 0.9 * 1.4 * 1.2 * 1.5 * 1.3 * 1.2 * 1.5   # 13.93 (recurring costs x1.2, then x1.5, on 20 December 2026; was 7.738) (recurring costs x1.3 on 18 December 2026) (recurring costs x1.5 on 16 December 2026; recurring costs raised 40%, then 20%, on 13 December 2026; cut 10% on 12 December 2026; raised 10% on 11 December 2026; cut 10% on 7 December 2026, night; raised 5% later on 7 December 2026; cut 10% on 7 December 2026; raised 20% on 6 December 2026; was 2.3375x, 3x, before that 2x, then 2.75x)
+VEHICLE_MAINTENANCE_COST_MULTIPLIER = RECURRING_COST_LEVEL * 2.75 * 0.85 * 1.2 * 0.9 * 1.05 * 0.9 * 1.1 * 0.9 * 1.4 * 1.2 * 1.5 * 1.3 * 1.2 * 1.5   # 13.93 (recurring costs x1.2, then x1.5, on 20 December 2026; was 7.738) (recurring costs x1.3 on 18 December 2026) (recurring costs x1.5 on 16 December 2026; recurring costs raised 40%, then 20%, on 13 December 2026; cut 10% on 12 December 2026; raised 10% on 11 December 2026; cut 10% on 7 December 2026, night; raised 5% later on 7 December 2026; cut 10% on 7 December 2026; raised 20% on 6 December 2026; was 2.3375x, 3x, before that 2x, then 2.75x)
 # Train operating cost = fuel (resources) plus the flat crew and upkeep rates per train-hour
 # (TRAIN_HOUR_FLAT_RATES, below). Every vehicle in service pays its fuel's price for
 # every hour it runs on its line's timetable (train-hours: the vehicles a period's schedule keeps
@@ -818,7 +833,7 @@ RESOURCE_BASE_PRICES = {
 # Per train-hour: was 2.0 per vehicle per year; charged per train-hour that would be thousands
 # of times more, so cut to fit the game's fares (0.0025: coal about $0.10 a train-hour in 1830),
 # then cut to a third (coal about $0.033), doubled (coal about $0.067), then cut 15% (coal about $0.057).
-RESOURCE_COST_MULTIPLIER = 0.0025 / 3 * 2 * 0.85 / 2 * 1.05 * 0.8 * 0.9 * 1.1 * 1.4 * 1.2 * 1.5 * 1.3 * 1.2 * 1.5 * 0.8   # (running costs x4/5 later on 20 December 2026) (recurring costs x1.2, then x1.5, on 20 December 2026) (recurring costs x1.3 on 18 December 2026) (recurring costs x1.5 on 16 December 2026) (recurring costs raised 40%, then 20%, later on 13 December 2026; operating costs raised 10% on 13 December 2026; recurring costs cut 10% on 12 December 2026; cut 20% on 7 December 2026, night; raised 5% on 7 December 2026; halved on 6 December 2026, rising faster: below)
+RESOURCE_COST_MULTIPLIER = RECURRING_COST_LEVEL * 0.0025 / 3 * 2 * 0.85 / 2 * 1.05 * 0.8 * 0.9 * 1.1 * 1.4 * 1.2 * 1.5 * 1.3 * 1.2 * 1.5 * 0.8   # (running costs x4/5 later on 20 December 2026) (recurring costs x1.2, then x1.5, on 20 December 2026) (recurring costs x1.3 on 18 December 2026) (recurring costs x1.5 on 16 December 2026) (recurring costs raised 40%, then 20%, later on 13 December 2026; operating costs raised 10% on 13 December 2026; recurring costs cut 10% on 12 December 2026; cut 20% on 7 December 2026, night; raised 5% on 7 December 2026; halved on 6 December 2026, rising faster: below)
 # Fuel, crew and upkeep prices rise with inflation up to this factor by the end of the timeline
 # (was 5.5, like the other running costs; raised so running trains keeps getting dearer as fares
 # rise: x2.7 by 1850, x7 by 1900, x20 by 2050).
@@ -863,9 +878,9 @@ def resource_prices_per_train_hour(year: int) -> dict:
 # then cut 15%, then raised 5% on 7 December 2026, then cut 20% that night; all cut 10% on
 # 12 December 2026 with the other recurring costs.)
 TRAIN_HOUR_FLAT_RATES = {
-    'Crew': 0.10 / 3 * 2 * 0.85 * 1.05 * 0.8 * 0.9 * 1.1 * 1.4 * 1.2 * 1.5 * 1.3 * 1.2 * 1.5 * 0.8,   # (running costs x4/5 later on 20 December 2026) (recurring costs x1.2, then x1.5, on 20 December 2026) (recurring costs x1.3 on 18 December 2026) (recurring costs x1.5 on 16 December 2026) (operating costs raised 10% on 13 December 2026, then all recurring costs 40% and 20%)
-    'Vehicle upkeep': 0.05 / 3 * 2 * 0.85 * 1.05 * 0.8 * 1.1 * 0.9 * 1.1 * 1.4 * 1.2 * 1.5 * 1.3 * 1.2 * 1.5 * 0.8,   # (running costs x4/5 later on 20 December 2026) (recurring costs x1.2, then x1.5, on 20 December 2026) (recurring costs x1.3 on 18 December 2026) (recurring costs x1.5 on 16 December 2026) (upkeep raised 10% on 11 December 2026; recurring costs 40% and 20% on 13 December 2026)
-    'Track upkeep': 0.05 / 3 * 2 * 0.85 * 1.05 * 0.8 * 1.1 * 0.9 * 1.1 * 1.4 * 1.2 * 1.5 * 1.3 * 1.2 * 1.5 * 0.8,   # (running costs x4/5 later on 20 December 2026) (recurring costs x1.2, then x1.5, on 20 December 2026) (recurring costs x1.3 on 18 December 2026) (recurring costs x1.5 on 16 December 2026)
+    'Crew': RECURRING_COST_LEVEL * 0.10 / 3 * 2 * 0.85 * 1.05 * 0.8 * 0.9 * 1.1 * 1.4 * 1.2 * 1.5 * 1.3 * 1.2 * 1.5 * 0.8,   # (running costs x4/5 later on 20 December 2026) (recurring costs x1.2, then x1.5, on 20 December 2026) (recurring costs x1.3 on 18 December 2026) (recurring costs x1.5 on 16 December 2026) (operating costs raised 10% on 13 December 2026, then all recurring costs 40% and 20%)
+    'Vehicle upkeep': RECURRING_COST_LEVEL * 0.05 / 3 * 2 * 0.85 * 1.05 * 0.8 * 1.1 * 0.9 * 1.1 * 1.4 * 1.2 * 1.5 * 1.3 * 1.2 * 1.5 * 0.8,   # (running costs x4/5 later on 20 December 2026) (recurring costs x1.2, then x1.5, on 20 December 2026) (recurring costs x1.3 on 18 December 2026) (recurring costs x1.5 on 16 December 2026) (upkeep raised 10% on 11 December 2026; recurring costs 40% and 20% on 13 December 2026)
+    'Track upkeep': RECURRING_COST_LEVEL * 0.05 / 3 * 2 * 0.85 * 1.05 * 0.8 * 1.1 * 0.9 * 1.1 * 1.4 * 1.2 * 1.5 * 1.3 * 1.2 * 1.5 * 0.8,   # (running costs x4/5 later on 20 December 2026) (recurring costs x1.2, then x1.5, on 20 December 2026) (recurring costs x1.3 on 18 December 2026) (recurring costs x1.5 on 16 December 2026)
 }
 
 
@@ -996,8 +1011,9 @@ FERRY_LENGTH_COST_PER_UNIT = 32.0 / 5
 # Schedule / traversal physics (hours added per station stop; terminal turnaround per round trip).
 STATION_DWELL_MINUTES_PER_STOP = 0.5
 TERMINAL_TURNAROUND_MINUTES = 4.0
-# Each busway carries up to this many buses/hour (rail lines have no track limit: trains pass).
+# Each busway carries up to this many buses/hour, a street BUS_STREET_CAPACITY_PER_HOUR (rail lines have no track limit: trains pass).
 TRACK_CAPACITY_TRAINS_PER_HOUR_BASE = 30.0
+BUS_STREET_CAPACITY_PER_HOUR = 15.0
 # Minimum schedule frequency step (0.25/hr = one train every 4 hours).
 SCHEDULE_FREQUENCY_STEP = 0.25
 
@@ -1123,28 +1139,59 @@ CAPACITY_PERIOD = 'peak'
 # Riders on longer lines accept higher fares: up to LONG_DISTANCE_FARE_MAX_MULTIPLIER times the
 # year's fare cap on a line of LONG_DISTANCE_FARE_FULL_MILES or more, rising evenly from 1x at
 # LONG_DISTANCE_FARE_START_MILES.
-LONG_DISTANCE_FARE_MAX_MULTIPLIER = 3.0
+LONG_DISTANCE_FARE_MAX_MULTIPLIER = 1.5   # (3x until 28 December 2026)
 LONG_DISTANCE_FARE_START_MILES = 3.0
 LONG_DISTANCE_FARE_FULL_MILES = 20.0
 
 
 def long_distance_fare_multiplier(route_miles: float) -> float:
-    """How many times the year's fare cap riders accept on a line this long (1x to 3x)."""
+    """How many times the year's fare cap riders accept on a line this long (1x to 1.5x)."""
     miles = float(route_miles or 0.0)
     span = max(1e-6, LONG_DISTANCE_FARE_FULL_MILES - LONG_DISTANCE_FARE_START_MILES)
     share = max(0.0, min(1.0, (miles - LONG_DISTANCE_FARE_START_MILES) / span))
     return 1.0 + (LONG_DISTANCE_FARE_MAX_MULTIPLIER - 1.0) * share
 
 
+# Riders pay more to travel faster: the average speed of the vehicle they ride (a bus: in the traffic of the
+# streets it runs on at that time of day, BUS_TRAFFIC_BY_PERIOD) multiplies the fare they accept, evenly from 1x at SPEED_FARE_START_MPH (a horse car or omnibus) to
+# SPEED_FARE_MAX_MULTIPLIER at SPEED_FARE_FULL_MPH or more (an electric express).
+SPEED_FARE_MAX_MULTIPLIER = 1.5
+SPEED_FARE_START_MPH = 10.0
+SPEED_FARE_FULL_MPH = 50.0
+
+
+def speed_fare_multiplier(mph) -> float:
+    """How many times the year's fare cap riders accept on a vehicle this fast (1x to 1.5x; 1x when
+    the speed is not known)."""
+    span = max(1e-6, SPEED_FARE_FULL_MPH - SPEED_FARE_START_MPH)
+    share = max(0.0, min(1.0, (float(mph or 0.0) - SPEED_FARE_START_MPH) / span))
+    return 1.0 + (SPEED_FARE_MAX_MULTIPLIER - 1.0) * share
+
+
 # Riders pay more for a better line: a line's quality (1 to LINE_QUALITY_FARE_MAX, from its
 # maintenance workers and rolling stock) multiplies the fare they accept by
-# 1 + QUALITY_FARE_BONUS_PER_POINT x (quality - 1): 1x at quality 1, 1.4x at quality 3.
-QUALITY_FARE_BONUS_PER_POINT = 0.2
+# 1 + QUALITY_FARE_BONUS_PER_POINT x (quality - 1): 1x at quality 1, 1.1x at quality 3.
+QUALITY_FARE_BONUS_PER_POINT = 0.05   # (0.2 until 28 December 2026)
 LINE_QUALITY_FARE_MAX = 3.0
 
 
+# Riders hold to the most they accept (Operations.get_line_max_acceptable_fare): above it they leave
+# the line, evenly until none ride at this share more. (They stayed, paying the limit, until 28 December 2026.)
+FARE_REFUSAL_OVER_LIMIT = 0.5
+
+
+def fare_acceptance(fare: float, limit: float) -> float:
+    """The share of a line's riders who put up with its fare: 1 up to ``limit`` (rounded up to a
+    whole cent, as fares are), 0 from FARE_REFUSAL_OVER_LIMIT more."""
+    import math
+    limit = math.ceil(float(limit) * 100.0 - 1e-6) / 100.0
+    if limit <= 0 or float(fare) <= limit + 1e-9:
+        return 1.0
+    return max(0.0, 1.0 - (float(fare) / limit - 1.0) / FARE_REFUSAL_OVER_LIMIT)
+
+
 def quality_fare_multiplier(quality: float) -> float:
-    """How many times the year's fare riders accept on a line of this quality (1x to 1.4x)."""
+    """How many times the year's fare riders accept on a line of this quality (1x to 1.1x)."""
     try:
         q = float(quality if quality is not None else 1.0)
     except (TypeError, ValueError):
@@ -1313,15 +1360,15 @@ OFF_STREET_MAINTENANCE_COST_BONUS_PER_FRACTION = 0.5  # (was 1.0: where a line r
 # inflation): bus stops are cheap, ferry terminals (piers) expensive.
 # A stop that serves only bus lines costs this share of a station to build.
 BUS_STOP_COST_FRACTION = 0.25
-BUS_STOP_MAINTENANCE_PER_YEAR = 10 * 0.85 * 1.2 * 0.9 * 1.1 * 0.9 * 1.1 * 1.4 * 1.2 * 1.5 * 1.3 * 1.5 * 1.2 * 1.5   # (recurring costs x1.2, then x1.5, on 20 December 2026) (station upkeep x1.5 on 20 December 2026) (recurring costs x1.3 on 18 December 2026) (recurring costs x1.5 on 16 December 2026) (then 20% more on 13 December 2026) (cut 15% from 10, raised 20%, cut 10%, raised 10%, cut 10% on 12 December 2026, raised 10% on 13 December 2026, then 40%)
-FERRY_TERMINAL_MAINTENANCE_PER_YEAR = 400 * 0.85 * 1.2 * 0.9 * 1.1 * 0.9 * 1.1 * 1.4 * 1.2 * 1.5 * 1.3 * 1.5 * 1.2 * 1.5   # (recurring costs x1.2, then x1.5, on 20 December 2026) (station upkeep x1.5 on 20 December 2026) (recurring costs x1.3 on 18 December 2026) (recurring costs x1.5 on 16 December 2026) (then 20% more on 13 December 2026) (cut 15% from 400, raised 20%, cut 10%, raised 10%, cut 10% on 12 December 2026, raised 10% on 13 December 2026, then 40%)
+BUS_STOP_MAINTENANCE_PER_YEAR = RECURRING_COST_LEVEL * 10 * 0.85 * 1.2 * 0.9 * 1.1 * 0.9 * 1.1 * 1.4 * 1.2 * 1.5 * 1.3 * 1.5 * 1.2 * 1.5   # (recurring costs x1.2, then x1.5, on 20 December 2026) (station upkeep x1.5 on 20 December 2026) (recurring costs x1.3 on 18 December 2026) (recurring costs x1.5 on 16 December 2026) (then 20% more on 13 December 2026) (cut 15% from 10, raised 20%, cut 10%, raised 10%, cut 10% on 12 December 2026, raised 10% on 13 December 2026, then 40%)
+FERRY_TERMINAL_MAINTENANCE_PER_YEAR = RECURRING_COST_LEVEL * 400 * 0.85 * 1.2 * 0.9 * 1.1 * 0.9 * 1.1 * 1.4 * 1.2 * 1.5 * 1.3 * 1.5 * 1.2 * 1.5   # (recurring costs x1.2, then x1.5, on 20 December 2026) (station upkeep x1.5 on 20 December 2026) (recurring costs x1.3 on 18 December 2026) (recurring costs x1.5 on 16 December 2026) (then 20% more on 13 December 2026) (cut 15% from 400, raised 20%, cut 10%, raised 10%, cut 10% on 12 December 2026, raised 10% on 13 December 2026, then 40%)
 # Yearly upkeep of each station of a railroad line (1830 money, rising with inflation like bus stops
 # and ferry terminals). Until 20 December 2026 railroad stations had no upkeep of their own.
-RAIL_STATION_MAINTENANCE_PER_YEAR = 200 * 1.2 * 1.5   # (recurring costs x1.2, then x1.5, on 20 December 2026)
+RAIL_STATION_MAINTENANCE_PER_YEAR = RECURRING_COST_LEVEL * 200 * 1.2 * 1.5   # (recurring costs x1.2, then x1.5, on 20 December 2026)
 # Heavier trains wear the track a little more: a railroad line's yearly upkeep also has this many
 # dollars (1830 money, rising with inflation) per ton of its trains' average weight, per grid unit
 # of its route. Weights are estimated in vehicle.estimated_weight_tons (added 20 December 2026).
-RAIL_TRACK_WEAR_PER_TON_PER_UNIT = 0.03 * 1.2 * 1.5   # (recurring costs x1.2, then x1.5, on 20 December 2026)
+RAIL_TRACK_WEAR_PER_TON_PER_UNIT = RECURRING_COST_LEVEL * 0.03 * 1.2 * 1.5   # (recurring costs x1.2, then x1.5, on 20 December 2026)
 
 # --- War (random world events; configurable in Game settings) ---
 # Per-year probabilities after advancing the calendar (each End Year).
@@ -1717,11 +1764,31 @@ AI_LINE_EXPECTED_SERVICE_HOURS = 4500
 # build, and fares and travel grow.
 AI_PROFIT_LOOKAHEAD_YEARS = 4
 # (a new company, AI_EARLY_EXPANSION_YEARS, builds for the riders and fares of later years)
-AI_EARLY_PROFIT_LOOKAHEAD_YEARS = 10
+AI_EARLY_PROFIT_LOOKAHEAD_YEARS = 5
 # They judge it with one vehicle; a company that made money last year and can pay for the vehicles
 # also with these many (their engineers, running, upkeep and price counted), as frequent service
 # brings many more riders.
 AI_PLANNED_FLEETS = (3, 6)
+# A company in its first years, or whose lines all lose money, judges a railway with these many trains
+# too (a bus line with AI_PLANNED_FLEETS): with a single one so few wait for it that none would ever seem
+# to pay. It also counts on the places near stations growing several times as fast as the rest
+# (growth_bonus.STATION_GROWTH_RATIO): up to AI_RIDER_GROWTH_MOST more riders in time, 63% of that after
+# AI_RIDER_GROWTH_YEARS years. (Measured in games on the large metro map, 28 December 2026: the people
+# near new lines x1.5 after 2 years, x1.8 after 5, x2.2 after 10, and fares 2-5 times those of the same people.)
+AI_OPENING_FLEETS = (2, 3, 4)
+AI_OPENING_FLEET_YEARS_HELD = 2   # (it keeps the money to run them this long besides)
+AI_RIDER_GROWTH_MOST = 1.8
+AI_RIDER_GROWTH_YEARS = 4.0
+# Its weak lines (too few vehicles to be worth waiting for) are looked at again every so many years, by
+# what they should earn AI_EARLY_NEAR_YEARS years on with a proper fleet.
+AI_WEAK_LINE_CHECK_YEARS = 2
+# A first line may lose, over its first AI_OPENER_LOSS_YEARS years, this share of the money left after building it.
+AI_OPENER_LOSS_YEARS = 5
+AI_OPENER_LOSS_MAX_MONEY_SHARE = 0.6
+# A line whose fares do not pay even this share of its costs after its rescue years is closed though it
+# is the company's last, while the money left (1830 dollars, inflated) is enough to start again.
+AI_HOPELESS_LINE_SHARE = 0.25
+AI_HOPELESS_LINE_MIN_CASH = 25000
 # An AI company looks every AI_EXPRESS_CHECK_YEARS years at whether an express version (a duplicate
 # line stopping at about every AI_EXPRESS_STOP_EVERYth station) of a paying line with at least
 # AI_EXPRESS_MIN_STATIONS stations would pay: the fares it adds, less those its other lines lose to it,
@@ -1741,6 +1808,19 @@ AI_MAINTENANCE_CASH_RESERVE = 5000
 # New engineers for hire a year (between these, before the worker replenishment setting) at the
 # starting population; the number grows with the population (Game.population_growth_since_start).
 ENGINEERS_NEW_PER_YEAR = (4, 10)
+# Construction workers: for hire per company at the start, and new ones a year (as for engineers:
+# more as the population grows). Every company needs them to build anything at all, so each year
+# starts with at least CONSTRUCTION_WORKERS_LEFT_PER_COMPANY for hire per company still playing, and
+# an AI company leaves that many for every other company that has not hired as many yet (the AIs
+# play their first turn before a person can hire, and used to take them all).
+CONSTRUCTION_WORKERS_START_PER_COMPANY = 10
+CONSTRUCTION_WORKERS_NEW_PER_YEAR = (1, 3)
+CONSTRUCTION_WORKERS_LEFT_PER_COMPANY = 4
+# Maintenance workers likewise (at the start: MARKETPLACE_MAINTENANCE_WORKERS_PER_PLAYER): each year
+# starts with enough for hire to bring every company still playing up to
+# MAINTENANCE_WORKERS_LEFT_PER_COMPANY, and AI companies leave those for the others.
+MAINTENANCE_WORKERS_NEW_PER_YEAR = (4, 10)
+MAINTENANCE_WORKERS_LEFT_PER_COMPANY = 10
 # An AI company hires enough construction workers to finish the lines it builds in about this many
 # years, at most so many at a time.
 AI_LINE_BUILD_YEARS = 1.0
@@ -1770,6 +1850,20 @@ AI_COMMUTER_OPEN_COUNTRY_BONUS = 1.0
 AI_COMMUTER_OPEN_POPULATION = 800
 AI_COMMUTER_GROUND_COST_SHARE = 0.5
 AI_COMMUTER_OUTER_TOWN_FRACTION = 0.20   # outer ends: from the most populous fifth of the places
+# A company that builds commuter rail, runs a line and has AI_TRUNK_MIN_MONEY (1830 money, inflated)
+# builds one long line joining the map's major population centres: the places with the most people
+# within AI_TRUNK_CENTER_RADIUS_MILES, at least AI_TRUNK_CENTER_SHARE of the largest one's. It must earn its price back
+# within AI_TRUNK_PAYBACK_YEARS. After a year when none could be built it waits AI_TRUNK_RETRY_YEARS.
+AI_TRUNK_MIN_MONEY = 50000
+AI_TRUNK_MIN_MILES = 15.0
+AI_TRUNK_MAX_MILES = 60.0
+AI_TRUNK_CENTERS = 12
+AI_TRUNK_CENTER_RADIUS_MILES = 2.5
+AI_TRUNK_CENTER_SPACING_MILES = 5.0
+AI_TRUNK_CENTER_SHARE = 0.02
+AI_TRUNK_MAX_DETOUR = 1.2          # centres on the way are joined too while the line stays this direct
+AI_TRUNK_PAYBACK_YEARS = 40
+AI_TRUNK_RETRY_YEARS = 3
 
 
 # Lobbying an unaffiliated seat (a bankrupt company's, until the next election) takes this share of
@@ -1788,10 +1882,19 @@ LOBBY_MAX_CHANCE = 0.95
 
 
 # Riders between two places split between their options (walking or driving, and each line
-# route): an option's weight is (1 - gap / this)^2, gap = how much worse its score (time and
-# fare) is than the best option's, as a share of the best's. 0.5: routes up to 50% worse still
-# draw some riders (one 10% worse gets about 39% of them). 0: all riders take the best route.
-RIDERSHIP_ROUTE_SPLIT_RANGE = 0.5
+# route): an option's weight is (1 - gap / this)^2, gap = how much worse its score (time, distance
+# and fare) is than the best option's, as a share of the best's. 0.4: routes up to 40% worse still
+# draw some riders (one 10% worse gets about 36% of them). 0: all riders take the best route.
+RIDERSHIP_ROUTE_SPLIT_RANGE = 0.4   # (0.5 until 28 December 2026: slower routes kept more riders)
+
+# What riders weigh when they choose: an hour of the trip counts RIDERSHIP_TIME_WEIGHT, a dollar
+# RIDERSHIP_COST_WEIGHT / RIDERSHIP_COST_PER_HOUR_VALUE (an hour is worth about $17), and every
+# mile travelled, by whatever means, RIDERSHIP_DISTANCE_MINUTES_PER_MILE more minutes, so roundabout
+# routes and long walks to a station lose riders even where they are fast.
+RIDERSHIP_TIME_WEIGHT = 1.0   # (0.7 until 28 December 2026)
+RIDERSHIP_COST_WEIGHT = 0.3
+RIDERSHIP_COST_PER_HOUR_VALUE = 5.0
+RIDERSHIP_DISTANCE_MINUTES_PER_MILE = 1.0   # (distance did not count of itself until then)
 
 # Waiting for a train feels longer than riding one: when riders choose between their options, each
 # minute spent waiting for a line (and for the second line of a transfer) counts this many minutes
@@ -1850,13 +1953,13 @@ TRIP_MAKING_SHARE_BY_YEAR = {
 # (RIDERSHIP_ROUTE_SPLIT_RANGE). It goes door to door, much faster than walking, and is far more
 # comfortable: its time counts 1 / TAXI_COMFORT as much as walking or riding a line. Its riders
 # pay no company. In 1830 its fare is very high (TAXI_BASE_FARE plus TAXI_FARE_PER_MILE; fixed,
-# like the cost of driving, since the value of riders' time is fixed too), so it scores about 40%
-# worse than walking and only a few percent of trips take it. From 1840 it gets better and really
+# like the cost of driving, since the value of riders' time is fixed too), so it scores about a
+# third worse than walking and only a few percent of trips take it. From 1840 it gets better and really
 # competes: cheaper (TAXI_FARE_FACTOR_BY_YEAR, times the fare) and faster (TAXI_SPEED_MPH_BY_YEAR),
 # in a straight line between the listed years and flat after the last.
 TAXI_COMFORT = 2.0
-TAXI_BASE_FARE = 1.00
-TAXI_FARE_PER_MILE = 4.65
+TAXI_BASE_FARE = 1.35      # ($1 and $4.65 a mile until 28 December 2026: raised with the value of riders' time)
+TAXI_FARE_PER_MILE = 6.30
 TAXI_FARE_FACTOR_BY_YEAR = {1830: 1.0, 1840: 1.0, 1870: 0.6}
 # There are not enough taxis for everyone: at most this share of all trips can go by taxi (the
 # cabs on the streets that year). When more people want one, those who cannot get one choose
@@ -1865,30 +1968,48 @@ TAXI_MAX_TRIP_SHARE_BY_YEAR = {1830: 0.02, 1870: 0.05, 1910: 0.08, 1950: 0.10}
 TAXI_SPEED_MPH_BY_YEAR = {1830: 7.0, 1840: 7.0, 1870: 9.0, 1910: 18.0}
 
 
-# Cars (from CAR_FROM_YEAR): every trip can also drive, an option beside walking, the taxi and the
-# lines in the quadratic split. Driving costs CAR_COST_PER_TRIP (owning the car and parking it,
-# spread over its trips) plus CAR_COST_PER_MILE (fuel and wear), both fixed in money like the taxi
-# fare and falling every decade (cars get more affordable), at CAR_SPEED_MPH (faster as cars and
-# roads improve; in a straight line between the listed years, flat after the last). Cars slow each
+# Cars (from CAR_FROM_YEAR): people who have one (CAR_OWNERS_SHARE_BY_YEAR of all travelers) can also
+# drive. It works like walking, by its time and miles, at CAR_SPEED_MPH (faster as cars and roads
+# improve), and costs only its gas (CAR_GAS_PER_MILE_BY_YEAR, dollars); both tables in a straight line
+# between the listed years, flat after the last. (Until 29 December 2026 everybody could drive, for a high
+# price a trip that stood for owning the car.) Everyone else chooses as if there were no cars. Cars slow each
 # other down: where many people drive, driving is slower. Each place's car trips a day per square
 # mile (from the share of its trips that drove, kept with CAR_CONGESTION_MEMORY of the year before)
 # divide car speed there by 1 + (trips / CAR_CONGESTION_TRIPS_PER_SQ_MILE)^2, at most
 # CAR_MAX_SLOWDOWN; a trip drives at the average slowdown of its two ends.
 CAR_FROM_YEAR = 1900
-CAR_COST_PER_TRIP_BY_YEAR = {1900: 10.0, 1925: 3.0, 1950: 1.5, 1980: 1.0, 2050: 0.8}
-CAR_COST_PER_MILE_BY_YEAR = {1900: 1.0, 1925: 0.3, 1950: 0.15, 2050: 0.1}
+# (cars a person in the United States: 8,000 cars in 1900, about 300,000 in 1909, 8 million in 1920)
+CAR_OWNERS_SHARE_BY_YEAR = {1900: 0.0001, 1905: 0.001, 1910: 0.005, 1915: 0.025, 1920: 0.08, 1930: 0.19, 1940: 0.21,
+                            1950: 0.27, 1960: 0.34, 1970: 0.43, 1980: 0.52, 2000: 0.60}
+CAR_GAS_PER_MILE_BY_YEAR = {1900: 0.012, 1950: 0.018, 1970: 0.027, 1980: 0.08, 2000: 0.08, 2050: 0.15}
 CAR_SPEED_MPH_BY_YEAR = {1900: 12.0, 1920: 22.0, 1950: 30.0, 1970: 35.0}
-CAR_CONGESTION_TRIPS_PER_SQ_MILE = 50000.0
-CAR_MAX_SLOWDOWN = 6.0
+CAR_CONGESTION_TRIPS_PER_SQ_MILE = 100000.0   # (50,000, at most 6 times, until 29 December 2026)
+CAR_MAX_SLOWDOWN = 4.0
 CAR_CONGESTION_MEMORY = 0.5
 
 
-def car_cost_per_trip(year: int) -> float:
-    return _by_year(CAR_COST_PER_TRIP_BY_YEAR, year)
+# Taxis are held up as much as cars. Buses (without a busway) meet the traffic of the streets along their
+# line: this share of the day's cars in each timetable period.
+BUS_TRAFFIC_BY_PERIOD = {'peak': 1.0, 'off_peak': 0.5, 'night': 0.1}
+# Separated busways (a bus line upgrade): lanes of their own, so no traffic, and up to
+# TRACK_CAPACITY_TRAINS_PER_HOUR_BASE buses an hour. They can be built once there are cars.
+BUSWAY_YEAR = CAR_FROM_YEAR
 
 
-def car_cost_per_mile(year: int) -> float:
-    return _by_year(CAR_COST_PER_MILE_BY_YEAR, year)
+def average_by_trips(by_period: dict, year: int = None) -> float:
+    """The average of a figure per timetable period, each period counting by its trips."""
+    trips = annual_trips_by_period(1.0, year)
+    return sum(trips[p] * float(by_period[p]) for p in trips) / max(1e-12, sum(trips.values()))
+
+
+def car_owner_share(year: int) -> float:
+    """The share of travelers who have a car to drive in ``year`` (0 before CAR_FROM_YEAR)."""
+    return _by_year(CAR_OWNERS_SHARE_BY_YEAR, year) if int(year) >= CAR_FROM_YEAR else 0.0
+
+
+def car_gas_per_mile(year: int) -> float:
+    """What a mile's gas costs in ``year`` (dollars)."""
+    return _by_year(CAR_GAS_PER_MILE_BY_YEAR, year)
 
 
 def car_speed_mph(year: int) -> float:

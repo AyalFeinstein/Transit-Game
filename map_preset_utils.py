@@ -801,19 +801,24 @@ def remove_population_in_regions(
     return {pt: p for pt, p in population.items() if pt not in drop}, len(drop)
 
 
+# In a map's population_fill_regions: land inside none of the boundaries named before it.
+ANYWHERE = 'anywhere'
+
+
 def fill_population_in_regions(
     population: dict, width: int, height: int, cell_to_latlon, regions: dict, cache_key: str = None,
-    mask=None,
+    mask=None, uninhabited=(),
 ) -> tuple[dict, int]:
     """Give every empty land cell inside the named boundaries a population.
 
-    ``regions`` maps a boundary name (``mask.in_region``) to ``fn(lat, lon) -> int``; the
-    first matching boundary decides. Water cells are never filled. Cached per map like the
-    water cleanup, since the boundary tests are slow.
+    ``regions`` maps a boundary name (``mask.in_region``, or ANYWHERE: all land) to
+    ``fn(lat, lon) -> int``; the first matching boundary decides. Water cells are never filled. Cached per map like the
+    water cleanup, since the boundary tests are slow; worked out again when the map data or its
+    ``uninhabited`` areas (the preset's UNINHABITED_AREAS) change.
     """
     if not regions or mask is None or not mask.has_data():
         return population, 0
-    stamp = mask.data_stamp()
+    stamp = mask.data_stamp() + repr([area.get('polygon') for area in uninhabited or ()])
     names = tuple(regions)
     key = f"{cache_key}_fill_{'_'.join(names)}" if cache_key else None
     empty = sorted(
@@ -835,7 +840,7 @@ def fill_population_in_regions(
             if mask.is_water_latlon(lat, lon):
                 continue
             for name in names:
-                if mask.in_region(name, lat, lon):
+                if name == ANYWHERE or mask.in_region(name, lat, lon):
                     try:
                         pop = int(regions[name](lat, lon) or 0)
                     except Exception:
@@ -850,6 +855,54 @@ def fill_population_in_regions(
     result = dict(population)
     result.update(filled)
     return result, len(filled)
+
+
+SHORE_CELL_LAND_SHARE = 0.5   # a cell whose centre is water has people when this much of it is land
+
+
+def fill_missing_land_cells(population: dict, width: int, height: int, cell_to_latlon, mask, excluded=(),
+                            uninhabited=(), skip=(), cache_key: str = None) -> tuple[dict, dict]:
+    """Give every land cell still without people 1 person. Not in the ``excluded`` boundaries, on
+    ``uninhabited`` land (UNINHABITED_AREAS), or the cells to ``skip``. A shore cell counts as land when
+    at least SHORE_CELL_LAND_SHARE of it is, though its centre is water.
+    Returns (population, {shore cell: (x, y) of its land nearest the centre})."""
+    if mask is None or not mask.has_data():
+        return population, {}
+    from special_locations import is_uninhabited
+    areas = [area for area in uninhabited or () if len(area.get('polygon') or ()) >= 3]
+    stamp = mask.data_stamp() + repr([SHORE_CELL_LAND_SHARE, tuple(excluded), [a['polygon'] for a in areas]])
+    empty = sorted((x, y) for x in range(int(width) + 1) for y in range(int(height) + 1) if not population.get((x, y)))
+    key = f"{cache_key}_missing" if cache_key else None
+    found = _cached_water_cells(key, empty, stamp) if key else None   # [[x, y, land x, land y], ...]
+    if found is None:
+        found = []
+        wet = {cell for cell in empty if mask.is_water_latlon(*cell_to_latlon(*cell))}
+        steps = [(i - 2) / 5.0 for i in range(5)]
+        offsets = sorted(((dx, dy) for dx in steps for dy in steps), key=lambda d: d[0] ** 2 + d[1] ** 2)
+        for x, y in empty:
+            spot = (x, y)
+            if (x, y) in wet:
+                around = [(x + dx, y + dy) for dx in (-1, 0, 1) for dy in (-1, 0, 1)]
+                if all(c in wet or not (0 <= c[0] <= width and 0 <= c[1] <= height) for c in around):
+                    continue   # (open water)
+                land = [(x + dx, y + dy) for dx, dy in offsets
+                        if not mask.is_water_latlon(*cell_to_latlon(x + dx, y + dy))]
+                if len(land) < SHORE_CELL_LAND_SHARE * len(offsets):
+                    continue
+                spot = land[0]
+            lat, lon = cell_to_latlon(*spot)
+            if is_uninhabited(areas, lat, lon) or any(mask.in_region(name, lat, lon) for name in excluded):
+                continue
+            found.append([x, y, spot[0], spot[1]])
+        if key:
+            _store_water_cells(key, empty, found, stamp)
+    skip = set(skip or ())
+    found = [f for f in found if (int(f[0]), int(f[1])) not in skip]
+    if not found:
+        return population, {}
+    result = dict(population)
+    result.update({(int(x), int(y)): 1 for x, y, _lx, _ly in found})
+    return result, {(int(x), int(y)): (float(lx), float(ly)) for x, y, lx, ly in found if (x, y) != (lx, ly)}
 
 
 def ai_river_crossing_candidates(preset_name: str, game_map, max_points: int = 12, places: int = 60,

@@ -28,13 +28,20 @@ def get_inflation_factor(
     min_factor: float = 1.0,
     max_factor: float = 10.0,
 ) -> float:
-    """Single place for inflation: min_factor at start_year, scales linearly to max_factor by end_year.
+    """Single place for inflation: min_factor at start_year, compounding (the same percentage every
+    year) to max_factor by end_year: about 1.05% a year for 10x in 220 years. (A straight line until 28 December 2026.)
     Clamped to [min_factor, max_factor]. Uses _inflation_rate_multiplier when set by game."""
     if end_year <= start_year:
         return min_factor
     effective_max = max_factor * _inflation_rate_multiplier
-    factor = min_factor + (year - start_year) * (effective_max - min_factor) / (end_year - start_year)
-    return max(min_factor, min(effective_max, factor))
+    if effective_max <= min_factor:
+        return min_factor
+    return _compounded(min_factor, effective_max, (year - start_year) / (end_year - start_year))
+
+
+def _compounded(first: float, last: float, share: float) -> float:
+    """From ``first`` (share 0) to ``last`` (share 1), growing by the same percentage all the way."""
+    return first * (last / first) ** max(0.0, min(1.0, float(share)))
 
 
 def inflate_economic_value(
@@ -53,8 +60,9 @@ def inflate_economic_value(
 
 
 # The base fare riders accept at the start of the timeline (1830), and the ceiling it rises to
-# evenly by the end. A line's own limit is this times its distance and quality multipliers
-# (game_presets.long_distance_fare_multiplier, game_presets.quality_fare_multiplier).
+# by the end, by the same percentage every year (about 2.2%): 2.4 cents in 1840, 3.9 in 1860, 9 in 1900, 28
+# in 1950, 90 in 2000. (In a straight line until 28 December 2026: 14 cents in 1840, 36 in 1860.) A line's own limit is this times its distance, speed and quality multipliers
+# (game_presets.long_distance_fare_multiplier, game_presets.speed_fare_multiplier, game_presets.quality_fare_multiplier).
 FARE_AT_START = 0.02   # (3 cents, rising to $3.50, until 24 December 2026)
 FARE_CAP_AT_END = 2.50
 
@@ -70,7 +78,7 @@ def get_nominal_fare_cap(
 ) -> tuple[float, float]:
     """Nominal min/max acceptable base fare (FARE_AT_START, 2 cents, floor; ceiling rises from it
     to FARE_CAP_AT_END ($2.50) by end_year). A line's own limit multiplies the ceiling by its
-    distance and quality multipliers (Operations.get_line_max_acceptable_fare).
+    distance, speed and quality multipliers (Operations.get_line_max_acceptable_fare).
 
     Fares are not inflation-scaled — only player/AI fare changes move the charged amount.
     ``inflation_max_factor`` is accepted for API compatibility and ignored.
@@ -78,10 +86,8 @@ def get_nominal_fare_cap(
     _ = inflation_max_factor
     if end_year <= start_year:
         return min_real_fare, max_real_fare
-    span = float(end_year - start_year)
-    max_fare = min_real_fare + (float(year) - float(start_year)) * (max_real_fare - min_real_fare) / span
-    max_fare = max(min_real_fare, min(max_real_fare, max_fare))
-    return min_real_fare, max_fare
+    return min_real_fare, _compounded(min_real_fare, max_real_fare,
+                                      (float(year) - float(start_year)) / float(end_year - start_year))
 
 
 FARE_QUARTER_DOLLARS = 0.01  # fares move in 1-cent steps (the name predates the change from 25 cents)
@@ -96,6 +102,8 @@ def round_fare_to_quarter(dollars: float) -> float:
 def format_fare_display(dollars: float) -> str:
     """Format a fare for UI labels ($0.05, $1.25, etc.)."""
     fare = round_fare_to_quarter(dollars)
+    if 0 < dollars < 0.10 and abs(dollars - fare) > 0.0005:   # (what riders accept, between two cents)
+        return f"{dollars * 100:.1f}¢"
     if abs(fare - round(fare)) < 1e-9:
         return f"${fmt_money(int(fare))}"
     return f"${fare:,.2f}"

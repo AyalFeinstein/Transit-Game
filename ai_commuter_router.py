@@ -26,6 +26,7 @@ import math
 
 import numpy as np
 
+import ai_clock
 from ai_street_router import (
     MAX_CONNECTOR_M,
     MAX_ROUTE_SPAN_GRID,
@@ -718,6 +719,52 @@ def find_ai_commuter_route(
             return curved
         return out
     return []
+
+
+SHORE_SAMPLE_M = 15.0      # spacing of the water samples that find the shores along a section
+SHORE_MIN_SECTION_M = 80.0  # shorter sections are not split
+
+
+def split_at_shores(game_map, route: list, current_year: int) -> list:
+    """The route with a point on the land at each shore its sections cross, so that only what is
+    under water has to be a tunnel, not the whole straight section."""
+    pts = [(float(p[0]), float(p[1])) for p in route]
+    mx, my = grid_metric_scale(game_map)
+    terrain = _Terrain(game_map)
+    out = pts[:1]
+    for (x1, y1), (x2, y2) in zip(pts, pts[1:]):
+        length = math.hypot((x2 - x1) * mx, (y2 - y1) * my)
+        stops = []
+        if length >= SHORE_MIN_SECTION_M:
+            n = int(math.ceil(length / SHORE_SAMPLE_M))
+            wet = [bool(terrain.in_water(x1 + (x2 - x1) * k / n, y1 + (y2 - y1) * k / n)) for k in range(n + 1)]
+            k = 0
+            while k <= n:
+                if not wet[k]:
+                    k += 1
+                    continue
+                end = k
+                # (islets and piers narrower than a few samples do not end the tunnel)
+                while end < n and any(wet[end + 1:end + 5]):
+                    end += 1
+                stops += [j for j in (k - 2, end + 2) if 2 <= j <= n - 2]
+                k = end + 1
+        parts = [(x1 + (x2 - x1) * k / n, y1 + (y2 - y1) * k / n) for k in sorted(set(stops))]
+        if parts and commuter_route_violations(game_map, [(x1, y1), *parts, (x2, y2)], current_year):
+            parts = []      # (judged piece by piece it would break the rules)
+        out += parts + [(x2, y2)]
+    return out
+
+
+def join_commuter_routes(game_map, legs: list, current_year: int) -> list:
+    """One commuter rail route through all the ``legs`` (each ends where the next begins), or []
+    when they cannot be joined within the rules."""
+    mx, my = grid_metric_scale(game_map)
+    out = _finished_route([p for leg in legs for p in leg], game_map, mx, my)
+    if (len(out) < 2 or commuter_route_violations(game_map, out, current_year)
+            or _tight_train_corner(out, game_map) is not None or _doubles_back(game_map, out)):
+        return []
+    return out
 
 
 def _with_curves(pts: list, roads) -> list:
