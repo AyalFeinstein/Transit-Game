@@ -1,12 +1,12 @@
 """Build the dated streets of the New York City (nyc_historic) and New York Metropolitan Zone
-(ny_metro_historic) maps. For each map (MAPS):
+(ny_metro_wide, and the smaller ny_metro_large and ny_metro_historic of older saves) maps. For each map (MAPS):
 
     static/<map>_streets.js     what the map draws (land, water, parks, streets)
     <map>_roads.npz             the same streets for the game's rules (AI routes, bus lines...;
                                 see dated_roads.py)
 
     pip install shapely          (needed only here, not by the game)
-    python generate_nyc_historic_streets.py [nyc_historic | ny_metro_historic]
+    python generate_nyc_historic_streets.py [nyc_historic | ny_metro_wide | ny_metro_large | ny_metro_historic]
 
 Both files come from the same pieces with the same years, so a street that is not drawn does not
 exist for the rules either. Geometry comes from OpenStreetMap (Overpass API; answers are kept in
@@ -93,6 +93,28 @@ for _i, (_s, _n) in enumerate(zip(_SIDE_LATS, _SIDE_LATS[1:])):
     for _j, (_w, _e) in enumerate(zip(_SIDE_LONS, _SIDE_LONS[1:])):
         QUERIES[f'metro_side_streets_{_i}{_j}'] = (
             f'way["highway"~"^(unclassified|residential|living_street)$"]({_s},{_w},{_n},{_e});out tags geom;')
+# The strip past Montauk that only the large map has.
+_EAST = '(40.4,-71.9,41.86,-71.74)'
+QUERIES['metro_roads_east'] = (
+    'way["highway"~"^(motorway|trunk|primary|secondary|tertiary|motorway_link|trunk_link|primary_link'
+    f'|secondary_link|tertiary_link|pedestrian|busway)$"]{_EAST};out tags geom;')
+QUERIES['metro_side_streets_east'] = f'way["highway"~"^(unclassified|residential|living_street)$"]{_EAST};out tags geom;'
+QUERIES['metro_parks_east'] = (
+    f'(way{_NAMED_PARK}{_EAST};relation{_NAMED_PARK}{_EAST};way["landuse"="cemetery"]["name"]{_EAST};'
+    f'relation["landuse"="cemetery"]["name"]{_EAST};'
+    f'relation["boundary"~"^(national_park|protected_area)$"]["name"]{_EAST};);out geom;')
+# The strips around it that only the wide map has.
+_WIDE = {'west': '(40.285,-74.70,41.91,-74.53)', 'south': '(40.285,-74.53,40.40,-71.72)',
+         'north': '(41.86,-74.53,41.91,-71.72)', 'far_east': '(40.40,-71.74,41.86,-71.72)'}
+for _side, _tile in _WIDE.items():
+    QUERIES[f'wide_roads_{_side}'] = (
+        'way["highway"~"^(motorway|trunk|primary|secondary|tertiary|motorway_link|trunk_link|primary_link'
+        f'|secondary_link|tertiary_link|pedestrian|busway)$"]{_tile};out tags geom;')
+    QUERIES[f'wide_side_streets_{_side}'] = f'way["highway"~"^(unclassified|residential|living_street)$"]{_tile};out tags geom;'
+    QUERIES[f'wide_parks_{_side}'] = (
+        f'(way{_NAMED_PARK}{_tile};relation{_NAMED_PARK}{_tile};way["landuse"="cemetery"]["name"]{_tile};'
+        f'relation["landuse"="cemetery"]["name"]{_tile};'
+        f'relation["boundary"~"^(national_park|protected_area)$"]["name"]{_tile};);out geom;')
 QUERIES['metro_airports'] = '(' + ''.join(
     f'{kind}["aeroway"~"^(aerodrome|runway|terminal)$"](around:3000,{at});'
     for at in ('41.0670,-73.7076', '40.7952,-73.1002', '41.2638,-72.8868') for kind in ('way', 'relation')) + ');out geom;'
@@ -107,12 +129,24 @@ MAPS = {
     },
     'ny_metro_historic': {
         'area': (-74.53, 40.40, -71.90, 41.86),
-        'roads': _CITY_ROADS + [k for k in QUERIES if k.startswith(('metro_roads', 'metro_side_streets'))],
+        'roads': _CITY_ROADS + [k for k in QUERIES if k.startswith(('metro_roads', 'metro_side_streets')) and not k.endswith('_east')],
         'side_streets': True,
-        'parks': ['historic_park_areas'] + [k for k in QUERIES if k.startswith('metro_parks')],
+        'parks': ['historic_park_areas'] + [k for k in QUERIES if k.startswith('metro_parks') and not k.endswith('_east')],
         'places': ['historic_places', 'metro_airports'],
         'special_locations_from': 'map_presets_ny_metro', 'river_areas': True,
     },
+}
+MAPS['ny_metro_large'] = {
+    **MAPS['ny_metro_historic'],
+    'area': (-74.53, 40.40, -71.78, 41.86),
+    'roads': MAPS['ny_metro_historic']['roads'] + ['metro_roads_east', 'metro_side_streets_east'],
+    'parks': MAPS['ny_metro_historic']['parks'] + ['metro_parks_east'],
+}
+MAPS['ny_metro_wide'] = {
+    **MAPS['ny_metro_large'],
+    'area': (-74.69, 40.295, -71.73, 41.90),
+    'roads': MAPS['ny_metro_large']['roads'] + [k for k in QUERIES if k.startswith(('wide_roads', 'wide_side_streets'))],
+    'parks': MAPS['ny_metro_large']['parks'] + [k for k in QUERIES if k.startswith('wide_parks')],
 }
 MAP_NAME = sys.argv[1] if len(sys.argv) > 1 else 'nyc_historic'
 if MAP_NAME not in MAPS:
@@ -1459,20 +1493,20 @@ def write_drawn(streets: list, land: list, lakes: list, parks: list, places: tup
         f.write('window.HISTORIC_STREETS = JSON.parse(' + json.dumps(text) + ');\n')
 
 
-def write_rules(streets: list) -> int:
+def write_rules(streets: list, open_land: list) -> int:
     """The street network for the game's rules, one entry per line."""
     roads, used = {}, collections.Counter()
-    for name, _rank, year, line in streets:
+    for name, rank, year, line in streets:
         street = name.replace(' ', '_').replace('~', '-')
         used[street] += 1
         line = line.segmentize(MAX_SEGMENT)
         route = [[round(y, 6), round(x, 6)] for x, y in line.coords]
         west, south, east, north = line.bounds
         roads[f'{street}~{used[street]}'] = {
-            'street': street, 'year': year, 'removed_year': None, 'route': route,
+            'street': street, 'year': year, 'rank': rank, 'removed_year': None, 'route': route,
             'bounds': {'min_lat': south, 'max_lat': north, 'min_lon': west, 'max_lon': east},
         }
-    save_dated_roads(RULES_FILE, roads)
+    save_dated_roads(RULES_FILE, roads, [[(lat, lon) for lon, lat in p.exterior.coords] for p in open_land])
     return len(roads)
 
 
@@ -1491,8 +1525,9 @@ def main() -> None:
     pieces = cut_to_map(load_pieces(boroughs))
     date_pieces(pieces, manhattan)
     streets = build_streets(pieces)
-    write_drawn(streets, land, lakes, load_parks(land), load_places())
-    count = write_rules(streets)
+    parks, places = load_parks(land), load_places()
+    write_drawn(streets, land, lakes, parks, places)
+    count = write_rules(streets, [p[3] for p in parks] + [g[3] for g in places[0]])
     print(f'{count} street lines; {os.path.getsize(DRAWN_FILE) / 1e6:.1f} MB drawn, '
           f'{os.path.getsize(RULES_FILE) / 1e6:.1f} MB for the rules')
     for year in (1830, 1850, 1870, 1890, 1910, 1930, 1950, 1970, 2026):

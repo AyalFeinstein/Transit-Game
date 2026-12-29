@@ -545,9 +545,9 @@ _MAX_GRAPH_NODES = 700_000   # past this the graph is dropped and rebuilt on dem
 def _road_year_bucket(ru, year: int, sig=None) -> int:
     """Index of the road-data era for a year: the graph only changes when a road opens/closes."""
     name = (getattr(ru, '__name__', ''), sig)   # (maps can share the module but not the streets)
-    thresholds = _YEAR_THRESHOLDS.get(name)
-    if thresholds is None and getattr(ru, '_ACTIVE_DATED_ROADS', None) is not None:
-        thresholds = _YEAR_THRESHOLDS[name] = list(ru._ACTIVE_DATED_ROADS.change_years)
+    dated = getattr(ru, '_ACTIVE_DATED_ROADS', None)
+    # (dated streets: not kept, as a game can change when its streets open)
+    thresholds = _YEAR_THRESHOLDS.get(name) if dated is None else dated.change_years
     if thresholds is None:
         marks = set()
         for road in (ru.get_all_roads() or {}).values():

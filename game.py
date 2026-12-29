@@ -211,6 +211,10 @@ class Game:
         self.timeline.advance()
         current_year = self.get_year()
         
+        # Streets first: people settle along those built this year.
+        from street_growth import update_streets
+        update_streets(self.map, current_year)
+
         # Get event effects for population reduction
         event_effects = self.event_system.get_combined_effects(current_year)
         population_reduction = event_effects.get('population_reduction', 0.0)
@@ -431,8 +435,9 @@ class Game:
         tiered. Government composition affects the property tax multiplier.
         player_profit: the year's line profit; the income tax rate of it (nothing on a loss)."""
         from inflation_utils import get_inflation_factor
-        BASE_PROPERTY_TAX_PER_LINE = 100
-        BASE_PROPERTY_TAX_PER_TRAINSET = 20
+        from game_presets import RECURRING_COST_LEVEL
+        BASE_PROPERTY_TAX_PER_LINE = 100 * RECURRING_COST_LEVEL
+        BASE_PROPERTY_TAX_PER_TRAINSET = 20 * RECURRING_COST_LEVEL
         rates = self.tax_rates()
 
         from game_presets import TAX_EXTRA_GROWTH_PER_YEAR
@@ -833,18 +838,35 @@ class Game:
     def process_end_of_year(self, current_year: int):
         """Process end of year operations: replenish supplies, generate excuses, etc."""
         import random
-        from game_presets import ENGINEERS_NEW_PER_YEAR
+        from game_presets import (CONSTRUCTION_WORKERS_LEFT_PER_COMPANY, CONSTRUCTION_WORKERS_NEW_PER_YEAR,
+                                  ENGINEERS_NEW_PER_YEAR, MAINTENANCE_WORKERS_LEFT_PER_COMPANY,
+                                  MAINTENANCE_WORKERS_NEW_PER_YEAR)
         from worker import ENGINEER
         from lawsuit import LAWSUIT_EXCUSES
         
         # New engineers come from the city's people: as many times more as it has grown.
-        base_replenishment = random.randint(*ENGINEERS_NEW_PER_YEAR) * self.population_growth_since_start()
+        growth = self.population_growth_since_start()
+        base_replenishment = random.randint(*ENGINEERS_NEW_PER_YEAR) * growth
         replenishment = int(round(base_replenishment * self.worker_replenishment_rate))
         self.marketplace.add_worker_supply(ENGINEER.name, replenishment)
         
-        base_construction_replenishment = random.randint(1, 3)
-        construction_replenishment = int(base_construction_replenishment * self.worker_replenishment_rate)
+        base_construction_replenishment = random.randint(*CONSTRUCTION_WORKERS_NEW_PER_YEAR) * growth
+        construction_replenishment = int(round(base_construction_replenishment * self.worker_replenishment_rate))
         self.marketplace.add_worker_supply(CONSTRUCTION_WORKER.name, construction_replenishment)
+        # (never so few that a company cannot start building)
+        least = CONSTRUCTION_WORKERS_LEFT_PER_COMPANY * sum(
+            1 for p in self.players if not p.is_player_eliminated())
+        if self.marketplace.get_worker_supply(CONSTRUCTION_WORKER.name) < least:
+            self.marketplace.set_worker_supply(CONSTRUCTION_WORKER.name, least)
+
+        base_maintenance_replenishment = random.randint(*MAINTENANCE_WORKERS_NEW_PER_YEAR) * growth
+        self.marketplace.add_worker_supply(
+            MAINTENANCE_WORKER.name, int(round(base_maintenance_replenishment * self.worker_replenishment_rate)))
+        # (enough to bring every company still playing up to a small crew)
+        rentals = [p.get_worker_rental(MAINTENANCE_WORKER.name) for p in self.players if not p.is_player_eliminated()]
+        least = sum(max(0, MAINTENANCE_WORKERS_LEFT_PER_COMPANY - (int(r.quantity) if r else 0)) for r in rentals)
+        if self.marketplace.get_worker_supply(MAINTENANCE_WORKER.name) < least:
+            self.marketplace.set_worker_supply(MAINTENANCE_WORKER.name, least)
       
         import lawsuit_causes
         for player in self.players:

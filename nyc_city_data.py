@@ -123,7 +123,8 @@ UNINHABITED_AREAS = [
     {'name': 'LaGuardia Airport', 'kind': 'airport', 'polygon': [
         (40.786, -73.890), (40.786, -73.855), (40.765, -73.855), (40.765, -73.890)]},
     {'name': 'Jamaica Bay marshes', 'kind': 'swamp', 'polygon': [
-        (40.635, -73.880), (40.635, -73.790), (40.590, -73.790), (40.590, -73.880)]},
+        (40.635, -73.880), (40.635, -73.790), (40.597, -73.790), (40.597, -73.815),   # (not Arverne, on the shore)
+        (40.590, -73.815), (40.590, -73.880)]},
     {'name': 'Floyd Bennett Field and Marine Park', 'kind': 'airport', 'polygon': [
         (40.600, -73.905), (40.600, -73.880), (40.580, -73.880), (40.580, -73.905)]},
     {'name': 'Fresh Kills landfill', 'kind': 'landfill', 'polygon': [
@@ -168,6 +169,30 @@ SPECIAL_LOCATIONS = [
      'radius_km': 0.8, 'opens': 1976, 'population': {1976: 78000, 2010: 82000}},
     {'name': 'Coney Island', 'kind': 'amusement', 'symbol': '\u2638', 'lat': 40.5755, 'lon': -73.9707,
      'radius_km': 0.6, 'opens': 1884, 'population': {1884: 2000, 1920: 8000, 1960: 5000, 2020: 4000}},
+]
+
+# Places that were never built, or not like this: only in games with counterfactual population.
+HYPOTHETICAL_LOCATIONS = [
+    {'name': 'Red Hook Ocean Terminal', 'kind': 'port', 'symbol': '\u2693', 'lat': 40.676, 'lon': -74.012, 'radius_km': 0.8,
+     'hypothetical': True, 'opens': 1850, 'population': {1850: 500, 1900: 8000, 2020: 5000}},
+    {'name': 'St. George Harbor Terminal', 'kind': 'port', 'symbol': '\u2693', 'lat': 40.645, 'lon': -74.075, 'radius_km': 0.6,
+     'hypothetical': True, 'opens': 1870, 'population': {1870: 500, 1920: 6000, 2020: 4000}},
+    {'name': 'Pelham Bay Pleasure Gardens', 'kind': 'amusement', 'symbol': '\u2638', 'lat': 40.867, 'lon': -73.808, 'radius_km': 0.6,
+     'hypothetical': True, 'opens': 1890, 'population': {1890: 1500, 1925: 7000, 2020: 4000}},
+    {'name': 'Downtown Brooklyn Exchange', 'kind': 'office', 'symbol': '\u265c', 'lat': 40.692, 'lon': -73.987, 'radius_km': 0.4,
+     'hypothetical': True, 'opens': 1915, 'population': {1915: 6000, 1960: 20000, 2020: 25000}},
+    {'name': 'Long Island City Towers', 'kind': 'office', 'symbol': '\u265c', 'lat': 40.747, 'lon': -73.944, 'radius_km': 0.4,
+     'hypothetical': True, 'opens': 1930, 'population': {1930: 5000, 1970: 18000, 2020: 25000}},
+    {'name': 'Fordham Trade Center', 'kind': 'office', 'symbol': '\u265c', 'lat': 40.861, 'lon': -73.892, 'radius_km': 0.4,
+     'hypothetical': True, 'opens': 1935, 'population': {1935: 5000, 1970: 18000, 2020: 22000}},
+    {'name': 'Jamaica Trade Center', 'kind': 'office', 'symbol': '\u265c', 'lat': 40.702, 'lon': -73.8, 'radius_km': 0.4,
+     'hypothetical': True, 'opens': 1965, 'population': {1965: 8000, 1990: 20000, 2020: 25000}},
+    {'name': 'Floyd Bennett International Airport', 'kind': 'airport', 'symbol': '\u2708', 'lat': 40.591, 'lon': -73.891, 'radius_km': 1.4,
+     'hypothetical': True, 'opens': 1931, 'population': {1931: 1000, 1960: 12000, 2020: 30000}},
+    {'name': 'Brooklyn Dome', 'kind': 'stadium', 'symbol': '\u26be', 'lat': 40.684, 'lon': -73.977, 'radius_km': 0.4,
+     'hypothetical': True, 'opens': 1958, 'population': {1958: 45000, 2020: 45000}},
+    {'name': 'West Side Stadium', 'kind': 'stadium', 'symbol': '\u26be', 'lat': 40.756, 'lon': -74.002, 'radius_km': 0.4,
+     'hypothetical': True, 'opens': 2009, 'population': {2009: 60000, 2020: 60000}},
 ]
 
 WORKPLACE_DENSITY_ZONES = [
@@ -330,6 +355,21 @@ def get_nyc_bounds() -> dict:
 
 # Neighbourhood centres (name, lat, lon) used to name stations and lines. Centres are
 # approximate; a point belongs to the nearest centre within geo_naming.NEIGHBORHOOD_MAX_KM.
+# The size of the largest centre with counterfactual population: Manhattan's (US Census) while it grew;
+# from then on the centre keeps its share of the map's people.
+LARGEST_CENTER_PEOPLE = {
+    1830: 202_589, 1840: 312_710, 1850: 515_547, 1860: 813_669, 1870: 942_292,
+    1880: 1_164_673, 1890: 1_441_216, 1900: 1_850_093, 1910: 2_331_542,
+}
+# Places a town may grow around with counterfactual population (counterfactual_population.py).
+POPULATION_CENTERS = (
+    ("Financial District", 40.7075, -74.0090), ("Midtown", 40.7549, -73.9840), ("Harlem", 40.8116, -73.9465),
+    ("Downtown Brooklyn", 40.6930, -73.9860), ("Williamsburg", 40.7081, -73.9571), ("Flatbush", 40.6409, -73.9624),
+    ("Bay Ridge", 40.6340, -74.0280), ("East New York", 40.6590, -73.8759), ("Long Island City", 40.7447, -73.9485),
+    ("Astoria", 40.7644, -73.9235), ("Flushing", 40.7654, -73.8318), ("Jamaica", 40.7027, -73.7890),
+    ("Mott Haven", 40.8091, -73.9229), ("Fordham", 40.8615, -73.8905), ("St. George", 40.6437, -74.0736),
+)
+
 PLACE_NAMES = (
     # Manhattan
     ("Battery", 40.7033, -74.0170), ("Financial District", 40.7075, -74.0090),

@@ -4,6 +4,9 @@ import logging
 import os
 import sys
 
+import memory_care
+memory_care.few_pools()
+
 
 def _configure_logging() -> None:
     """Enable console logging; use GOCOMMUTER_LOG_LEVEL=DEBUG (default when --debug)."""

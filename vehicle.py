@@ -387,8 +387,8 @@ class Ferry(Vehicle):
             base_price = self.base_price
         
         # Inflation: prices increase over time (1830: 1x, 2050: 10x)
-        inflation_factor = 1.0 + (current_year - 1830) * (10.0 - 1.0) / (2050 - 1830)
-        inflation_factor = max(1.0, min(10.0, inflation_factor))
+        from inflation_utils import get_inflation_factor
+        inflation_factor = get_inflation_factor(current_year)
         
         return int(base_price * inflation_factor)
 
