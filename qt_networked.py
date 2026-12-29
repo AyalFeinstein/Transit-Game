@@ -2283,6 +2283,25 @@ class MainWindow(QMainWindow):
         if getattr(self, 'settings_tabs', None) is not None and hasattr(self, '_watch_pregame_changes'):
             self._watch_pregame_changes()
             self._update_apply_status()
+        self._highlight_our_seat()
+
+    def _our_pregame_seat(self):
+        """The human seat (1, 2, ...) this window will control when the game starts, or None. A
+        local game starts with the first company."""
+        return 1
+
+    def _highlight_our_seat(self) -> None:
+        """Mark the company this window will control in the setup's Players sub-tab."""
+        position = self._our_pregame_seat()
+        seats = self.human_count_spin.value() if hasattr(self, 'human_count_spin') else 0
+        for i, edit in enumerate(self.name_edits, 1):
+            ours = i == position and i <= seats
+            label = getattr(edit, '_seat_label', None)
+            if label is not None:
+                label.setText(f"Player {i} name (you):" if ours else f"Player {i} name:")
+                label.setStyleSheet("font-weight: bold; color: #1a5fb4;" if ours else "")
+            edit.setStyleSheet("QLineEdit { background-color: #cfe3ff; color: #000; font-weight: bold;"
+                               " border: 2px solid #1a5fb4; }" if ours else "")
 
     def _on_set_all_ai_difficulty_changed(self):
         """Apply selected difficulty to all AI combos instantly."""
@@ -15770,9 +15789,10 @@ class NetworkedMainWindow(MainWindow):
         QTimer.singleShot(1000, join_after_connect)  # give the connection a moment
 
     def on_start_game_clicked(self):
-        """Ask the server to start the game with this window's settings; start locally when not connected."""
+        """Ask the server to start the game with this window's settings (or to join the one it is
+        running). Not connected: a local game, only after asking, as nobody else would be in it."""
         if self.is_network_mode and self.network_client and self.network_client.connected_flag:
-            if not self._confirm_pregame_applied():
+            if not self._lobby_game_running() and not self._confirm_pregame_applied():
                 return
             names, settings, _ai_watch = self.collect_new_game_settings()
             self.network_client.start_game_on_server(
@@ -15780,12 +15800,23 @@ class NetworkedMainWindow(MainWindow):
                 operations_kwargs=self.new_game_operations_kwargs(**settings),
             )
         else:
-            super().on_start_game_clicked()
+            answer = QMessageBox.question(
+                self, "Not Connected",
+                "This window is not connected to a server, so the other players would not be in this "
+                "game: it would be a separate game with its own map.\n\n"
+                "To play together, connect in the Network Settings tab first (everyone to the same "
+                "server address).\n\nStart a local game on this computer anyway?",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No,
+            )
+            if answer == QMessageBox.StandardButton.Yes:
+                super().on_start_game_clicked()
 
     def on_network_connected(self, data):
         """Handle network connection"""
         if hasattr(self, 'network_status_label'):
-            self.network_status_label.setText("Status: Connected")
+            self.network_status_label.setText(
+                f"Status: Connected to {getattr(self.network_client, 'server_url', '')}")
         if hasattr(self, 'disconnect_button'):
             self.disconnect_button.setEnabled(True)
     
@@ -15793,6 +15824,7 @@ class NetworkedMainWindow(MainWindow):
         """Handle network disconnection - re-enable connect so user can retry"""
         if hasattr(self, 'network_status_label'):
             self.network_status_label.setText("Status: Disconnected")
+        self._refresh_lobby_identity()
         if hasattr(self, 'connect_button'):
             self.connect_button.setEnabled(True)
         if hasattr(self, 'server_host_input'):
@@ -15961,19 +15993,18 @@ class NetworkedMainWindow(MainWindow):
             self._setup_player_name_sync()
         self._refresh_lobby_identity()
 
-    def _highlight_our_seat(self, position) -> None:
-        """Mark the company this window will play (human seat ``position``, or None) in the Players
-        sub-tab."""
-        human = getattr(self, 'human_count_spin', None)
-        seats = human.value() if human is not None else 0
-        for i, edit in enumerate(getattr(self, 'name_edits', None) or [], 1):
-            ours = position is not None and i == position and i <= seats
-            label = getattr(edit, '_seat_label', None)
-            if label is not None:
-                label.setText(f"Player {i} name (you):" if ours else f"Player {i} name:")
-                label.setStyleSheet("font-weight: bold; color: #1a5fb4;" if ours else "")
-            edit.setStyleSheet("QLineEdit { background-color: #cfe3ff; color: #000; font-weight: bold;"
-                               " border: 2px solid #1a5fb4; }" if ours else "")
+    def _our_pregame_seat(self):
+        """This window's place in the lobby; None while not connected, or when a game is already
+        running on the server (the server then picks a free company in it)."""
+        client = getattr(self, 'network_client', None)
+        if (getattr(self, 'is_network_mode', False) and client and getattr(client, 'connected_flag', False)
+                and not self._lobby_game_running()):
+            return self._lobby_position()
+        return None
+
+    def _lobby_game_running(self) -> bool:
+        """A game is being played on the server: Start Game joins it."""
+        return bool((getattr(self, '_lobby_players', None) or {}).get('game_running'))
 
     def setup_settings_sync(self):
         """Networked lobby: the setup goes to the server (and every window) when Apply is pressed
@@ -16014,12 +16045,14 @@ class NetworkedMainWindow(MainWindow):
             client = getattr(self, 'network_client', None)
             connected = bool(getattr(self, 'is_network_mode', False) and client and getattr(client, 'connected_flag', False))
             position = self._lobby_position() if connected else None
-            self._highlight_our_seat(position)
+            self._highlight_our_seat()
             if position is None:
                 label.setVisible(False)
                 return
             seats = self._lobby_human_seat_names()
-            if position <= len(seats):
+            if self._lobby_game_running():
+                text = "A game is already running on this server: press Start Game to join it."
+            elif position <= len(seats):
                 text = (f"You are Player {position}: you will play {seats[position - 1]} "
                         f"(human seat {position} of {len(seats)}).")
             else:
@@ -16035,25 +16068,50 @@ class NetworkedMainWindow(MainWindow):
         if self.is_network_mode and self.network_client and self.network_client.connected_flag:
             self.network_client.update_setting('pregame', getattr(self, '_applied_pregame', None) or {})
 
+    def _fit_seats_to_lobby(self) -> None:
+        """Make sure the setup has a human seat for every player waiting in the lobby. The added
+        seats count as applied: every window adds the same ones."""
+        clients = (getattr(self, '_lobby_players', None) or {}).get('clients') or []
+        waiting = sum(1 for c in clients if not c.get('in_game'))
+        human = getattr(self, 'human_count_spin', None)
+        total = getattr(self, 'player_count_spin', None)
+        if human is None or total is None or waiting <= human.value():
+            return
+        pending = self._pregame_has_unapplied_changes()
+        if waiting > total.value():
+            total.setValue(min(total.maximum(), waiting))
+        human.setValue(min(human.maximum(), waiting))
+        if not pending:
+            self._applied_pregame = self._pregame_settings_snapshot()
+        else:
+            applied = dict(getattr(self, '_applied_pregame', None) or {})
+            for key, spin in (('human_count_spin', human), ('player_count_spin', total)):
+                applied[key] = max(int(applied.get(key) or 0), min(spin.maximum(), waiting))
+            self._applied_pregame = applied
+        self._update_apply_status()
+
+    def _show_lobby_players(self) -> None:
+        """Fit the seats to the connected players and list who plays what."""
+        if getattr(self, '_lobby_players', None):
+            self.on_lobby_players(self._lobby_players)
+
     def on_lobby_players(self, data: dict) -> None:
         """The server's list of connected players (before a game starts too): show it in the
         setup's Players sub-tab, and make sure the setup has a human seat for each of them."""
         self._lobby_players = data or {}
         clients = list(self._lobby_players.get('clients') or [])
-        my_sid = None
-        try:
-            sio = getattr(self.network_client, 'sio', None)
-            my_sid = getattr(sio, 'sid', None) or (sio.get_sid() if sio is not None else None)
-        except Exception:
-            my_sid = None
+        my_sid = getattr(self.network_client, 'server_sid', None)
         self._lobby_my_sid = my_sid
+        # (Seats first: the list below says which seat each player gets.)
+        self._fit_seats_to_lobby()
         if hasattr(self, 'players_list_label') and not (getattr(self, 'operations', None) and self.operations.get_players()):
             seats = self._lobby_human_seat_names()
             rows = []
             waiting = [c for c in clients if not c.get('in_game')]
             for i, c in enumerate(waiting, 1):
                 you = " (you)" if my_sid and c.get('sid') == my_sid else ""
-                company = f" — plays {seats[i - 1]}" if i - 1 < len(seats) else " — no free human seat"
+                company = (" — can join the running game" if self._lobby_game_running()
+                           else f" — plays {seats[i - 1]}" if i - 1 < len(seats) else " — no free human seat")
                 rows.append(f"{i}. Player {i}{you}{company}")
             busy = sum(1 for c in clients if c.get('in_game'))
             if busy:
@@ -16062,13 +16120,6 @@ class NetworkedMainWindow(MainWindow):
                 f"{len(clients)} player(s) connected to the server:\n\n" + "\n".join(rows) if clients
                 else "No players connected to the server.")
         self._refresh_lobby_identity()
-        waiting = sum(1 for c in clients if not c.get('in_game'))
-        human = getattr(self, 'human_count_spin', None)
-        total = getattr(self, 'player_count_spin', None)
-        if human is not None and total is not None and waiting > human.value():
-            if waiting > total.value():
-                total.setValue(min(total.maximum(), waiting))
-            human.setValue(min(human.maximum(), waiting))
 
     def _send_setting_update(self, setting_name: str, value):
         """Send setting update to server"""
@@ -16111,6 +16162,8 @@ class NetworkedMainWindow(MainWindow):
                 self._update_apply_status()
             finally:
                 self._updating_from_server = False
+            # (The setup may come from before some of the connected players joined.)
+            self._show_lobby_players()
             return
         self._updating_from_server = True
         try:
