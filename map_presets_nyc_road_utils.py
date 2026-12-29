@@ -193,7 +193,16 @@ _BOUNDS_SIGNATURES: dict = {}   # (preset, width, height) -> signature
 
 
 def _spatial_index_bounds_signature(game_map) -> tuple:
-    """Stable signature for the bbox used to filter roads into the spatial index."""
+    """Stable signature for the bbox used to filter roads into the spatial index, and for the game
+    when its streets do not open on their historical dates (street_growth)."""
+    signature = _map_bounds_signature(game_map)
+    if getattr(game_map, '_street_state', None):
+        from street_growth import timeline_number
+        return signature + (timeline_number(game_map),)
+    return signature
+
+
+def _map_bounds_signature(game_map) -> tuple:
     # (asked for with every street question: kept per map and size; a preset's bounds are fixed)
     named = (getattr(game_map, "map_preset_name", None), getattr(game_map, "width", None),
              getattr(game_map, "height", None))
@@ -215,10 +224,17 @@ def _spatial_index_bounds_signature(game_map) -> tuple:
     return signature
 
 
-def _load_dated_streets(year) -> None:
-    """On a map with dated streets, make sure those open by ``year`` are loaded."""
+def _load_dated_streets(year, game_map=None) -> None:
+    """On a map with dated streets, make sure those open by ``year`` in its game are loaded."""
     global _ROAD_INDEX, _ROAD_INDEX_SIG
-    if year is not None and _ACTIVE_DATED_ROADS is not None and _ACTIVE_DATED_ROADS.ensure_year(int(year)):
+    roads = _ACTIVE_DATED_ROADS
+    if roads is None:
+        return
+    from street_growth import street_state
+    added = roads.follow(getattr(game_map, '_street_state', None) and street_state(game_map))
+    if year is not None and roads.ensure_year(int(year)):
+        added = True
+    if added:
         _ROAD_INDEX = _ROAD_INDEX_SIG = None   # (the map-wide index of all roads: made again with them)
 
 
@@ -237,7 +253,7 @@ def _build_road_spatial_index(game_map=None, year: int = None):
     sig = _spatial_index_bounds_signature(game_map) if game_map is not None else None
     if game_map is not None:
         if _ROAD_SPATIAL_INDEX is not None and _SPATIAL_INDEX_BOUNDS_SIG == sig:
-            _load_dated_streets(year)
+            _load_dated_streets(year, game_map)
             return
         # Wrong map / preset was used first (common when tests import map_preset_loader early).
         _ROAD_SPATIAL_INDEX = None
@@ -257,7 +273,7 @@ def _build_road_spatial_index(game_map=None, year: int = None):
         _ACTIVE_EXTRA_ROADS = {}
         _ACTIVE_DATED_ROADS = DatedRoads(os.path.join(
             os.path.dirname(os.path.abspath(__file__)), get_preset_road_data_file(game_map)))
-        _load_dated_streets(year if year is not None else getattr(game_map, 'start_year', None) or 1830)
+        _load_dated_streets(year if year is not None else getattr(game_map, 'start_year', None) or 1830, game_map)
         _ROAD_SPATIAL_INDEX = _ACTIVE_DATED_ROADS.index
         _BRIDGE_SPATIAL_INDEX = _ACTIVE_DATED_ROADS.bridge_index
         _SPATIAL_INDEX_BOUNDS_SIG = sig

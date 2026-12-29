@@ -181,8 +181,8 @@ def specialties_of(player) -> tuple:
 # What a company takes up when it has idle cash and nowhere left for its own kinds of line.
 # (Not ferries: their terminals cost more a year than most crossings earn.)
 BRANCH_OUT_ORDER = (COMMUTER_RAIL, CITY_RAIL, EXPRESS_BUS)
-# While trains are small and dear to keep, coaches come first.
-EARLY_BRANCH_OUT_ORDER = (EXPRESS_BUS, LOCAL_BUS, COMMUTER_RAIL, CITY_RAIL)
+# (A train is three to five times as fast as a horse coach: railways in town come first.)
+EARLY_BRANCH_OUT_ORDER = (CITY_RAIL, EXPRESS_BUS, LOCAL_BUS, COMMUTER_RAIL)
 EARLY_BRANCH_OUT_LAST_YEAR = 1849
 
 
@@ -494,8 +494,8 @@ def vehicle_score(wanted_class: str, vehicle, price: float) -> float:
     match = 10_000 if _rail_vehicle_class(vehicle) == wanted_class else 0
     if wanted_class == 'heavy':
         # Commuter trains: as many seats as possible, then speed for the long runs.
-        return match + capacity * 4 + speed * 2 - price / 50.0
+        return match + capacity * 4 + speed * 5 - price / 50.0
     if wanted_class == 'light':
         # The best street car on sale: seats and speed for the money.
         return match + capacity + speed * 3 - price / 50.0
-    return match + capacity * 2 - price / 50.0
+    return match + capacity * 2 + speed * 4 - price / 50.0   # (a faster train carries more people with less crew)

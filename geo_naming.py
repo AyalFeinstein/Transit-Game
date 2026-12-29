@@ -14,6 +14,9 @@ The rules live here; the geography comes from the map's preset (via map_preset_l
   when no place is near.
 * ``get_road_utils()``: the map's street data, for cross-street names.
 
+Where a station stands with no place name around it, the neighbourhood that grows up there is named
+after the station (station_places).
+
 A map that supplies none of these simply gets no geographic names.
 """
 from __future__ import annotations
@@ -66,9 +69,107 @@ def _place_data(preset_name) -> tuple:
     return data
 
 
-def neighborhood_at_latlon(lat: float, lon: float, preset_name: str) -> str:
-    """Nearest place of the map within that place's range, else the broad area, else ''."""
+STATION_PLACE_MIN_KM = 2.0     # a station this far from every named place gives its area a name
+STATION_PLACE_RANGE_KM = 1.5   # how far that name reaches
+_STATION_PLACES: dict = {}     # (preset name, the stations) -> their places, the last few
+_STREET_WORDS = {word for pair in _ABBREVIATIONS for word in (pair[0].strip().lower(), pair[1].strip().lower())} | {
+    'ave', 'route', 'way', 'terrace', 'circle', 'square', 'extension', 'pike', 'expressway'}
+_STOP_WORDS = {'station', 'junction', 'central', 'terminal', 'stop', 'depot', 'landing'}
+_DIRECTIONS = {'north', 'south', 'east', 'west', 'n', 's', 'e', 'w', 'old', 'new', 'upper', 'lower'}
+_PLAIN_NAMES = {'main', 'broadway', 'county', 'state', 'river', 'front', 'union', 'the', 'mill', 'church'}
+_PLACE_ENDINGS = (' Corners', ' Heights', 'ville', ' Park')
+
+
+def _name_from_station(station_name: str, places: set) -> list:
+    """Neighbourhood names after a station, the best first; [] when nothing in its name will do
+    ("Station at (3, 4)", numbered streets)."""
+    import re
+    import zlib
+    text = re.sub(r'\([^)]*\)', ' ', str(station_name or ''))
+    if re.match(r'\s*station at\b', text.lower()):
+        return []
+    parts = [p for p in re.split(r'\s+[–/&]\s+', text) if p.strip()]
+    own, plain = [], []
+    for part in parts:
+        if len(parts) > 1 and part.strip() in places:
+            continue   # ("Nyack – Mill Rd": the street tells it from Nyack)
+        words = part.split('~')[0].split()
+        street = len(parts) > 1
+        while words and words[-1].lower().rstrip('.') in _STREET_WORDS | _STOP_WORDS | _DIRECTIONS and len(words) > 1:
+            street = street or words[-1].lower().rstrip('.') in _STREET_WORDS
+            words.pop()
+        if street:
+            while len(words) > 1 and words[0].lower().rstrip('.') in _DIRECTIONS:
+                words.pop(0)
+        base = ' '.join(words)
+        if len(parts) == 1 and not street and len(base) < 3:
+            base = ' '.join(part.split())   # (a name of the player's own: "My Stop")
+        if len(base) < 3 or any(c.isdigit() for c in base) or base.lower() in _STREET_WORDS | _STOP_WORDS | _DIRECTIONS:
+            continue
+        first = zlib.crc32(base.encode('utf-8')) % len(_PLACE_ENDINGS)   # (the same on every computer)
+        endings = _PLACE_ENDINGS[first:] + _PLACE_ENDINGS[:first]
+        if ' ' in base or base[-1] in 'aeiouy':
+            endings = tuple(e for e in endings if e.startswith(' '))
+        names = [base + e for e in endings]
+        if not street or ' ' in base:
+            names.insert(0, base)
+        (plain if base.lower() in _PLAIN_NAMES else own).extend(names)
+    return own + plain
+
+
+def station_places(game_map) -> list:
+    """[(name, lat, lon, km it reaches)]: neighbourhoods named after stations with no place of the
+    map, nor another of these, within STATION_PLACE_MIN_KM. In the order the stations were built."""
+    preset_name = getattr(game_map, 'map_preset_name', None)
+    stations = tuple(
+        (str(getattr(st, 'name', '') or ''), float(st.x), float(st.y))
+        for st in (getattr(game_map, 'stations', None) or []) if hasattr(st, 'x') and hasattr(st, 'y'))
+    if not preset_name or not stations:
+        return []
+    key = (preset_name, stations)
+    known = _STATION_PLACES.get(key)
+    if known is not None:
+        return known
     places, boxes = _place_data(preset_name)
+    out: list = []
+    taken = {p[0] for p in places} | {b[0] for b in boxes}
+    for station_name, x, y in stations if places else ():
+        try:
+            lat, lon = _grid_to_latlon(game_map, x, y)
+        except Exception:
+            continue
+        cos_lat = math.cos(math.radians(lat))
+
+        def km(place) -> float:
+            return math.hypot((place[1] - lat) * 110.57, (place[2] - lon) * 111.32 * cos_lat)
+        nearest = min(places, key=km)
+        if km(nearest) < STATION_PLACE_MIN_KM or any(km(p) < STATION_PLACE_MIN_KM for p in out):
+            continue
+        names = _name_from_station(station_name, taken)
+        if not names:
+            # (only numbered streets, say: for the nearest town)
+            if not station_name.strip() or station_name.lower().startswith('station at'):
+                continue
+            north, east = lat - nearest[1], (lon - nearest[2]) * cos_lat
+            side = ('North' if north > 0 else 'South') if abs(north) >= abs(east) else ('East' if east > 0 else 'West')
+            turned = nearest[0].split()[0].lower() in _DIRECTIONS   # (no "South Upper Nyack")
+            names = ([] if turned else [f"{side} {nearest[0]}"]) + [nearest[0] + e for e in _PLACE_ENDINGS if e.startswith(' ')]
+        name = next((n for n in names if n not in taken), None)
+        if name is None:
+            continue
+        taken.add(name)
+        out.append((name, lat, lon, STATION_PLACE_RANGE_KM))
+    while len(_STATION_PLACES) >= 4:
+        _STATION_PLACES.pop(next(iter(_STATION_PLACES)), None)
+    _STATION_PLACES[key] = out
+    return out
+
+
+def neighborhood_at_latlon(lat: float, lon: float, preset_name: str, more_places=()) -> str:
+    """Nearest place of the map (or of ``more_places``) within that place's range, else the broad area, else ''."""
+    places, boxes = _place_data(preset_name)
+    if more_places:
+        places = places + tuple(more_places)
     best = ""
     best_km = float('inf')
     cos_lat = math.cos(math.radians(lat))
@@ -103,7 +204,7 @@ def neighborhood_at(game_map, x: float, y: float) -> str:
         lat, lon = _grid_to_latlon(game_map, x, y)
     except Exception:
         return ""
-    return neighborhood_at_latlon(lat, lon, getattr(game_map, 'map_preset_name', None))
+    return neighborhood_at_latlon(lat, lon, getattr(game_map, 'map_preset_name', None), station_places(game_map))
 
 
 def short_street_name(road_key: str, ru=None) -> str:

@@ -28,6 +28,10 @@ Both come from the map's preset file (read through map_preset_loader), never fro
   rail land). Dicts with a ``polygon`` of (lat, lon) points and an optional ``max_population``
   per cell (default UNINHABITED_MAX_POPULATION). Cells inside are held at that level.
 
+* ``HYPOTHETICAL_LOCATIONS``: places that were never built, or not like this, in the same form. They
+  belong only to games with counterfactual population, where every special location, real or
+  hypothetical, waits until enough people live around it (open_special_locations).
+
 The map keeps the population each special location added (``_special_location_shares``) so the
 yearly update can take it out before growing the ordinary population and put the new amount back
 afterwards: special locations follow their own schedule instead of compounding with growth.
@@ -39,6 +43,10 @@ import math
 UNINHABITED_MAX_POPULATION = 15   # people per cell on land with no houses
 DEFAULT_RADIUS_KM = 1.0
 DEFAULT_SYMBOL = '★'
+# With counterfactual population a place is built only once PEOPLE_PER_VISITOR people for every one of
+# its largest crowd live within NEEDED_WITHIN_MILES of it.
+PEOPLE_PER_VISITOR = 20
+NEEDED_WITHIN_MILES = {'office': 4.0, 'stadium': 6.0, None: 10.0}
 
 
 def _preset_list(game_map, hook: str) -> list:
@@ -50,8 +58,60 @@ def _preset_list(game_map, hook: str) -> list:
     return [item for item in value if isinstance(item, dict)]
 
 
+def _counterfactual(game_map) -> bool:
+    return bool(getattr(game_map, '_population_centers', None))
+
+
 def map_special_locations(game_map) -> list:
-    return [loc for loc in _preset_list(game_map, 'SPECIAL_LOCATIONS') if 'lat' in loc and 'lon' in loc]
+    """The map's special locations; with counterfactual population also its hypothetical ones."""
+    locations = _preset_list(game_map, 'SPECIAL_LOCATIONS')
+    if _counterfactual(game_map):
+        locations = locations + _preset_list(game_map, 'HYPOTHETICAL_LOCATIONS')
+    return [loc for loc in locations if 'lat' in loc and 'lon' in loc]
+
+
+def people_needed(loc: dict) -> int:
+    """How many people must live around a place before it is built (counterfactual population)."""
+    schedule = loc.get('population') or {}
+    return int(PEOPLE_PER_VISITOR * (max(schedule.values(), default=0) if isinstance(schedule, dict) else schedule))
+
+
+def _needed_within_miles(loc: dict) -> float:
+    return NEEDED_WITHIN_MILES.get(loc.get('kind'), NEEDED_WITHIN_MILES[None])
+
+
+def open_special_locations(game_map, year: int) -> None:
+    """With counterfactual population, build the places due by ``year`` that have people enough around
+    them (``_special_opened``: {name: year}). They stay. Call it while no special crowds are counted."""
+    if not _counterfactual(game_map):
+        return
+    opened = getattr(game_map, '_special_opened', None)
+    if opened is None:               # (a game from before: what stood already stays)
+        opened = {loc['name']: int(year) - 1 for loc in _preset_list(game_map, 'SPECIAL_LOCATIONS')
+                  if getattr(game_map, '_special_locations_year', None) is not None
+                  and location_population(loc, int(year) - 1) > 0}
+    miles = float(game_map.miles_per_grid_unit())
+    for loc in map_special_locations(game_map):
+        if loc['name'] in opened or location_population(loc, year) <= 0:
+            continue
+        x, y = latlon_to_grid(game_map, float(loc['lat']), float(loc['lon']))
+        reach = _needed_within_miles(loc) / miles
+        around = sum(n for (cx, cy), n in game_map.population.items() if math.hypot(cx - x, cy - y) <= reach)
+        if around >= people_needed(loc):
+            opened = {**opened, loc['name']: int(year)}
+    game_map._special_opened = opened
+
+
+def is_built(game_map, loc: dict) -> bool:
+    """Whether a place is there in this game (always so on a map with history's population)."""
+    if not _counterfactual(game_map):
+        return True
+    opened = getattr(game_map, '_special_opened', None)
+    return not loc.get('hypothetical') if opened is None else loc['name'] in opened
+
+
+def missing_locations(game_map) -> list:
+    return [loc for loc in _preset_list(game_map, 'SPECIAL_LOCATIONS') if not is_built(game_map, loc)]
 
 
 def map_uninhabited_areas(game_map) -> list:
@@ -94,7 +154,7 @@ def active_locations(game_map, year: int) -> list:
     """[(location, population)] for the special locations open in ``year``."""
     out = []
     for loc in map_special_locations(game_map):
-        pop = location_population(loc, year)
+        pop = location_population(loc, year) if is_built(game_map, loc) else 0
         if pop > 0:
             out.append((loc, pop))
     return out
@@ -190,7 +250,7 @@ def remove_special_location_population(game_map) -> None:
         return
     for cell, share in shares.items():
         if cell in population:
-            population[cell] = max(0, int(population[cell]) - int(share))
+            population[cell] = max(1, int(population[cell]) - int(share))   # (never empty for good: 0 does not grow)
     game_map._special_location_shares = {}
     game_map._special_location_crowds = []
 
@@ -240,6 +300,12 @@ def special_crowds(game_map) -> list:
         shares = getattr(game_map, '_special_location_shares', None) or {}
         crowds = [(0, dict(shares))] if shares else []
     return crowds
+
+
+def is_uninhabited(areas: list, lat: float, lon: float) -> bool:
+    """True on the uninhabited land ``areas`` (a map's UNINHABITED_AREAS)."""
+    from water_mask import _point_in_ring
+    return any(_point_in_ring(lon, lat, [(b, a) for a, b in area['polygon']]) for area in areas)
 
 
 def uninhabited_checker(game_map):
@@ -331,7 +397,7 @@ def location_kind(loc: dict, year: int) -> str:
 def map_markers(game_map, year: int) -> list:
     """Special locations open (or standing abandoned) in ``year`` for drawing: name, symbol, kind, lat,
     lon, radius, people."""
-    abandoned = [(loc, 0) for loc in map_special_locations(game_map) if is_abandoned(loc, year)]
+    abandoned = [(loc, 0) for loc in map_special_locations(game_map) if is_abandoned(loc, year) and is_built(game_map, loc)]
     return [
         {
             'name': location_name(loc, year),

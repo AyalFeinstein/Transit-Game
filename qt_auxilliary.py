@@ -439,7 +439,17 @@ def map_place_labels(game_map) -> list:
         places.append((float(people[km <= 2.0].sum()) if len(cells) else 0.0,
                        {'name': name, 'lat': lat, 'lon': lon, 'kind': 'town' if len(place) > 3 else 'neighborhood'}))
     places.sort(key=lambda item: -item[0])
-    return labels + [label for _people, label in places]
+    return labels + [label for _people, label in places] + station_place_labels(game_map)
+
+
+def station_place_labels(game_map) -> list:
+    """The labels (see map_place_labels) of the neighbourhoods named after stations; ``made``: True."""
+    from geo_naming import station_places
+    from map_preset_loader import get_preset_historic_streets_file
+    if not get_preset_historic_streets_file(game_map):
+        return []
+    return [{'name': name, 'lat': lat, 'lon': lon, 'kind': 'neighborhood', 'made': True}
+            for name, lat, lon, _km in station_places(game_map)]
 
 
 def ensure_game_map_timeline(game_map) -> None:
@@ -800,6 +810,7 @@ def build_osm_map_html(
     player_names_json: str = "{}",
     historic_scripts: str = "",
     current_year: int = 1830,
+    street_changes_json: str = "null",
     place_labels_json: str = "[]",
 ) -> str:
     """Assemble Leaflet map HTML/JS from pre-serialized overlay data."""
@@ -938,7 +949,7 @@ def build_osm_map_html(
             var historicStreets = !!(window.HISTORIC_STREETS && window.addHistoricStreets);
             if (historicStreets) {{
                 window.addHistoricStreets(mapInstance, window.HISTORIC_STREETS, {int(current_year)},
-                                          {{ minZoom: {min_zoom}, maxZoom: {max_zoom} }});
+                                          {{ minZoom: {min_zoom}, maxZoom: {max_zoom}, changes: {street_changes_json} }});
             }}
             // OpenStreetMap tiles (standard OSM display)
             var osmTiles = L.tileLayer('https://tile.openstreetmap.org/{{z}}/{{x}}/{{y}}.png', {{
@@ -1407,6 +1418,13 @@ def build_osm_map_html(
                             '" title="This line passes close by. Cost: $' + (station.expand_cost || 0).toLocaleString() +
                             '">Serve ' + safeLine + ' here</button>';
                     }});
+                    (station.drop_lines || []).forEach(function(dropLine) {{
+                        var safeDropLine = String(dropLine).replace(/</g, '&lt;');
+                        expandBtnsHtml += '<br/><button class="drop-station-line-btn" data-station-name="' + encodedName +
+                            '" data-line-name="' + encodeURIComponent(dropLine) +
+                            '" data-station-lat="' + station.lat + '" data-station-lon="' + station.lon +
+                            '" title="Trains of this line will pass without stopping. The station stays open for its other lines.">Stop serving ' + safeDropLine + ' here</button>';
+                    }});
                     var stationPopupContent = '<div><b>Station: ' + (station.name || '') + label + '</b>' + (lineLabel ? '<br/>Line(s): ' + (station.line_names || []).join(', ') : '') + mergeNote + lastYearHtml + '<br/>' + renameBtnHtml + closeBtnHtml + expandBtnsHtml + '</div>';
                     stationMarker.bindPopup(stationPopupContent);
                     stationMarker.on('click', function(e) {{
@@ -1498,7 +1516,7 @@ def build_osm_map_html(
             function placeLabelsAt(zoom) {{
                 if (placeChosen[zoom]) return placeChosen[zoom];
                 var taken = [], out = placeChosen[zoom] = [];
-                placeLabels.forEach(function(p, index) {{
+                placeLabels.forEach(function(p) {{
                     if (p.kind === 'neighborhood' && zoom < PLACE_NEIGHBORHOOD_ZOOM) return;
                     if (p.kind === 'borough' && zoom >= PLACE_NEIGHBORHOOD_ZOOM + 2) return;
                     var px = (p.kind === 'borough' ? 13 : p.kind === 'town' ? 11 : 10) + (zoom >= 14 ? 2 : 0);
@@ -1507,7 +1525,7 @@ def build_osm_map_html(
                     var box = [at.x - w, at.y - h, at.x + w, at.y + h];
                     if (taken.some(function(t) {{ return box[0] < t[2] && box[2] > t[0] && box[1] < t[3] && box[3] > t[1]; }})) return;
                     taken.push(box);
-                    out.push({{ index: index, place: p, px: px }});
+                    out.push({{ place: p, px: px }});
                 }});
                 return out;
             }}
@@ -1515,7 +1533,7 @@ def build_osm_map_html(
                 var zoom = Math.round(mapInstance.getZoom()), view = mapInstance.getBounds().pad(0.2), now = {{}};
                 if (!window.mapHidePlaces) placeLabelsAt(zoom).forEach(function(l) {{
                     if (!view.contains([l.place.lat, l.place.lon])) return;
-                    var key = zoom + ':' + l.index;
+                    var key = zoom + ':' + l.place.name + ':' + l.place.lat;
                     now[key] = placeShown[key] || L.marker([l.place.lat, l.place.lon], {{
                         pane: 'placeNames', interactive: false, keyboard: false,
                         icon: L.divIcon({{ className: 'place-label', iconSize: [0, 0], html: '<span class="' + l.place.kind +
@@ -1525,6 +1543,15 @@ def build_osm_map_html(
                 Object.keys(placeShown).forEach(function(key) {{ if (!now[key]) mapInstance.removeLayer(placeShown[key]); }});
                 placeShown = now;
             }}
+            // The neighbourhoods named after stations change as stations are built.
+            window.refreshMapStationPlaces = function(items) {{
+                if (!mapInstance) return;
+                var made = placeLabels.filter(function(p) {{ return p.made; }});
+                if (JSON.stringify(made) === JSON.stringify(items || [])) return;
+                placeLabels = placeLabels.filter(function(p) {{ return !p.made; }}).concat(items || []);
+                placeChosen = {{}};
+                refreshPlaceLabels();
+            }};
             mapInstance.on('zoomend moveend', refreshPlaceLabels);
             refreshPlaceLabels();
             // Map key: switch stations, station and line name tags, population points, special locations and each company's
@@ -1697,10 +1724,11 @@ def build_osm_map_html(
                             window.closeStation(decodeURIComponent(name));
                         }});
                     }}
-                    popupEl.querySelectorAll('.expand-station-btn').forEach(function(btn) {{
+                    popupEl.querySelectorAll('.expand-station-btn, .drop-station-line-btn').forEach(function(btn) {{
                         btn.addEventListener('click', function() {{
                             window.dispatchEvent(new CustomEvent('mapExpandStation', {{
                                 detail: {{
+                                    stop: btn.classList.contains('drop-station-line-btn'),
                                     stationName: decodeURIComponent(btn.getAttribute('data-station-name') || ''),
                                     lineName: decodeURIComponent(btn.getAttribute('data-line-name') || ''),
                                     lat: parseFloat(btn.getAttribute('data-station-lat') || ''),

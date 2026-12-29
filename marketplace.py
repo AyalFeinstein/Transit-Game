@@ -45,8 +45,8 @@ class SaleItem:
                 age_discount_factor = 1.0 - (age_discount_percent / 100.0)
                 base_price = int(base_price * age_discount_factor)
         
-        inflation_factor = 1.0 + (current_year - 1830) * (10.0 - 1.0) / (2050 - 1830)
-        inflation_factor = max(1.0, min(10.0, inflation_factor))
+        from inflation_utils import get_inflation_factor
+        inflation_factor = get_inflation_factor(current_year)
         base_price = int(base_price * inflation_factor)
         if hasattr(self, 'discount_percent') and self.discount_percent > 0 and hasattr(self, 'sale_year') and self.sale_year == current_year:
             discount_factor = 1.0 - (self.discount_percent / 100.0)
@@ -749,8 +749,8 @@ class Marketplace:
                             if hasattr(trainset, 'get_price'):
                                 inflated_price = trainset.get_price(current_year=current_year)
                                 # Reverse inflation to get base price (trainset uses 5.5x max inflation)
-                                inflation_factor = 1.0 + (current_year - 1830) * (5.5 - 1.0) / (2050 - 1830)
-                                inflation_factor = max(1.0, min(10.0, inflation_factor))
+                                from inflation_utils import get_inflation_factor
+                                inflation_factor = get_inflation_factor(current_year, max_factor=5.5)
                                 base_price = int(inflated_price / inflation_factor) if inflation_factor > 0 else inflated_price
                             else:
                                 base_price = 500
@@ -769,9 +769,9 @@ class Marketplace:
                         # Get base price without inflation (reverse-calculate from inflated price)
                         if hasattr(vehicle, 'get_price'):
                             inflated_price = vehicle.get_price(current_year=current_year)
-                            # Reverse inflation to get base price (vehicles use 5.5x max inflation)
-                            inflation_factor = 1.0 + (current_year - 1830) * (5.5 - 1.0) / (2050 - 1830)
-                            inflation_factor = max(1.0, min(10.0, inflation_factor))
+                            # Reverse inflation to get base price (as Vehicle.get_price)
+                            from inflation_utils import get_inflation_factor
+                            inflation_factor = get_inflation_factor(current_year)
                             base_price = int(inflated_price / inflation_factor) if inflation_factor > 0 else inflated_price
                         else:
                             base_price = 200

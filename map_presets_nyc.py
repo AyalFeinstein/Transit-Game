@@ -12,9 +12,9 @@ MAP_ID = "nyc"
 
 from nyc_city_data import (  # shared with the NY Metro map
     AREA_BOXES, GOVERNORS_ISLAND_BOUNDS, GOVERNORS_ISLAND_OSM_RELATION_ID, NYC_BOUNDS,
-    NYC_BOUNDS_EXTENDED_BROOKLYN_SW, NYC_HISTORICAL_BRIDGES, NYC_HISTORICAL_ROADS, PLACE_NAMES,
+    NYC_BOUNDS_EXTENDED_BROOKLYN_SW, NYC_HISTORICAL_BRIDGES, NYC_HISTORICAL_ROADS, PLACE_NAMES, POPULATION_CENTERS, LARGEST_CENTER_PEOPLE,
     TEMP_EXTEND_BROOKLYN_SW_BOUNDS, TRANSIT_COMPANY_NAMES, WORKPLACE_DENSITY_ZONES,
-    HIGH_GROUND_AREAS, UNINHABITED_AREAS, SPECIAL_LOCATIONS,
+    HIGH_GROUND_AREAS, UNINHABITED_AREAS, SPECIAL_LOCATIONS, HYPOTHETICAL_LOCATIONS,
     _get_active_nyc_bounds, get_nyc_bounds, get_nyc_population_at_location, is_in_governors_island,
 )
 from nyc_city_data import MANHATTAN_AREAS as _MANHATTAN_AREAS, MANHATTAN_RESIDENTS_1830 as _MANHATTAN_RESIDENTS_1830
@@ -26,6 +26,8 @@ START_POPULATION_SHARES = (
     {'name': 'Manhattan', 'areas': _MANHATTAN_AREAS, 'residents': _MANHATTAN_RESIDENTS_1830},
 )
 
+
+POPULATION_CENTER_COUNT = 5      # of the approved POPULATION_CENTERS in one game (counterfactual_population)
 
 # Timeline settings
 NYC_TIMELINE = {
@@ -712,6 +714,16 @@ def get_station_name_for_point(x: float, y: float, game_map, current_year: int =
     while f"{name} ({k})" in existing_names and k < 999:
         k += 1
     return f"{name} ({k})"
+
+
+FILLED_CELL_POPULATION_1830 = 25   # (open country: the quietest cells of 1830's Queens, Bronx and Staten Island)
+
+
+def population_fill_regions() -> dict:
+    """All land of the five boroughs carries people (map.py fills in the cells the table below
+    lacks), but for marshes, airfields and the like."""
+    from special_locations import is_uninhabited
+    return {'nyc_boroughs': lambda lat, lon: 0 if is_uninhabited(UNINHABITED_AREAS, lat, lon) else FILLED_CELL_POPULATION_1830}
 
 
 def initialize_nyc_population(width: int, height: int, map_center_lat: float = None, map_center_lon: float = None) -> dict:

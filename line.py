@@ -85,7 +85,7 @@ class RightOfWay:
                 pts = pts[1:]
             # Never auto-close the route by connecting the new tip back to the start.
             route_start = self.route[0]
-            tip = pts[-1]
+            tip = pts[-1] if pts else None   # (an extension no longer than that adds nothing)
             if (hasattr(tip, '__len__') and hasattr(route_start, '__len__') and
                 len(tip) >= 2 and len(route_start) >= 2 and
                 abs(float(tip[0]) - float(route_start[0])) < 0.01 and
@@ -472,7 +472,7 @@ class Line(RightOfWay):
         except:
             pass
         
-        # Calculate max acceptable fare: 5-cent 1830 base, timeline cap up to $3.50 (not inflation-scaled).
+        # Calculate max acceptable fare (the base fare of the year).
         from inflation_utils import get_nominal_fare_cap
         _, max_acceptable_fare = get_nominal_fare_cap(int(current_year))
         
@@ -714,7 +714,7 @@ class Bus(Line):
             'night': 0.0
         }
         self.num_busways = 0
-        self.traffic_multiplier = 1.0
+        self.street_traffic = None
     
     def can_traverse_water(self) -> bool:
         """Buses cannot traverse water."""
@@ -732,9 +732,8 @@ class Bus(Line):
                 return 0
             total_distance = self.route_length_miles(route)
 
-            self.update_traffic_multiplier(current_year, time_period)
             speed = self._effective_bus_speed_mph(avg_speed_mph)
-            effective_speed = speed / self.traffic_multiplier
+            effective_speed = speed / self.traffic(time_period)
 
             travel_hours = total_distance / effective_speed if effective_speed > 0 else 0
             if include_station_dwell:
@@ -756,29 +755,14 @@ class Bus(Line):
             return float(fallback) if fallback else 20.0
         return sum(speeds) / len(speeds)
     
-    def update_traffic_multiplier(self, current_year: int, time_period: str = 'off_peak'):
-        """Update traffic multiplier based on current year and time period.
-        Traffic exists when automobiles are common (after ~1900).
-        Separated busways eliminate traffic impact.
-        
-        Args:
-            current_year: Current year
-            time_period: 'peak', 'off_peak', or 'night'
-        """
+    def traffic(self, time_period: str) -> float:
+        """How many times longer than on empty streets the line's buses take in ``time_period``
+        ('peak', 'off_peak' or 'night'): the car traffic along it (street_traffic, kept up to date by
+        Operations.refresh_bus_traffic), or 1 on a separated busway."""
         if self.num_busways > 0:
-            self.traffic_multiplier = 1.0
-        elif current_year >= 1900:
-            if time_period == 'peak':
-                self.traffic_multiplier = 2.0
-            elif time_period == 'off_peak':
-                self.traffic_multiplier = 1.5
-            elif time_period == 'night':
-                self.traffic_multiplier = 1.2
-            else:
-                self.traffic_multiplier = 1.5
-        else:
-            self.traffic_multiplier = 1.0
-    
+            return 1.0
+        return max(1.0, float((self.__dict__.get('street_traffic') or {}).get(time_period, 1.0)))
+
     def _cost_round_trip_hours(self, time_period: str) -> float:
         """Round trip as the bus line's maximum frequency counts it (traffic by period)."""
         from game_presets import TERMINAL_TURNAROUND_MINUTES
@@ -787,7 +771,8 @@ class Bus(Line):
 
     def get_max_frequency_per_hour(self, time_period: str = 'peak') -> float:
         """Maximum physically feasible buses per hour."""
-        from game_presets import TERMINAL_TURNAROUND_MINUTES, TRACK_CAPACITY_TRAINS_PER_HOUR_BASE
+        from game_presets import (
+            BUS_STREET_CAPACITY_PER_HOUR, TERMINAL_TURNAROUND_MINUTES, TRACK_CAPACITY_TRAINS_PER_HOUR_BASE)
 
         num_buses = len(self.vehicles) if self.vehicles else 0
         if num_buses <= 0:
@@ -803,7 +788,7 @@ class Bus(Line):
         if self.num_busways > 0:
             busway_capacity = self.num_busways * TRACK_CAPACITY_TRAINS_PER_HOUR_BASE
         else:
-            busway_capacity = 15.0
+            busway_capacity = BUS_STREET_CAPACITY_PER_HOUR
         from game_presets import round_schedule_frequency
         return round_schedule_frequency(min(busway_capacity, max_by_buses))
     

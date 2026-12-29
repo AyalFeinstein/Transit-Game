@@ -1,6 +1,8 @@
 """Worker system for the game"""
 from typing import Dict
 
+from game_presets import RECURRING_COST_LEVEL
+
 class WorkerType:
     """Represents a type of worker"""
     def __init__(self, name: str, base_salary: float, description: str = ""):
@@ -34,7 +36,7 @@ class WorkerType:
 
 
 SALARY_MULTIPLIER_MIN = 0.5
-SALARY_MULTIPLIER_MAX = 5.0
+SALARY_MULTIPLIER_MAX = 20.0   # (5x until 28 December 2026)
 
 
 def pay_below_demand(pay: float, demand: float) -> bool:
@@ -55,10 +57,10 @@ def clamp_salary_multiplier(multiplier: float) -> float:
 # with the worker protection laws, which raise the least pay workers accept; see game_presets.
 # Cut 10% on 7 December 2026; raised 30% with the other recurring costs on 18 December 2026.)
 BASE_SALARIES = {
-    "Engineer": 691.98046875 * 0.85 * 1.2 * 0.5 * 0.9 * 1.3 * 1.2 * 1.5 * 0.6 * 0.9,   # (x1.2, then x1.5, with the recurring costs on 20 December 2026; cut 40% on 24 December 2026, and 10% on 28 December 2026)
-    "Construction Worker": 922.640625 * 0.85 * 1.2 * 0.5 * 0.9 * 1.3 * 1.2 * 1.5 * 0.6 * 0.9,   # (x1.2, then x1.5, with the recurring costs on 20 December 2026; cut 40% on 24 December 2026, and 10% on 28 December 2026)
-    "Maintenance Worker": 345.990234375 * 0.85 * 1.2 * 0.5 * 0.9 * 1.3 * 1.2 * 1.5 * 0.6 * 0.9,   # (x1.2, then x1.5, with the recurring costs on 20 December 2026; cut 40% on 24 December 2026, and 10% on 28 December 2026)
-    "Lawyer": 2767.921875 * 0.85 * 1.2 * 0.5 * 0.9 * 1.3 * 1.2 * 1.5 * 0.6 * 0.9,   # (x1.2, then x1.5, with the recurring costs on 20 December 2026; cut 40% on 24 December 2026, and 10% on 28 December 2026)
+    "Engineer": RECURRING_COST_LEVEL * 691.98046875 * 0.85 * 1.2 * 0.5 * 0.9 * 1.3 * 1.2 * 1.5 * 0.6 * 0.9,   # (x1.2, then x1.5, with the recurring costs on 20 December 2026; cut 40% on 24 December 2026, and 10% on 28 December 2026)
+    "Construction Worker": RECURRING_COST_LEVEL * 922.640625 * 0.85 * 1.2 * 0.5 * 0.9 * 1.3 * 1.2 * 1.5 * 0.6 * 0.9,   # (x1.2, then x1.5, with the recurring costs on 20 December 2026; cut 40% on 24 December 2026, and 10% on 28 December 2026)
+    "Maintenance Worker": RECURRING_COST_LEVEL * 345.990234375 * 0.85 * 1.2 * 0.5 * 0.9 * 1.3 * 1.2 * 1.5 * 0.6 * 0.9,   # (x1.2, then x1.5, with the recurring costs on 20 December 2026; cut 40% on 24 December 2026, and 10% on 28 December 2026)
+    "Lawyer": RECURRING_COST_LEVEL * 2767.921875 * 0.85 * 1.2 * 0.5 * 0.9 * 1.3 * 1.2 * 1.5 * 0.6 * 0.9,   # (x1.2, then x1.5, with the recurring costs on 20 December 2026; cut 40% on 24 December 2026, and 10% on 28 December 2026)
 }
 
 ENGINEER = WorkerType("Engineer", base_salary=BASE_SALARIES["Engineer"], description="Required to operate trainsets")
@@ -133,5 +135,9 @@ class WorkerRental:
             self.strike_warned_year = None
 
     def will_strike_next_turn(self, current_year: int) -> bool:
-        """Underpaid and not already striking: they strike at a later year end unless paid more."""
-        return self.strike_turns_remaining <= 0 and self.is_underpaid()
+        """At the end of ``current_year``: underpaid and not already striking, so they strike at a
+        later year end unless paid more. Not those warned in an earlier turn: their strike starts at this
+        very year end (advance_turn), too late for another warning."""
+        warned_year = getattr(self, 'strike_warned_year', None)
+        return (self.strike_turns_remaining <= 0 and self.is_underpaid()
+                and (warned_year is None or warned_year >= current_year))

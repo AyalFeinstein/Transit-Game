@@ -13,6 +13,8 @@ from engineio.payload import Payload as _EngineIOPayload
 # Over HTTP polling many messages travel in one request (a quick turn sends dozens of moves);
 # engine.io refuses requests with more than 16 by default, which would drop those moves.
 _EngineIOPayload.max_decode_packets = max(_EngineIOPayload.max_decode_packets, 2000)
+import memory_care
+memory_care.few_pools()   # (before any thread starts)
 from operations import Operations
 from game import Game
 
@@ -827,6 +829,7 @@ def advance_year_now(ui, game):
             }
         # Use the proper advance_year_complete method which handles all year-end logic
         result = ui.advance_year_complete(old_year)
+        memory_care.give_back()
         # AIs that spawn after turn 1 get to take actions in the same round
         if result and result.get('new_ai_spawned'):
             new_info = result['new_ai_spawned']

@@ -7,12 +7,16 @@ Follows standardized preset format for easy customization."""
 MAP_NAME = "New York Metropolitan Zone"
 # Every town with its own census history and map cells (see population_areas.py).
 POPULATION_AREAS_FILE = 'ny_metro_town_populations.json'
-REPLACED_BY = "ny_metro_historic"   # (new games get the streets of their year; this one stays for old saves)
+REPLACED_BY = "ny_metro_wide"   # (new games get the streets of their year; this one stays for old saves)
 # The NYC street data covers only the five boroughs: the streets of the rest of the map (Long
 # Island, Westchester, New Jersey, Connecticut) come from this file, made by
 # generate_ny_metro_outer_roads_from_osm.py from OpenStreetMap.
 EXTRA_ROAD_DATA_FILES = ('ny_metro_outer_roads_osm.json.gz',)
 MAP_ID = "ny_metro"
+# Map cells added past this map's edges: (west, south, east, north). map_presets_ny_metro_large
+# and _wide (the map new games get) load this file again with their own; this one's size never changes, as
+# older saves keep their places in its cells.
+EXTRA_CELLS = globals().get('EXTRA_CELLS', (0, 0, 0, 0))
 # Preselected in the new-game dialog
 NEW_GAME_DEFAULT = False
 # The map view opens (and re-centers on refresh) over Midtown Manhattan
@@ -59,16 +63,18 @@ def get_ny_metro_grid_origin() -> tuple[float, float]:
     """Southwest grid origin aligned with the NYC map for 1:1 cell spacing."""
     from nyc_city_data import get_nyc_bounds
     nyc = get_nyc_bounds()
-    return nyc['min_lat'], MORRISTOWN_LON
+    cell_lat, cell_lon = get_nyc_matched_cell_degrees()
+    return nyc['min_lat'] - EXTRA_CELLS[1] * cell_lat, MORRISTOWN_LON - EXTRA_CELLS[0] * cell_lon
 
 
 def compute_ny_metro_grid_dimensions() -> tuple[int, int]:
     """Grid size from geographic span and NYC-matched cell size."""
     cell_lat, cell_lon = get_nyc_matched_cell_degrees()
-    origin_lat, origin_lon = get_ny_metro_grid_origin()
-    width = int(round((MONTAUK_LON - origin_lon) / cell_lon))
-    height = int(round((METRO_NORTH_LAT - origin_lat) / cell_lat))
-    return max(50, width), max(50, height)
+    from nyc_city_data import get_nyc_bounds
+    width = int(round((MONTAUK_LON - MORRISTOWN_LON) / cell_lon))
+    height = int(round((METRO_NORTH_LAT - get_nyc_bounds()['min_lat']) / cell_lat))
+    west, south, east, north = EXTRA_CELLS
+    return max(50, width) + west + east, max(50, height) + south + north
 
 
 _METRO_GRID_W, _METRO_GRID_H = compute_ny_metro_grid_dimensions()
@@ -84,6 +90,12 @@ NY_METRO_BOUNDS = {
     'width': _METRO_GRID_W,
     'height': _METRO_GRID_H,
 }
+if any(EXTRA_CELLS):   # (its edges are those of its cells)
+    _cell_lat, _cell_lon = get_nyc_matched_cell_degrees()
+    NY_METRO_BOUNDS.update(
+        min_lon=_GRID_ORIGIN_LON, max_lat=_GRID_ORIGIN_LAT + _METRO_GRID_H * _cell_lat,
+        max_lon=_GRID_ORIGIN_LON + _METRO_GRID_W * _cell_lon,
+        center_lat=_GRID_ORIGIN_LAT + _METRO_GRID_H * _cell_lat / 2, center_lon=_GRID_ORIGIN_LON + _METRO_GRID_W * _cell_lon / 2)
 
 # Open water excluded from county land cells (Hudson River uses OSM relation 2148192 instead).
 COUNTY_OPEN_WATER_AREAS = [
@@ -257,8 +269,8 @@ NY_METRO_POPULATION = {
     # of Morris, Middlesex, Somerset and Monmouth inside the map; Connecticut's Fairfield, New
     # Haven and Middlesex, and the parts of New London, Hartford, Litchfield, Tolland and
     # Windham inside it (present-day county boundaries; partial counties from their towns'
-    # counts). Orange, Putnam, Dutchess and Ulster are left out: the map has (almost) no people
-    # there. 2030-2050: NYMTC's 2055 forecast. The starting grid is scaled to the 1830 figure.
+    # counts). Orange, Putnam, Dutchess and Ulster are left out: this smaller map has (almost) no
+    # people there (map_presets_ny_metro_large.py has them). 2030-2050: NYMTC's 2055 forecast. The starting grid is scaled to the 1830 figure.
     'population_targets_by_year': {
         1830: 659_800,
         1840: 863_300,
@@ -346,6 +358,37 @@ SPECIAL_LOCATIONS = [
      'radius_km': 1.0, 'opens': 1949, 'population': {1949: 300, 1990: 4000, 2020: 6000}},
     {'name': 'Tweed New Haven Airport', 'kind': 'airport', 'symbol': '\u2708', 'lat': 41.2638, 'lon': -72.8868,
      'radius_km': 0.8, 'opens': 1931, 'population': {1931: 200, 1970: 2000, 2020: 2500}},
+]
+
+from nyc_city_data import HYPOTHETICAL_LOCATIONS as _CITY_HYPOTHETICAL_LOCATIONS
+HYPOTHETICAL_LOCATIONS = [
+    *_CITY_HYPOTHETICAL_LOCATIONS,
+    {'name': 'Bridgeport Harbor Terminal', 'kind': 'port', 'symbol': '\u2693', 'lat': 41.17, 'lon': -73.18, 'radius_km': 0.6,
+     'hypothetical': True, 'opens': 1855, 'population': {1855: 400, 1920: 5000, 2020: 3000}},
+    {'name': 'Port Jefferson Ocean Terminal', 'kind': 'port', 'symbol': '\u2693', 'lat': 40.949, 'lon': -73.069, 'radius_km': 0.6,
+     'hypothetical': True, 'opens': 1880, 'population': {1880: 300, 1930: 4000, 2020: 3000}},
+    {'name': 'Perth Amboy Container Port', 'kind': 'port', 'symbol': '\u2693', 'lat': 40.512, 'lon': -74.262, 'radius_km': 0.8,
+     'hypothetical': True, 'opens': 1960, 'population': {1960: 2000, 2020: 8000}},
+    {'name': 'Palisades Pleasure Park at Nyack', 'kind': 'amusement', 'symbol': '\u2638', 'lat': 41.085, 'lon': -73.92, 'radius_km': 0.6,
+     'hypothetical': True, 'opens': 1895, 'population': {1895: 1000, 1930: 5000, 2020: 3000}},
+    {'name': 'Newark Exchange Towers', 'kind': 'office', 'symbol': '\u265c', 'lat': 40.736, 'lon': -74.171, 'radius_km': 0.4,
+     'hypothetical': True, 'opens': 1925, 'population': {1925: 5000, 1970: 18000, 2020: 22000}},
+    {'name': 'Stamford Trade Center', 'kind': 'office', 'symbol': '\u265c', 'lat': 41.053, 'lon': -73.539, 'radius_km': 0.4,
+     'hypothetical': True, 'opens': 1970, 'population': {1970: 5000, 2020: 15000}},
+    {'name': 'Long Wharf Trade Center', 'kind': 'office', 'symbol': '\u265c', 'lat': 41.298, 'lon': -72.92, 'radius_km': 0.4,
+     'hypothetical': True, 'opens': 1968, 'population': {1968: 5000, 2020: 14000}},
+    {'name': 'Hempstead Plains Airport', 'kind': 'airport', 'symbol': '\u2708', 'lat': 40.727, 'lon': -73.597, 'radius_km': 1.4,
+     'hypothetical': True, 'opens': 1930, 'population': {1930: 800, 1960: 12000, 2020: 30000}},
+    {'name': 'Morristown International Airport', 'kind': 'airport', 'symbol': '\u2708', 'lat': 40.799, 'lon': -74.415, 'radius_km': 1.4,
+     'hypothetical': True, 'opens': 1946, 'population': {1946: 500, 1980: 10000, 2020: 22000}},
+    {'name': 'Calverton International Airport', 'kind': 'airport', 'symbol': '\u2708', 'lat': 40.915, 'lon': -72.793, 'radius_km': 1.6,
+     'hypothetical': True, 'opens': 1965, 'population': {1965: 1000, 1990: 8000, 2020: 20000}},
+    {'name': 'Raritan Stadium', 'kind': 'stadium', 'symbol': '\u26be', 'lat': 40.5, 'lon': -74.44, 'radius_km': 0.4,
+     'hypothetical': True, 'opens': 1935, 'population': {1935: 25000, 2020: 35000}},
+    {'name': 'Silk City Stadium', 'kind': 'stadium', 'symbol': '\u26be', 'lat': 40.915, 'lon': -74.178, 'radius_km': 0.4,
+     'hypothetical': True, 'opens': 1932, 'population': {1932: 25000, 2020: 35000}},
+    {'name': 'Naugatuck Valley Stadium', 'kind': 'stadium', 'symbol': '\u26be', 'lat': 41.552, 'lon': -73.045, 'radius_km': 0.4,
+     'hypothetical': True, 'opens': 1950, 'population': {1950: 22000, 2020: 25000}},
 ]
 
 # High ground straight commuter-rail segments must go around: the city's, plus the region's
@@ -687,7 +730,7 @@ def is_metro_water_location(lat: float, lon: float) -> bool:
 def get_ferry_segment_points_for_ai(game_map, current_year: int, max_points: int = 12, existing_line_routes=None, rng=None, start_near=None) -> list:
     """Ferry route candidates over this map's harbours, rivers and sounds (for AI ferry companies)."""
     from map_preset_utils import ai_ferry_segment_candidates
-    return ai_ferry_segment_candidates('ny_metro', get_ny_metro_bounds(), game_map, max_points=max_points, rng=rng,
+    return ai_ferry_segment_candidates(MAP_ID, get_ny_metro_bounds(), game_map, max_points=max_points, rng=rng,
                                        start_near=start_near)
 
 
@@ -1092,6 +1135,20 @@ _REGION_NEIGHBORHOOD_NAMES = (
 )
 
 # The city's neighbourhoods plus the surrounding towns and theirs.
+# Places a town may grow around with counterfactual population, and how many a game gets.
+from nyc_city_data import POPULATION_CENTERS as _CITY_POPULATION_CENTERS, LARGEST_CENTER_PEOPLE
+POPULATION_CENTERS = _CITY_POPULATION_CENTERS + (
+    ("Newark", 40.7357, -74.1724), ("Jersey City", 40.7178, -74.0431), ("Paterson", 40.9168, -74.1718),
+    ("Elizabeth", 40.6640, -74.2107), ("New Brunswick", 40.4862, -74.4518), ("Perth Amboy", 40.5068, -74.2654),
+    ("Hackensack", 40.8859, -74.0435), ("Plainfield", 40.6337, -74.4074), ("Morristown", 40.7968, -74.4815),
+    ("Yonkers", 40.9312, -73.8988), ("White Plains", 41.0340, -73.7629), ("New Rochelle", 40.9115, -73.7824),
+    ("Tarrytown", 41.0762, -73.8587), ("Nyack", 41.0907, -73.9179), ("Stamford", 41.0534, -73.5387),
+    ("Norwalk", 41.1177, -73.4082), ("Bridgeport", 41.1792, -73.1894), ("New Haven", 41.3083, -72.9279),
+    ("Danbury", 41.3948, -73.4540), ("Waterbury", 41.5582, -73.0515), ("Hempstead", 40.7062, -73.6187),
+    ("Freeport", 40.6576, -73.5832), ("Huntington", 40.8682, -73.4257), ("Port Jefferson", 40.9465, -73.0693),
+    ("Patchogue", 40.7657, -73.0151), ("Riverhead", 40.9170, -72.6620),
+)
+POPULATION_CENTER_COUNT = 10
 PLACE_NAMES = _CITY_PLACE_NAMES + _REGION_PLACE_NAMES + _MORE_REGION_PLACE_NAMES + _REGION_NEIGHBORHOOD_NAMES
 
 # Counties and regions, used when no named place is near.
