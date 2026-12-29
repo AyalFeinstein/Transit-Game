@@ -247,7 +247,8 @@ async def connect(sid, environ, auth=None):
         import uuid
         cid = uuid.uuid4().hex
     client_ids[sid] = cid
-    await sio.emit('connected', {'message': 'Connected to GoCommuter server', 'client_id': cid}, room=sid)
+    await sio.emit('connected', {'message': 'Connected to GoCommuter server', 'client_id': cid, 'sid': sid},
+                   room=sid)
     # Send current game settings to new client (it keeps its own setup while nobody has changed them)
     await sio.emit('settings_updated', dict(game_settings, _customized=settings_customized), room=sid)
     await _seat_returning_client(sid)
