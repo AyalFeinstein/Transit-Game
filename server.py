@@ -131,7 +131,8 @@ async def start_session(creator_sid: str, player_names: list, operations_kwargs:
     ui = await asyncio.to_thread(build_operations, player_names, operations_kwargs)
     game = ui.get_game()
     seats = human_seats(game)
-    players = dict(zip(client_sids, seats))
+    # (Someone may have left while the game was being built.)
+    players = dict(zip([c for c in client_sids if c in connected_clients], seats))
     import uuid
     session_id = str(uuid.uuid4())
     game_sessions[session_id] = {
@@ -283,9 +284,56 @@ async def _broadcast_lobby() -> None:
     seated = {c for session in game_sessions.values() for c in session['players']}
     clients = [{'id': (client_ids.get(c) or c)[:6], 'sid': c, 'in_game': c in seated} for c in connected_clients]
     try:
-        await sio.emit('lobby_players', {'count': len(clients), 'clients': clients}, room=None)
+        await sio.emit('lobby_players', {'count': len(clients), 'clients': clients,
+                                        'game_running': _running_game() is not None}, room=None)
     except Exception as e:
         print(f"Could not send the lobby: {e}")
+
+
+def _running_game() -> str | None:
+    """The newest game somebody is playing (not over yet), or None."""
+    for session_id, session in reversed(list(game_sessions.items())):
+        if session['players'] and not session['ui'].is_game_over():
+            return session_id
+    return None
+
+
+def _free_seats(session: dict) -> list[int]:
+    """Human seats nobody plays; seats of players who left stay theirs, so they can come back."""
+    taken = set(session['players'].values()) | set(session.setdefault('seat_owners', {}).values())
+    return [i for i in human_seats(session['game']) if i not in taken]
+
+
+_starting_game = False   # (a game is being built: it takes seconds)
+
+
+async def _start_or_join(sid, player_names: list, operations_kwargs: dict) -> None:
+    """Start Game: everyone connected plays one game. While one is being built or played, Start
+    Game never makes a second one (a different map): the player joins the one there is."""
+    global _starting_game
+    if _starting_game:
+        return   # (whoever is connected gets that game as soon as it is ready)
+    if any(sid in session['players'] for session in game_sessions.values()):
+        return   # (a second click)
+    running = _running_game()
+    if running is not None:
+        await _join(sid, running)
+    else:
+        _starting_game = True
+        try:
+            started = await _start_for_connected_clients(sid, player_names, operations_kwargs)
+        finally:
+            _starting_game = False
+        if started is not None:
+            # Players who connected while the game was being built.
+            for c in list(connected_clients):
+                if any(c in session['players'] for session in game_sessions.values()):
+                    continue
+                free = _free_seats(game_sessions[started])
+                if not free:
+                    break
+                await _seat(c, started, free[0], rejoined=False)
+    await _broadcast_lobby()
 
 
 async def _start_for_connected_clients(sid, player_names: list, operations_kwargs: dict):
@@ -312,7 +360,29 @@ async def _start_for_connected_clients(sid, player_names: list, operations_kwarg
         }, room=sid)
         return
     # Players take the human seats in the order they connected (as every lobby window shows).
-    await start_session(sid, player_names, operations_kwargs, clients)
+    return await start_session(sid, player_names, operations_kwargs, clients)
+
+
+async def _join(sid, session_id: str) -> None:
+    """Seat a client in a running game: its own company if it played before, else a free seat."""
+    session = game_sessions[session_id]
+    if sid in session['players']:
+        if not session.get('advancing_year'):
+            await _send_game_created(sid, session_id, rejoined=True)
+        return
+    own_seat = session.setdefault('seat_owners', {}).get(client_ids.get(sid))
+    if own_seat is not None and own_seat not in session['players'].values():
+        await _seat(sid, session_id, own_seat, rejoined=True)
+        return
+    free = _free_seats(session)
+    if not free:
+        await sio.emit('error', {
+            'message': 'The game running on this server has no free company for you. The player who started '
+                       'it can type /addhuman and a name in the chat to add one; then press Start Game '
+                       'again to join.',
+        }, room=sid)
+        return
+    await _seat(sid, session_id, free[0], rejoined=False)
 
 
 @sio.event
@@ -325,30 +395,9 @@ async def join_game(sid, data):
             await sio.emit('error', {'message': 'Game session not found'}, room=sid)
             return
         
-        session = game_sessions[session_id]
-        game = session['game']
-        if sid in session['players']:
-            if not session.get('advancing_year'):
-                await _send_game_created(sid, session_id, rejoined=True)
-            return
-        connected_player_ids = set(session['players'].values())
-        owners = session.setdefault('seat_owners', {})
-        own_seat = owners.get(client_ids.get(sid))
-        if own_seat is not None and own_seat not in connected_player_ids:
-            await _seat(sid, session_id, own_seat, rejoined=True)
-            return
-        # Seats of players who left stay theirs, so they can come back to their company.
-        reserved = set(owners.values())
-        available_slots = [i for i in human_seats(game)
-                           if i not in connected_player_ids and i not in reserved]
-        if not available_slots:
-            message = 'Game is full'
-            if reserved - connected_player_ids:
-                message += ' (the free companies are kept for the players who left)'
-            await sio.emit('error', {'message': message}, room=sid)
-            return
-        await _seat(sid, session_id, available_slots[0], rejoined=False)
-        
+        await _join(sid, session_id)
+        await _broadcast_lobby()
+
     except Exception as e:
         print(f"Error joining game: {e}")
         await sio.emit('error', {'message': str(e)}, room=sid)
@@ -1186,7 +1235,8 @@ async def update_setting(sid, data):
 
 @sio.event
 async def start_game(sid, data):
-    """Start a game for every connected client with the starting client's settings."""
+    """Start a game for every connected client with the starting client's settings, or join the
+    game already running."""
     try:
         data = data or {}
         player_names = data.get('player_names') or game_settings.get('player_names', ['Player1', 'Player2'])
@@ -1200,7 +1250,7 @@ async def start_game(sid, data):
         }
         if 'ai_player_indices' in data:
             operations_kwargs = {**operations_kwargs, 'ai_player_indices': data.get('ai_player_indices') or []}
-        await _start_for_connected_clients(sid, list(player_names), operations_kwargs)
+        await _start_or_join(sid, list(player_names), operations_kwargs)
     except Exception as e:
         import traceback
         traceback.print_exc()
