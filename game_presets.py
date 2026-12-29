@@ -1936,13 +1936,16 @@ def quality_ride_time_factor(quality) -> float:
 # A smooth curve through these years; flat after the last.
 # (24 December 2026: one curve that rises every year. Multipliers on top of it, 1.5x to 1844, half
 # in 1850-1869 and three quarters in 1870-1889, had made it start at 2.25%, drop by half around
-# 1850 and jump around 1870 and 1890. The second era (1850-1899) was then lowered by about a third.)
+# 1850 and jump around 1870 and 1890. The second era (1850-1899) was then lowered by about a third.
+# 29 December 2026: more commuters before 1900, to make the early game livelier: 1830 1.2% -> 1.8%,
+# 1850 1.3% -> 2.2%, 1870 1.8% -> 3.2%, 1885 3.6% -> 5.5%; unchanged from 1900.)
 TRIP_MAKING_SHARE_BY_YEAR = {
-    1830: 0.012,
-    1850: 0.013,
-    1870: 0.018,
-    1885: 0.036,
+    1830: 0.018,
+    1850: 0.022,
+    1870: 0.032,
+    1885: 0.055,
     1900: 0.10,
+    1910: 0.135,   # (keeps 1900-1930 as it was)
     1930: 0.20,
     1960: 0.30,
 }

@@ -8431,17 +8431,9 @@ class MainWindow(QMainWindow):
         """'Assign to Line' drop-down menu of a spare vehicle: the company's lines of its kind;
         choosing one puts the vehicle on it at once. ``move`` is 'assign_trainset' or
         'assign_vehicle' (buses, ferries and boats)."""
-        button = QPushButton("Assign to Line")
-        button.setToolTip("Choose the line it will run on.")
-        menu = QMenu(button)
-        button.setMenu(menu)
-
-        def note(text):
-            menu.addAction(text).setEnabled(False)
-
-        def fill():
-            # (made when opened: lines and engineers change)
-            menu.clear()
+        def fill(menu):
+            def note(text):
+                menu.addAction(text).setEnabled(False)
             ops = self.operations
             names, kind = self._lines_for_vehicle(vehicle, player, move)
             if not names:
@@ -8453,16 +8445,12 @@ class MainWindow(QMainWindow):
             lines = ops.get_map_lines() or {}
             loco = getattr(vehicle, 'locomotive', None)
             for name in names:
-                missing = [text for need, has, text in (
-                    ('needs_overhead_wire', 'has_overhead_wire', "no overhead wire"),
-                    ('needs_third_rail', 'has_third_rail', "no third rail"),
-                ) if getattr(loco, need, False) and not getattr(lines.get(name), has, False)]
-                text = name + (f" ({', '.join(missing)})" if missing else "")
+                missing = self._line_lacks_power_for(loco, lines.get(name))
+                text = name + (f" ({missing})" if missing else "")
                 action = menu.addAction(text.replace('&', '&&'))
                 action.setEnabled(free > 0 and not missing)
                 action.triggered.connect(lambda _=False, n=name: self._assign_to_line(vehicle, player, move, n))
-        menu.aboutToShow.connect(fill)
-        return button
+        return self._menu_button("Assign to Line", "Choose the line it will run on.", fill)
 
     def _lines_for_vehicle(self, vehicle, player, move: str) -> tuple:
         """(names of the company's lines the vehicle can run on, what kind they are)."""
@@ -8486,174 +8474,140 @@ class MainWindow(QMainWindow):
         # (once the menu, which is part of the list, has closed)
         QTimer.singleShot(0, lambda: self._refresh_assets_now('DisplayRollingStockInfo', player))
 
-    def on_modify_trainset_for_trainset(self, trainset, player):
-        """Modify trainset: swap locomotive, add/remove railcars, or disassemble entirely."""
-        current_player = self.operations.get_current_player(self.current_player_index)
-        if not current_player or self.operations.get_player_id(current_player) != self.operations.get_player_id(player):
-            current_player = player
-        if trainset not in self.operations.get_player_trainsets(current_player):
-            QMessageBox.information(self, "No Trainsets", "This trainset is no longer available.")
-            return
+    @staticmethod
+    def _menu_button(text: str, tip: str, fill) -> QPushButton:
+        """A button that opens a drop-down menu, made by ``fill(menu)`` each time it is opened
+        (what it offers changes)."""
+        button = QPushButton(text)
+        button.setToolTip(tip)
+        menu = QMenu(button)
+        button.setMenu(menu)
 
-        try:
-            info = self.operations.get_modify_trainset_info(current_player, trainset)
-        except ValueError as e:
-            QMessageBox.warning(self, "Modify Trainset", str(e))
-            return
+        def refill():
+            menu.clear()
+            fill(menu)
+        menu.aboutToShow.connect(refill)
+        return button
 
-        loco = info.get('locomotive')
-        loco_name = self.operations.get_trainset_locomotive_name(trainset)
-        cars = info.get('cars') or []
-        max_cars = info.get('max_cars', 5)
+    def _trainset_menu_buttons(self, trainset, player) -> list:
+        """The Locomotive menu (swap in a spare one) and Railcars menu (add a spare car, take one
+        off, take the train apart) of a trainset. None for a multiple unit: it cannot change."""
+        if getattr(trainset, 'self_contained', False):
+            return []
+        ops = self.operations
 
-        dlg = QDialog(self)
-        dlg.setWindowTitle("Modify Trainset")
-        dlg.setGeometry(220, 220, 520, 420)
-        layout = QVBoxLayout()
-        layout.addWidget(QLabel(f"<b>{loco_name}</b> — {len(cars)}/{max_cars} railcars, capacity {self.operations.get_trainset_capacity(trainset)}"))
-        if cars:
-            car_names = ", ".join(self.operations.get_vehicle_name(c) for c in cars)
-            layout.addWidget(QLabel(f"Railcars: {car_names}"))
-        else:
-            layout.addWidget(QLabel("Railcars: none"))
+        def note(menu, text):
+            menu.addAction(text).setEnabled(False)
 
-        # Replace locomotive
-        compat_locos = info.get('compatible_locomotives') or []
-        loco_combo = None
-        if compat_locos:
-            loco_row = QHBoxLayout()
-            loco_row.addWidget(QLabel("Replace locomotive:"))
-            loco_combo = QComboBox()
-            for l in compat_locos:
-                loco_combo.addItem(getattr(l, 'name', 'Locomotive'), l)
-            loco_row.addWidget(loco_combo)
-            replace_loco_btn = QPushButton("Replace")
-            loco_row.addWidget(replace_loco_btn)
-            layout.addLayout(loco_row)
+        def info_of(menu):
+            try:
+                return ops.get_modify_trainset_info(player, trainset)
+            except ValueError as e:
+                note(menu, str(e))
+                return None
 
-            def do_replace_loco():
-                new_loco = loco_combo.currentData()
-                if not new_loco:
-                    return
-                try:
-                    result = self.operations.submit_move(current_player, 'replace_locomotive', trainset=trainset, new_locomotive=new_loco)
-                    self.add_message(
-                        f"Locomotive replaced: {result['old_locomotive_name']} → {result['new_locomotive_name']}"
-                    )
-                    QMessageBox.information(
-                        dlg, "Locomotive Replaced",
-                        f"Swapped to {result['new_locomotive_name']}.\nCapacity: {result['capacity']}",
-                    )
-                    dlg.close()
-                    self._refresh_assets_now('DisplayRollingStockInfo', current_player)
-                except Exception as e:
-                    QMessageBox.warning(dlg, "Cannot Replace Locomotive", str(e))
+        def by_kind(vehicles, text):
+            """[(text with the count, one of them)], alike vehicles together."""
+            kinds = {}
+            for v in vehicles:
+                kinds.setdefault(text(v), []).append(v)
+            return [(name + (f" × {len(vs)}" if len(vs) > 1 else ""), vs[0]) for name, vs in sorted(kinds.items())]
 
-            replace_loco_btn.clicked.connect(do_replace_loco)
+        def add(menu, text, action):
+            item = menu.addAction(text.replace('&', '&&'))
+            # (once the menu, which is part of the list, has closed)
+            item.triggered.connect(lambda _=False: QTimer.singleShot(0, action))
+            return item
 
-        # Add railcar
-        compat_cars = info.get('compatible_railcars') or []
-        if info.get('can_add_cars') and compat_cars:
-            add_row = QHBoxLayout()
-            add_row.addWidget(QLabel("Add railcar:"))
-            add_car_combo = QComboBox()
-            for c in compat_cars:
-                add_car_combo.addItem(
-                    f"{self.operations.get_vehicle_name(c)} (cap {self.operations.get_vehicle_capacity(c)})", c,
-                )
-            add_row.addWidget(add_car_combo)
-            add_car_btn = QPushButton("Add")
-            add_row.addWidget(add_car_btn)
-            layout.addLayout(add_row)
+        def move(done, name, **args):
+            try:
+                result = ops.submit_move(player, name, trainset=trainset, **args)
+            except Exception as e:
+                QMessageBox.warning(self, "Change Trainset", str(e))
+                return
+            self.add_message(done(result))
+            self._refresh_assets_now('DisplayRollingStockInfo', player)
 
-            def do_add_car():
-                car = add_car_combo.currentData()
-                if not car:
-                    return
-                try:
-                    result = self.operations.submit_move(current_player, 'add_railcar', trainset=trainset, railcar=car)
-                    QMessageBox.information(
-                        dlg, "Railcar Added",
-                        f"Capacity: {result['capacity']} ({result['cars_count']}/{max_cars} cars)",
-                    )
-                    dlg.close()
-                    self._refresh_assets_now('DisplayRollingStockInfo', current_player)
-                except Exception as e:
-                    QMessageBox.warning(dlg, "Cannot Add Railcar", str(e))
+        def fill_locomotives(menu):
+            info = info_of(menu)
+            if info is None:
+                return
+            spare = info.get('compatible_locomotives') or []
+            if not spare:
+                note(menu, "No spare locomotive fits this train")
+                return
+            note(menu, "Swap for a spare:")
+            line = (ops.get_map_lines() or {}).get(ops.get_trainset_line_assignment(trainset))
+            for text, loco in by_kind(spare, lambda l: str(getattr(l, 'name', 'Locomotive'))):
+                missing = self._line_lacks_power_for(loco, line) if line is not None else ""
+                item = add(menu, text + (f" (its line has {missing})" if missing else ""), lambda l=loco: move(
+                    lambda r: f"Locomotive replaced: {r['old_locomotive_name']} → {r['new_locomotive_name']}.",
+                    'replace_locomotive', new_locomotive=l))
+                item.setEnabled(not missing)
 
-            add_car_btn.clicked.connect(do_add_car)
+        def fill_railcars(menu):
+            info = info_of(menu)
+            if info is None:
+                return
+            cars, most = info.get('cars') or [], info.get('max_cars')
 
-        # Remove railcar
-        if info.get('can_remove_cars') and cars:
-            rem_row = QHBoxLayout()
-            rem_row.addWidget(QLabel("Remove railcar:"))
-            rem_car_combo = QComboBox()
-            for c in cars:
-                rem_car_combo.addItem(self.operations.get_vehicle_name(c), c)
-            rem_row.addWidget(rem_car_combo)
-            rem_car_btn = QPushButton("Remove")
-            rem_row.addWidget(rem_car_btn)
-            layout.addLayout(rem_row)
+            def car_text(c):
+                return f"{ops.get_vehicle_name(c)} ({ops.get_vehicle_capacity(c)} seats)"
 
-            def do_remove_car():
-                car = rem_car_combo.currentData()
-                if not car:
-                    return
-                try:
-                    result = self.operations.submit_move(current_player, 'remove_railcar', trainset=trainset, railcar=car)
-                    QMessageBox.information(
-                        dlg, "Railcar Removed",
-                        f"Removed {result['railcar_name']}.\nCapacity: {result['capacity']}",
-                    )
-                    dlg.close()
-                    self._refresh_assets_now('DisplayRollingStockInfo', current_player)
-                except Exception as e:
-                    QMessageBox.warning(dlg, "Cannot Remove Railcar", str(e))
+            def changed(what):
+                return lambda r: f"{what}: {r['cars_count']}/{most} cars, capacity {r['capacity']}."
+            note(menu, f"{len(cars)} of {most} cars")
+            menu.addSeparator()
+            if info.get('can_add_cars'):
+                spare = info.get('compatible_railcars') or []
+                if not spare:
+                    note(menu, "No spare railcar fits this train")
+                for text, car in by_kind(spare, car_text):
+                    add(menu, f"Add {text}", lambda c=car: move(changed("Railcar added"), 'add_railcar', railcar=c))
+            else:
+                note(menu, "The train is full")
+            if cars:
+                menu.addSeparator()
+                for text, car in by_kind(cars, car_text):
+                    add(menu, f"Remove {text}",
+                        lambda c=car: move(changed("Railcar removed"), 'remove_railcar', railcar=c))
+            menu.addSeparator()
+            add(menu, "Take Train Apart", lambda: self._take_trainset_apart(trainset, player))
 
-            rem_car_btn.clicked.connect(do_remove_car)
+        buttons = [self._menu_button("Locomotive", "Swap its locomotive for a spare one.", fill_locomotives)]
+        if getattr(ops.get_trainset_locomotive(trainset), 'can_have_railcars', True):
+            buttons.append(self._menu_button("Railcars", "Add or remove railcars, or take the train apart.", fill_railcars))
+        return buttons
 
-        layout.addWidget(QLabel(""))
-        disassemble_btn = QPushButton("Disassemble Entire Trainset")
-        # A self-contained unit is its own trainset: there is nothing to take apart (a multiple
-        # unit's size was fixed when it was bought).
-        if info.get('self_contained'):
-            layout.addWidget(QLabel("Multiple unit: its size was set when it was bought and cannot change."))
-        elif loco is not None and getattr(loco, 'can_have_railcars', True):
-            layout.addWidget(disassemble_btn)
+    @staticmethod
+    def _line_lacks_power_for(locomotive, line) -> str:
+        """What the line lacks that the locomotive needs ('no overhead wire'...), '' if nothing."""
+        return ", ".join(text for need, has, text in (
+            ('needs_overhead_wire', 'has_overhead_wire', "no overhead wire"),
+            ('needs_third_rail', 'has_third_rail', "no third rail"),
+        ) if getattr(locomotive, need, False) and not getattr(line, has, False))
 
-        btn_layout = QHBoxLayout()
-        close_btn = QPushButton("Close")
-        btn_layout.addStretch()
-        btn_layout.addWidget(close_btn)
-        layout.addLayout(btn_layout)
-        dlg.setLayout(layout)
-
-        def do_disassemble():
-            line_name = self.operations.get_trainset_line_assignment(trainset)
-            if line_name:
-                reply = QMessageBox.question(
-                    dlg, "Trainset Assigned",
-                    f"This trainset is assigned to line '{line_name}'. Disassembling will unassign it. Continue?",
-                    QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-                )
-                if reply != QMessageBox.StandardButton.Yes:
-                    return
-                self.operations.submit_move(current_player, 'unassign_trainset', trainset=trainset)
-            locomotive = self.operations.get_trainset_locomotive(trainset)
-            railcars = list(self.operations.get_trainset_cars(trainset))
-            self.operations.submit_move(current_player, 'disassemble_trainset', trainset=trainset)
-            self.add_message("Trainset disassembled.")
-            QMessageBox.information(
-                dlg, "Trainset Disassembled",
-                f"Locomotive: {locomotive.name if locomotive else 'None'}\n"
-                f"Railcars returned: {len(railcars)}",
+    def _take_trainset_apart(self, trainset, player) -> None:
+        """Its locomotive and railcars become spares."""
+        line_name = self.operations.get_trainset_line_assignment(trainset)
+        if line_name:
+            reply = QMessageBox.question(
+                self, "Trainset Assigned",
+                f"This trainset is assigned to line '{line_name}'. Taking it apart will unassign it. Continue?",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
             )
-            dlg.close()
-            self._refresh_assets_now('DisplayRollingStockInfo', current_player)
-
-        disassemble_btn.clicked.connect(do_disassemble)
-        close_btn.clicked.connect(dlg.close)
-        dlg.exec()
+            if reply != QMessageBox.StandardButton.Yes:
+                return
+        cars = len(self.operations.get_trainset_cars(trainset))
+        try:
+            if line_name:
+                self.operations.submit_move(player, 'unassign_trainset', trainset=trainset)
+            self.operations.submit_move(player, 'disassemble_trainset', trainset=trainset)
+        except Exception as e:
+            QMessageBox.warning(self, "Take Train Apart", str(e))
+        else:
+            self.add_message(f"Trainset taken apart: its locomotive and {cars} railcar(s) are spares now.")
+        self._refresh_assets_now('DisplayRollingStockInfo', player)
 
     def on_unassign_trainset_for_trainset(self, trainset, player):
         """Unassign this trainset from its line."""
@@ -13482,11 +13436,8 @@ Static map (PyQt6-WebEngine not available). Run: poetry install && poetry run py
                         trainset_layout.addWidget(change_line_btn)
                     else:
                         trainset_layout.addWidget(self._assign_to_line_button(ts, player, 'assign_trainset'))
-                    modify_btn = QPushButton("Modify")
-                    def make_modify_handler(t, p):
-                        return lambda: self.on_modify_trainset_for_trainset(t, p)
-                    modify_btn.clicked.connect(make_modify_handler(ts, player))
-                    trainset_layout.addWidget(modify_btn)
+                    for menu_btn in self._trainset_menu_buttons(ts, player):
+                        trainset_layout.addWidget(menu_btn)
                     sell_btn = QPushButton("Sell")
                     def make_sell_handler(t, p):
                         return lambda: self.on_sell_trainset_from_rolling_stock(t, p)
