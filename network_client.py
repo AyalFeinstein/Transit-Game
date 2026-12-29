@@ -95,6 +95,7 @@ class NetworkClient(QObject):
         self.player_id: Optional[int] = None
         self.player_name: Optional[str] = None
         self.connected_flag = False
+        self.server_sid: Optional[str] = None  # the server's id for this connection (sio.sid is another id)
         self.client_id: Optional[str] = None  # set on first connect (persistent_client_id)
         # Game-changing actions sent but not yet answered by the server (their numbers). While
         # any are pending, state broadcasts made before them are not adopted (they would undo
@@ -182,6 +183,7 @@ class NetworkClient(QObject):
         @self.sio.on('connected')
         def on_connected(data):
             print(f"Server message: {data}")
+            self.server_sid = (data or {}).get('sid')
             server_id = (data or {}).get('client_id')
             if isinstance(server_id, str) and server_id:
                 self.client_id = server_id  # the server's id for us if it did not take ours
