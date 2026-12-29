@@ -924,7 +924,7 @@ def install_ok_only_popups_as_messages():
             setattr(QMessageBox, kind, staticmethod(_ok_only_popup_as_message(kind)))
 
 
-# The lists in Assets (Lines, Workers, Rolling Stock) are not made again while the player is clicking,
+# The lists in Assets (Lines, rolling stock, Workers) are not made again while the player is clicking,
 # only once there has been no click for this long.
 ASSETS_REFRESH_QUIET_SECONDS = 5.0
 
@@ -946,7 +946,7 @@ class _ClickWatcher(QObject):
 
     def seconds_to_wait(self) -> float:
         """How long until there was no click for ASSETS_REFRESH_QUIET_SECONDS (0: now)."""
-        if QGuiApplication.mouseButtons() != Qt.MouseButton.NoButton:
+        if QGuiApplication.mouseButtons() != Qt.MouseButton.NoButton or QApplication.activePopupWidget() is not None:
             return ASSETS_REFRESH_QUIET_SECONDS
         return max(0.0, self.last_click + ASSETS_REFRESH_QUIET_SECONDS - time.monotonic())
 
@@ -3360,7 +3360,7 @@ class MainWindow(QMainWindow):
         self._strip_controls_batch = getattr(self, '_strip_controls_batch', 0) + 1
         try:
             for player in players:
-                self._refresh_assets_now('DisplayRollingStockInfo', player)
+                self._refresh_assets_now('DisplayRollingStockInfo', player, with_lines=False)
             self.DisplayMarketplaceInfo()
             self.DisplayMapInfo()
             for player in players:
@@ -3486,7 +3486,7 @@ class MainWindow(QMainWindow):
             self._other_players_container.currentChanged.connect(self._on_game_session_other_subtab_changed)
             self.tabs.insertTab(1, self._other_players_container, "Other Players")
         for name in ('DisplayRollingStockInfo', 'DisplayLinesControls', 'DisplayWorkersControls'):
-            self._refresh_assets_now(name, new_player)
+            self._refresh_assets_now(name, new_player, with_lines=False)
         self.DisplayGovernmentInfo(new_player)
         try:
             self.DisplayLawInfo(new_player)
@@ -3617,6 +3617,19 @@ class MainWindow(QMainWindow):
             return (t or '').replace('&', '').strip()
 
         want = _norm_tab_title(subtab_name)
+        if want == 'Rolling Stock':
+            # (part of the Lines tab: open that and scroll to it)
+            want = 'Lines'
+            QTimer.singleShot(0, lambda pid=player_id: self._scroll_to_rolling_stock(
+                pid, (self.player_tabs_dict.get(pid) or {}).get('rolling_stock_tab')))
+        # Lines and Workers are inside Assets in the player's own tab.
+        assets, inner = d.get('assets_tab'), d.get('assets_subtabs')
+        if assets is not None and inner is not None and tabs.indexOf(assets) >= 0:
+            for j in range(inner.count()):
+                if _norm_tab_title(inner.tabText(j)) == want:
+                    inner.setCurrentIndex(j)
+                    want = _norm_tab_title(tabs.tabText(tabs.indexOf(assets)))
+                    break
         matched = False
         for j in range(tabs.count()):
             try:
@@ -3644,7 +3657,6 @@ class MainWindow(QMainWindow):
         if want == 'Map' and d.get('player_root') is not None:
             matched = True  # the map is always shown in the player's own tab
         if matched and want == 'Map':
-            from PyQt6.QtCore import QTimer
             QTimer.singleShot(50, lambda pid=player_id: self._ensure_map_web_view_ready(pid))
         # Ensure we're actually viewing the selected player's top-level tab.
         main_widget = self._player_main_tab_widget(d)
@@ -4090,12 +4102,12 @@ class MainWindow(QMainWindow):
         })
 
     def _create_player_tabs(self, player, for_other_player: bool = False):
-        """Create player tabs. When for_other_player=True: read-only, subtabs are Lines, Rolling Stock, Workers, Finance, Construction."""
+        """Create player tabs. When for_other_player=True: read-only, subtabs are Lines (with rolling stock), Workers, Finance, Construction."""
         player_id = self.operations.get_player_id(player)
         player_name = player.get_name()
         player_tabs = QTabWidget()
         player_tabs_dict = {'for_other_player': for_other_player}
-        # Assets tab: Lines, Workers, Rolling Stock combined (our player) or direct tabs (other players)
+        # Assets tab: Lines (with rolling stock) and Workers combined (our player) or direct tabs (other players)
         assets_tab = QWidget()
         assets_main_layout = QVBoxLayout()
         assets_tab.setLayout(assets_main_layout)
@@ -4105,7 +4117,12 @@ class MainWindow(QMainWindow):
         lines_tab = QWidget()
         lines_layout = QVBoxLayout()
         lines_tab.setLayout(lines_layout)
-        lines_scroll, lines_scroll_layout = _make_tab_body_scroll()
+        # One page: the company's lines, and under them its rolling stock.
+        lines_scroll, lines_page_layout = _make_tab_body_scroll()
+        lines_list = QWidget()
+        lines_scroll_layout = QVBoxLayout(lines_list)
+        lines_scroll_layout.setContentsMargins(0, 0, 0, 0)
+        lines_page_layout.addWidget(lines_list)
         if getattr(player, 'is_ai', False):
             from ai_specialties import label as specialty_label, specialties_of
             spec_names = [specialty_label(sp) for sp in specialties_of(player)]
@@ -4118,16 +4135,22 @@ class MainWindow(QMainWindow):
                 )
                 lines_layout.addWidget(spec_label)
         # The lines list (scrolls as usual) with a contents bar on the left: a button per line
-        # that scrolls to its section.
+        # that scrolls to its section, then one per section and model of the rolling stock.
         lines_body_row = QHBoxLayout()
         lines_toc_scroll = QScrollArea()
         lines_toc_scroll.setWidgetResizable(True)
-        lines_toc_scroll.setFixedWidth(170)
+        lines_toc_scroll.setFixedWidth(190)
         lines_toc_scroll.setFrameShape(QFrame.Shape.StyledPanel)
         lines_toc_widget = QWidget()
-        lines_toc_layout = QVBoxLayout(lines_toc_widget)
-        lines_toc_layout.setContentsMargins(4, 4, 4, 4)
+        toc_page_layout = QVBoxLayout(lines_toc_widget)
+        toc_page_layout.setContentsMargins(4, 4, 4, 4)
+        lines_toc_layout = QVBoxLayout()
         lines_toc_layout.setSpacing(2)
+        toc_page_layout.addLayout(lines_toc_layout)
+        rolling_stock_toc_layout = QVBoxLayout()   # (filled by _rebuild_rolling_stock_toc)
+        rolling_stock_toc_layout.setSpacing(1)
+        toc_page_layout.addLayout(rolling_stock_toc_layout)
+        toc_page_layout.addStretch()
         lines_toc_scroll.setWidget(lines_toc_widget)
         lines_toc_scroll.setVisible(not for_other_player)
         lines_body_row.addWidget(lines_toc_scroll)   # (the contents bar on the left)
@@ -4146,31 +4169,16 @@ class MainWindow(QMainWindow):
         workers_scroll, workers_scroll_layout = _make_tab_body_scroll()
         workers_layout.addWidget(workers_scroll, 1)
         assets_subtabs.addTab(workers_tab, "Workers")
-        # Rolling Stock: one page, no sub-tabs. Full trainsets first; spare locomotives and
+        # Rolling stock, under the lines. Full trainsets first; spare locomotives and
         # railcars (not in any trainset) are listed underneath them.
         rolling_stock_tab = QWidget()
-        rolling_stock_main_layout = QVBoxLayout()
-        rolling_stock_tab.setLayout(rolling_stock_main_layout)
+        rolling_stock_body_layout = QVBoxLayout(rolling_stock_tab)
+        rolling_stock_body_layout.setContentsMargins(0, 0, 0, 0)
         rolling_stock_tabs = None  # (kept for older references; there are no sub-tabs now)
-        rolling_stock_body_scroll, rolling_stock_body_layout = _make_tab_body_scroll()
-        # A contents bar on the left, like the Lines tab's: a button per section and per model
-        # that scrolls to it (filled by _rebuild_rolling_stock_toc).
-        rolling_stock_body_row = QHBoxLayout()
-        rolling_stock_toc_scroll = QScrollArea()
-        rolling_stock_toc_scroll.setWidgetResizable(True)
-        rolling_stock_toc_scroll.setFixedWidth(190)
-        rolling_stock_toc_scroll.setFrameShape(QFrame.Shape.StyledPanel)
-        rolling_stock_toc_widget = QWidget()
-        rolling_stock_toc_layout = QVBoxLayout(rolling_stock_toc_widget)
-        rolling_stock_toc_layout.setContentsMargins(4, 4, 4, 4)
-        rolling_stock_toc_layout.setSpacing(1)
-        rolling_stock_toc_scroll.setWidget(rolling_stock_toc_widget)
-        rolling_stock_toc_scroll.setVisible(not for_other_player)
-        rolling_stock_body_row.addWidget(rolling_stock_toc_scroll)
-        rolling_stock_body_row.addWidget(rolling_stock_body_scroll, 1)
-        rolling_stock_main_layout.addLayout(rolling_stock_body_row, 1)
+        lines_page_layout.addWidget(rolling_stock_tab)
+        lines_page_layout.addStretch()
         player_tabs_dict['rolling_stock_toc_layout'] = rolling_stock_toc_layout
-        player_tabs_dict['rolling_stock_scroll'] = rolling_stock_body_scroll
+        player_tabs_dict['rolling_stock_scroll'] = lines_scroll
         rolling_stock_section_headers = {}
 
         def _rolling_stock_section(title):
@@ -4189,7 +4197,10 @@ class MainWindow(QMainWindow):
         rolling_stock_trainsets_layout = QVBoxLayout()
         rolling_stock_trainsets_layout.setContentsMargins(0, 0, 0, 0)
         rolling_stock_trainsets_tab.setLayout(rolling_stock_trainsets_layout)
-        rolling_stock_body_layout.insertWidget(0, rolling_stock_trainsets_tab)
+        rolling_stock_title = QLabel("Rolling Stock")
+        rolling_stock_title.setStyleSheet("font-weight: bold; font-size: 15px; margin-top: 10px;")
+        rolling_stock_body_layout.insertWidget(0, rolling_stock_title)
+        rolling_stock_body_layout.insertWidget(1, rolling_stock_trainsets_tab)
         trainsets_header = QLabel("Trainsets")
         trainsets_header.setStyleSheet("font-weight: bold; font-size: 13px;")
         rolling_stock_trainsets_layout.addWidget(trainsets_header)
@@ -4203,12 +4214,9 @@ class MainWindow(QMainWindow):
         rolling_stock_railcars_tab, rolling_stock_railcars_layout = _rolling_stock_section(
             "Spare railcars (not in a trainset)")
         rolling_stock_railcars_content_layout = rolling_stock_railcars_layout
-        rolling_stock_body_layout.addStretch()
-        assets_subtabs.addTab(rolling_stock_tab, "Rolling Stock")
         if for_other_player:
-            # Other players: subtabs are Lines, Rolling Stock, Workers, Finance, Construction (no Assets wrapper)
+            # Other players: subtabs are Lines (with rolling stock), Workers, Finance, Construction (no Assets wrapper)
             player_tabs.addTab(lines_tab, "Lines")
-            player_tabs.addTab(rolling_stock_tab, "Rolling Stock")
             player_tabs.addTab(workers_tab, "Workers")
             other_finance_tab = self._create_finance_tab(player, player_tabs_dict, read_only=True)
             player_tabs.addTab(other_finance_tab, "Finance")
@@ -4345,11 +4353,13 @@ class MainWindow(QMainWindow):
             lines_market_btn = QPushButton("Buy Lines from the Marketplace…")
             lines_market_btn.setToolTip("Lines other companies have put up for sale.")
             lines_market_btn.clicked.connect(lambda _=False, pid=player_id: self._open_marketplace_popup(pid, 'lines'))
-            lines_layout.insertWidget(0, lines_market_btn)
             stock_market_btn = QPushButton("Buy Rolling Stock from the Marketplace…")
             stock_market_btn.setToolTip("Trainsets, locomotives, railcars, ferries, horse cars and trolleys, and resources.")
             stock_market_btn.clicked.connect(lambda _=False, pid=player_id: self._open_marketplace_popup(pid, 'rolling_stock'))
-            rolling_stock_main_layout.insertWidget(0, stock_market_btn)
+            market_row = QHBoxLayout()
+            market_row.addWidget(lines_market_btn)
+            market_row.addWidget(stock_market_btn)
+            lines_layout.insertLayout(0, market_row)
         map_tab = QWidget()
         # Create main horizontal layout: sidebar on left, map on right
         map_main_layout = QHBoxLayout()
@@ -4661,8 +4671,8 @@ class MainWindow(QMainWindow):
         player_tabs_dict['government_layout'] = gov_layout
         player_tabs_dict['assets_tab'] = assets_tab
         player_tabs_dict['assets_subtabs'] = assets_subtabs
-        # Every tab refreshes when it is opened (Assets' sub-tabs, and other players' Lines,
-        # Rolling Stock and Workers tabs, which sit directly in their company tab).
+        # Every tab refreshes when it is opened (Assets' sub-tabs, and other players' Lines
+        # and Workers tabs, which sit directly in their company tab).
         assets_subtabs.currentChanged.connect(
             lambda _i, pid=player_id: QTimer.singleShot(0, lambda: self._refresh_opened_subtab(pid)))
         player_tabs.currentChanged.connect(
@@ -7233,21 +7243,6 @@ class MainWindow(QMainWindow):
         elif hasattr(self, 'rolling_stock_trainsets_layout') and self.rolling_stock_trainsets_layout is not None:
             self.rolling_stock_trainsets_layout.addWidget(self.assemble_trainset_button)
 
-    def AssignTrainsetButton(self, layout=None):
-        self.assign_trainset_button = QPushButton("Assign Trainset to Line")
-        self.assign_trainset_button.clicked.connect(self.on_assign_trainset_clicked)
-        # Buses go on bus lines and ferries on ferry lines (the same action the AIs use).
-        self.assign_road_water_button = QPushButton("Assign Bus / Ferry to Line")
-        self.assign_road_water_button.clicked.connect(self.on_assign_road_water_vehicle_clicked)
-        if layout is not None:
-            layout.addWidget(self.assign_trainset_button)
-            layout.addWidget(self.assign_road_water_button)
-        elif hasattr(self, 'lines_layout') and self.lines_layout:
-            self.lines_layout.addWidget(self.assign_trainset_button)
-        else:
-            if hasattr(self, 'info_layout') and self.info_layout:
-                self.info_layout.addWidget(self.assign_trainset_button)
-
     def UnassignTrainsetButton(self, layout=None):
         self.unassign_trainset_button = QPushButton("Unassign Trainset from Line")
         self.unassign_trainset_button.clicked.connect(self.on_unassign_trainset_clicked)
@@ -7672,149 +7667,6 @@ class MainWindow(QMainWindow):
         cancel_btn.clicked.connect(dlg.close)
         dlg.exec()
 
-    def on_assign_road_water_vehicle_clicked(self):
-        """Put one of the company's spare buses on a bus line, or a ferry or boat on a ferry line."""
-        from line import Bus as BusLine, Ferry as FerryLine
-        from vehicle import Bus as BusVehicle
-        current_player = self.operations.get_current_player(self.current_player_index)
-        if not current_player:
-            QMessageBox.warning(self, "No Active Players", "No active players remaining.")
-            return
-        spare = self.operations.get_unassigned_road_and_water_vehicles(current_player)
-        if not spare:
-            QMessageBox.information(self, "Assign Bus / Ferry", "No spare buses or ferries. Buy them in the Marketplace.")
-            return
-        lines = self.operations.get_map().get_lines_by_name() or {}
-        own = [n for n in (self.operations.get_player_line_names(current_player) or []) if n in lines]
-        dlg = QDialog(self)
-        dlg.setWindowTitle("Assign Bus / Ferry to Line")
-        layout = QVBoxLayout(dlg)
-        layout.addWidget(QLabel("Select vehicle:"))
-        vehicle_combo = QComboBox()
-        vehicle_combo.addItems([f"{getattr(v, 'name', type(v).__name__)} ({getattr(v, 'capacity', 0)} seats)" for v in spare])
-        layout.addWidget(vehicle_combo)
-        layout.addWidget(QLabel("Select line:"))
-        line_combo = QComboBox()
-        layout.addWidget(line_combo)
-
-        def fitting_lines():
-            v = spare[vehicle_combo.currentIndex()]
-            kind = BusLine if isinstance(v, BusVehicle) else FerryLine
-            names = [n for n in own if isinstance(lines[n], kind)]
-            line_combo.clear()
-            line_combo.addItems(names)
-        vehicle_combo.currentIndexChanged.connect(lambda _i: fitting_lines())
-        fitting_lines()
-        buttons = QHBoxLayout()
-        ok, cancel = QPushButton("Assign"), QPushButton("Cancel")
-        buttons.addWidget(ok)
-        buttons.addWidget(cancel)
-        layout.addLayout(buttons)
-
-        def do_assign():
-            name = line_combo.currentText()
-            if not name:
-                QMessageBox.warning(dlg, "Assign Bus / Ferry", "You have no line of that kind.")
-                return
-            try:
-                self.operations.submit_move(current_player, 'assign_vehicle', vehicle=spare[vehicle_combo.currentIndex()], line_name=name)
-            except Exception as e:
-                QMessageBox.warning(dlg, "Assignment Failed", str(e))
-                return
-            dlg.close()
-            self.add_message(f"Vehicle assigned to {name}.")
-            self._refresh_assets_now('DisplayRollingStockInfo', current_player)
-        ok.clicked.connect(do_assign)
-        cancel.clicked.connect(dlg.close)
-        dlg.exec()
-
-    def on_assign_trainset_clicked(self):
-        current_player = self.operations.get_current_player(self.current_player_index)
-        if not current_player:
-            QMessageBox.warning(self, "No Active Players", "No active players remaining.")
-            return
-        
-        unassigned = self.operations.get_unassigned_trainsets(current_player)
-        if not unassigned:
-            QMessageBox.information(self, "Assign Trainset", "No unassigned trainsets available for this player.")
-            return
-
-        
-        dlg = QDialog(self)
-        dlg.setWindowTitle("Assign Trainset to Line")
-        dlg.setGeometry(200, 200, 400, 200)
-        l = QVBoxLayout()
-
-        l.addWidget(QLabel("Select Trainset:"))
-        ts_combo = QComboBox()
-        ts_options = []
-        for i, ts in enumerate(unassigned):
-            loco_name = self.operations.get_trainset_locomotive_name(ts)
-            opt = f"Trainset {i}: {loco_name} ({len(self.operations.get_trainset_cars(ts))} cars)"
-            ts_options.append(opt)
-        ts_combo.addItems(ts_options)
-        l.addWidget(ts_combo)
-
-        
-        line_names = self.operations.get_player_rail_line_names(current_player) if hasattr(self.operations, 'get_player_rail_line_names') else self.operations.get_player_line_names(current_player)
-        if not line_names:
-            QMessageBox.information(self, "Assign Trainset", "Player has no rail lines to assign to. Trainsets can only be assigned to train (rail) lines, not bus or ferry lines.")
-            return
-        l.addWidget(QLabel("Select Line:"))
-        line_combo = QComboBox()
-        line_combo.addItems(line_names)
-        l.addWidget(line_combo)
-        
-        
-        current_year = self.operations.get_year()
-        engineer_count = self.operations.get_player_engineer_count(current_player)
-        assigned_count = self.operations.get_player_assigned_trainsets_count(current_player)
-        available_engineers = engineer_count - assigned_count
-        
-        engineer_info = QLabel(f"Available Engineers: {available_engineers} (Total: {engineer_count}, Assigned: {assigned_count})")
-        if available_engineers <= 0:
-            engineer_info.setStyleSheet("color: red; font-weight: bold;")
-            engineer_info.setText(engineer_info.text() + " - WARNING: Not enough engineers!")
-        l.addWidget(engineer_info)
-
-        btn_layout = QHBoxLayout()
-        ok = QPushButton("Assign")
-        cancel = QPushButton("Cancel")
-        btn_layout.addWidget(ok)
-        btn_layout.addWidget(cancel)
-        l.addLayout(btn_layout)
-        dlg.setLayout(l)
-
-        def do_assign():
-            ts_idx = ts_combo.currentIndex()
-            selected_ts = unassigned[ts_idx]
-            selected_line = line_combo.currentText()
-            
-            
-            engineer_count = self.operations.get_player_engineer_count(current_player)
-            assigned_count = self.operations.get_player_assigned_trainsets_count(current_player)
-            if assigned_count >= engineer_count:
-                QMessageBox.warning(dlg, "Insufficient Engineers",
-                    f"You need at least {assigned_count + 1} engineers to assign this trainset.\n"
-                    f"You currently have {engineer_count} engineers.\n"
-                    f"Hire engineers in the Rolling Stock or Workers tab.")
-                return
-            
-            
-            try:
-                self.operations.submit_move(self._acting_player(), 'assign_trainset', trainset=selected_ts, line_name=selected_line)
-            except Exception as e:
-                QMessageBox.warning(dlg, "Assignment Failed", str(e))
-                return
-            dlg.close()
-            self.add_message(f"Trainset assigned to {selected_line}.")
-            self._refresh_assets_now('DisplayRollingStockInfo', current_player)
-            QMessageBox.information(self, "Assigned", f"Trainset assigned to {selected_line}")
-
-        ok.clicked.connect(do_assign)
-        cancel.clicked.connect(dlg.close)
-        dlg.exec()
-
     def on_edit_line_clicked(self, line, player):
         """Show the line's section in the Lines tab (name, timetable, fare, extend)."""
         if not line or not player:
@@ -8018,7 +7870,6 @@ class MainWindow(QMainWindow):
             toc.addWidget(btn)
         if not live:
             toc.addWidget(QLabel("No lines yet."))
-        toc.addStretch()
 
     def _scroll_to_line_section(self, player_id, line_name: str) -> None:
         d = self.player_tabs_dict.get(player_id) or {}
@@ -8576,234 +8427,187 @@ class MainWindow(QMainWindow):
         cancel.clicked.connect(dlg.close)
         dlg.exec()
 
-    def on_assign_trainset_for_trainset(self, trainset, player):
-        """Open assign dialog with this trainset pre-selected."""
-        current_player = self.operations.get_current_player(self.current_player_index)
-        if not current_player or self.operations.get_player_id(current_player) != self.operations.get_player_id(player):
-            return
-        line_names = self.operations.get_player_rail_line_names(current_player) if hasattr(self.operations, 'get_player_rail_line_names') else self.operations.get_player_line_names(current_player)
-        if not line_names:
-            QMessageBox.information(self, "Assign Trainset", "Player has no rail lines to assign to. Trainsets can only be assigned to train (rail) lines, not bus or ferry lines.")
-            return
-        dlg = QDialog(self)
-        dlg.setWindowTitle("Assign Trainset to Line")
-        dlg.setGeometry(200, 200, 400, 200)
-        l = QVBoxLayout()
-        loco_name = self.operations.get_trainset_locomotive_name(trainset)
-        l.addWidget(QLabel(f"Trainset: {loco_name}"))
-        l.addWidget(QLabel("Select Line:"))
-        line_combo = QComboBox()
-        line_combo.addItems(line_names)
-        l.addWidget(line_combo)
-        engineer_count = self.operations.get_player_engineer_count(current_player)
-        assigned_count = self.operations.get_player_assigned_trainsets_count(current_player)
-        available_engineers = engineer_count - assigned_count
-        engineer_info = QLabel(f"Available Engineers: {available_engineers} (Total: {engineer_count}, Assigned: {assigned_count})")
-        if available_engineers <= 0:
-            engineer_info.setStyleSheet("color: red; font-weight: bold;")
-            engineer_info.setText(engineer_info.text() + " - WARNING: Not enough engineers!")
-        l.addWidget(engineer_info)
-        btn_layout = QHBoxLayout()
-        ok = QPushButton("Assign")
-        cancel = QPushButton("Cancel")
-        btn_layout.addWidget(ok)
-        btn_layout.addWidget(cancel)
-        l.addLayout(btn_layout)
-        dlg.setLayout(l)
-
-        def do_assign():
-            selected_line = line_combo.currentText()
-            eng_count = self.operations.get_player_engineer_count(current_player)
-            asgn_count = self.operations.get_player_assigned_trainsets_count(current_player)
-            if asgn_count >= eng_count:
-                QMessageBox.warning(dlg, "Insufficient Engineers",
-                    f"You need at least {asgn_count + 1} engineers to assign this trainset.\n"
-                    f"You currently have {eng_count} engineers.\n"
-                    f"Hire engineers in the Rolling Stock or Workers tab.")
+    def _assign_to_line_button(self, vehicle, player, move: str) -> QPushButton:
+        """'Assign to Line' drop-down menu of a spare vehicle: the company's lines of its kind;
+        choosing one puts the vehicle on it at once. ``move`` is 'assign_trainset' or
+        'assign_vehicle' (buses, ferries and boats)."""
+        def fill(menu):
+            def note(text):
+                menu.addAction(text).setEnabled(False)
+            ops = self.operations
+            names, kind = self._lines_for_vehicle(vehicle, player, move)
+            if not names:
+                note(f"You have no {kind} line")
                 return
-            try:
-                self.operations.submit_move(current_player, 'assign_trainset', trainset=trainset, line_name=selected_line)
-            except Exception as e:
-                QMessageBox.warning(dlg, "Assignment Failed", str(e))
-                return
-            # Close the dialog before the confirmation, so no modal box sits under another.
-            dlg.close()
-            self.add_message(f"Trainset assigned to {selected_line}.")
-            self._refresh_assets_now('DisplayRollingStockInfo', player)
-            QMessageBox.information(self, "Assigned", f"Trainset assigned to {selected_line}")
+            free = ops.get_player_engineer_count(player) - ops.get_player_assigned_trainsets_count(player)
+            note(f"Free engineers: {free}" if free > 0 else "No free engineer: hire one first")
+            menu.addSeparator()
+            lines = ops.get_map_lines() or {}
+            loco = getattr(vehicle, 'locomotive', None)
+            for name in names:
+                missing = self._line_lacks_power_for(loco, lines.get(name))
+                text = name + (f" ({missing})" if missing else "")
+                action = menu.addAction(text.replace('&', '&&'))
+                action.setEnabled(free > 0 and not missing)
+                action.triggered.connect(lambda _=False, n=name: self._assign_to_line(vehicle, player, move, n))
+        return self._menu_button("Assign to Line", "Choose the line it will run on.", fill)
 
-        ok.clicked.connect(do_assign)
-        cancel.clicked.connect(dlg.close)
-        dlg.exec()
+    def _lines_for_vehicle(self, vehicle, player, move: str) -> tuple:
+        """(names of the company's lines the vehicle can run on, what kind they are)."""
+        if move == 'assign_trainset':
+            return sorted(self.operations.get_player_rail_line_names(player) or []), "rail"
+        from line import Bus as BusLine, Ferry as FerryLine
+        from vehicle import Bus as BusVehicle
+        line_type, kind = (BusLine, "bus") if isinstance(vehicle, BusVehicle) else (FerryLine, "ferry")
+        lines = self.operations.get_map_lines() or {}
+        return sorted(n for n in (self.operations.get_player_line_names(player) or [])
+                      if isinstance(lines.get(n), line_type)), kind
 
-    def on_modify_trainset_for_trainset(self, trainset, player):
-        """Modify trainset: swap locomotive, add/remove railcars, or disassemble entirely."""
-        current_player = self.operations.get_current_player(self.current_player_index)
-        if not current_player or self.operations.get_player_id(current_player) != self.operations.get_player_id(player):
-            current_player = player
-        if trainset not in self.operations.get_player_trainsets(current_player):
-            QMessageBox.information(self, "No Trainsets", "This trainset is no longer available.")
-            return
-
+    def _assign_to_line(self, vehicle, player, move: str, line_name: str) -> None:
+        key = 'trainset' if move == 'assign_trainset' else 'vehicle'
         try:
-            info = self.operations.get_modify_trainset_info(current_player, trainset)
-        except ValueError as e:
-            QMessageBox.warning(self, "Modify Trainset", str(e))
+            self.operations.submit_move(player, move, line_name=line_name, **{key: vehicle})
+        except Exception as e:
+            QMessageBox.warning(self, "Assignment Failed", str(e))
             return
+        self.add_message(f"{'Trainset' if key == 'trainset' else 'Vehicle'} assigned to {line_name}.")
+        # (once the menu, which is part of the list, has closed)
+        QTimer.singleShot(0, lambda: self._refresh_assets_now('DisplayRollingStockInfo', player))
 
-        loco = info.get('locomotive')
-        loco_name = self.operations.get_trainset_locomotive_name(trainset)
-        cars = info.get('cars') or []
-        max_cars = info.get('max_cars', 5)
+    @staticmethod
+    def _menu_button(text: str, tip: str, fill) -> QPushButton:
+        """A button that opens a drop-down menu, made by ``fill(menu)`` each time it is opened
+        (what it offers changes)."""
+        button = QPushButton(text)
+        button.setToolTip(tip)
+        menu = QMenu(button)
+        button.setMenu(menu)
 
-        dlg = QDialog(self)
-        dlg.setWindowTitle("Modify Trainset")
-        dlg.setGeometry(220, 220, 520, 420)
-        layout = QVBoxLayout()
-        layout.addWidget(QLabel(f"<b>{loco_name}</b> — {len(cars)}/{max_cars} railcars, capacity {self.operations.get_trainset_capacity(trainset)}"))
-        if cars:
-            car_names = ", ".join(self.operations.get_vehicle_name(c) for c in cars)
-            layout.addWidget(QLabel(f"Railcars: {car_names}"))
-        else:
-            layout.addWidget(QLabel("Railcars: none"))
+        def refill():
+            menu.clear()
+            fill(menu)
+        menu.aboutToShow.connect(refill)
+        return button
 
-        # Replace locomotive
-        compat_locos = info.get('compatible_locomotives') or []
-        loco_combo = None
-        if compat_locos:
-            loco_row = QHBoxLayout()
-            loco_row.addWidget(QLabel("Replace locomotive:"))
-            loco_combo = QComboBox()
-            for l in compat_locos:
-                loco_combo.addItem(getattr(l, 'name', 'Locomotive'), l)
-            loco_row.addWidget(loco_combo)
-            replace_loco_btn = QPushButton("Replace")
-            loco_row.addWidget(replace_loco_btn)
-            layout.addLayout(loco_row)
+    def _trainset_menu_buttons(self, trainset, player) -> list:
+        """The Locomotive menu (swap in a spare one) and Railcars menu (add a spare car, take one
+        off, take the train apart) of a trainset. None for a multiple unit: it cannot change."""
+        if getattr(trainset, 'self_contained', False):
+            return []
+        ops = self.operations
 
-            def do_replace_loco():
-                new_loco = loco_combo.currentData()
-                if not new_loco:
-                    return
-                try:
-                    result = self.operations.submit_move(current_player, 'replace_locomotive', trainset=trainset, new_locomotive=new_loco)
-                    self.add_message(
-                        f"Locomotive replaced: {result['old_locomotive_name']} → {result['new_locomotive_name']}"
-                    )
-                    QMessageBox.information(
-                        dlg, "Locomotive Replaced",
-                        f"Swapped to {result['new_locomotive_name']}.\nCapacity: {result['capacity']}",
-                    )
-                    dlg.close()
-                    self._refresh_assets_now('DisplayRollingStockInfo', current_player)
-                except Exception as e:
-                    QMessageBox.warning(dlg, "Cannot Replace Locomotive", str(e))
+        def note(menu, text):
+            menu.addAction(text).setEnabled(False)
 
-            replace_loco_btn.clicked.connect(do_replace_loco)
+        def info_of(menu):
+            try:
+                return ops.get_modify_trainset_info(player, trainset)
+            except ValueError as e:
+                note(menu, str(e))
+                return None
 
-        # Add railcar
-        compat_cars = info.get('compatible_railcars') or []
-        if info.get('can_add_cars') and compat_cars:
-            add_row = QHBoxLayout()
-            add_row.addWidget(QLabel("Add railcar:"))
-            add_car_combo = QComboBox()
-            for c in compat_cars:
-                add_car_combo.addItem(
-                    f"{self.operations.get_vehicle_name(c)} (cap {self.operations.get_vehicle_capacity(c)})", c,
-                )
-            add_row.addWidget(add_car_combo)
-            add_car_btn = QPushButton("Add")
-            add_row.addWidget(add_car_btn)
-            layout.addLayout(add_row)
+        def by_kind(vehicles, text):
+            """[(text with the count, one of them)], alike vehicles together."""
+            kinds = {}
+            for v in vehicles:
+                kinds.setdefault(text(v), []).append(v)
+            return [(name + (f" × {len(vs)}" if len(vs) > 1 else ""), vs[0]) for name, vs in sorted(kinds.items())]
 
-            def do_add_car():
-                car = add_car_combo.currentData()
-                if not car:
-                    return
-                try:
-                    result = self.operations.submit_move(current_player, 'add_railcar', trainset=trainset, railcar=car)
-                    QMessageBox.information(
-                        dlg, "Railcar Added",
-                        f"Capacity: {result['capacity']} ({result['cars_count']}/{max_cars} cars)",
-                    )
-                    dlg.close()
-                    self._refresh_assets_now('DisplayRollingStockInfo', current_player)
-                except Exception as e:
-                    QMessageBox.warning(dlg, "Cannot Add Railcar", str(e))
+        def add(menu, text, action):
+            item = menu.addAction(text.replace('&', '&&'))
+            # (once the menu, which is part of the list, has closed)
+            item.triggered.connect(lambda _=False: QTimer.singleShot(0, action))
+            return item
 
-            add_car_btn.clicked.connect(do_add_car)
+        def move(done, name, **args):
+            try:
+                result = ops.submit_move(player, name, trainset=trainset, **args)
+            except Exception as e:
+                QMessageBox.warning(self, "Change Trainset", str(e))
+                return
+            self.add_message(done(result))
+            self._refresh_assets_now('DisplayRollingStockInfo', player)
 
-        # Remove railcar
-        if info.get('can_remove_cars') and cars:
-            rem_row = QHBoxLayout()
-            rem_row.addWidget(QLabel("Remove railcar:"))
-            rem_car_combo = QComboBox()
-            for c in cars:
-                rem_car_combo.addItem(self.operations.get_vehicle_name(c), c)
-            rem_row.addWidget(rem_car_combo)
-            rem_car_btn = QPushButton("Remove")
-            rem_row.addWidget(rem_car_btn)
-            layout.addLayout(rem_row)
+        def fill_locomotives(menu):
+            info = info_of(menu)
+            if info is None:
+                return
+            spare = info.get('compatible_locomotives') or []
+            if not spare:
+                note(menu, "No spare locomotive fits this train")
+                return
+            note(menu, "Swap for a spare:")
+            line = (ops.get_map_lines() or {}).get(ops.get_trainset_line_assignment(trainset))
+            for text, loco in by_kind(spare, lambda l: str(getattr(l, 'name', 'Locomotive'))):
+                missing = self._line_lacks_power_for(loco, line) if line is not None else ""
+                item = add(menu, text + (f" (its line has {missing})" if missing else ""), lambda l=loco: move(
+                    lambda r: f"Locomotive replaced: {r['old_locomotive_name']} → {r['new_locomotive_name']}.",
+                    'replace_locomotive', new_locomotive=l))
+                item.setEnabled(not missing)
 
-            def do_remove_car():
-                car = rem_car_combo.currentData()
-                if not car:
-                    return
-                try:
-                    result = self.operations.submit_move(current_player, 'remove_railcar', trainset=trainset, railcar=car)
-                    QMessageBox.information(
-                        dlg, "Railcar Removed",
-                        f"Removed {result['railcar_name']}.\nCapacity: {result['capacity']}",
-                    )
-                    dlg.close()
-                    self._refresh_assets_now('DisplayRollingStockInfo', current_player)
-                except Exception as e:
-                    QMessageBox.warning(dlg, "Cannot Remove Railcar", str(e))
+        def fill_railcars(menu):
+            info = info_of(menu)
+            if info is None:
+                return
+            cars, most = info.get('cars') or [], info.get('max_cars')
 
-            rem_car_btn.clicked.connect(do_remove_car)
+            def car_text(c):
+                return f"{ops.get_vehicle_name(c)} ({ops.get_vehicle_capacity(c)} seats)"
 
-        layout.addWidget(QLabel(""))
-        disassemble_btn = QPushButton("Disassemble Entire Trainset")
-        # A self-contained unit is its own trainset: there is nothing to take apart (a multiple
-        # unit's size was fixed when it was bought).
-        if info.get('self_contained'):
-            layout.addWidget(QLabel("Multiple unit: its size was set when it was bought and cannot change."))
-        elif loco is not None and getattr(loco, 'can_have_railcars', True):
-            layout.addWidget(disassemble_btn)
+            def changed(what):
+                return lambda r: f"{what}: {r['cars_count']}/{most} cars, capacity {r['capacity']}."
+            note(menu, f"{len(cars)} of {most} cars")
+            menu.addSeparator()
+            if info.get('can_add_cars'):
+                spare = info.get('compatible_railcars') or []
+                if not spare:
+                    note(menu, "No spare railcar fits this train")
+                for text, car in by_kind(spare, car_text):
+                    add(menu, f"Add {text}", lambda c=car: move(changed("Railcar added"), 'add_railcar', railcar=c))
+            else:
+                note(menu, "The train is full")
+            if cars:
+                menu.addSeparator()
+                for text, car in by_kind(cars, car_text):
+                    add(menu, f"Remove {text}",
+                        lambda c=car: move(changed("Railcar removed"), 'remove_railcar', railcar=c))
+            menu.addSeparator()
+            add(menu, "Take Train Apart", lambda: self._take_trainset_apart(trainset, player))
 
-        btn_layout = QHBoxLayout()
-        close_btn = QPushButton("Close")
-        btn_layout.addStretch()
-        btn_layout.addWidget(close_btn)
-        layout.addLayout(btn_layout)
-        dlg.setLayout(layout)
+        buttons = [self._menu_button("Locomotive", "Swap its locomotive for a spare one.", fill_locomotives)]
+        if getattr(ops.get_trainset_locomotive(trainset), 'can_have_railcars', True):
+            buttons.append(self._menu_button("Railcars", "Add or remove railcars, or take the train apart.", fill_railcars))
+        return buttons
 
-        def do_disassemble():
-            line_name = self.operations.get_trainset_line_assignment(trainset)
-            if line_name:
-                reply = QMessageBox.question(
-                    dlg, "Trainset Assigned",
-                    f"This trainset is assigned to line '{line_name}'. Disassembling will unassign it. Continue?",
-                    QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-                )
-                if reply != QMessageBox.StandardButton.Yes:
-                    return
-                self.operations.submit_move(current_player, 'unassign_trainset', trainset=trainset)
-            locomotive = self.operations.get_trainset_locomotive(trainset)
-            railcars = list(self.operations.get_trainset_cars(trainset))
-            self.operations.submit_move(current_player, 'disassemble_trainset', trainset=trainset)
-            self.add_message("Trainset disassembled.")
-            QMessageBox.information(
-                dlg, "Trainset Disassembled",
-                f"Locomotive: {locomotive.name if locomotive else 'None'}\n"
-                f"Railcars returned: {len(railcars)}",
+    @staticmethod
+    def _line_lacks_power_for(locomotive, line) -> str:
+        """What the line lacks that the locomotive needs ('no overhead wire'...), '' if nothing."""
+        return ", ".join(text for need, has, text in (
+            ('needs_overhead_wire', 'has_overhead_wire', "no overhead wire"),
+            ('needs_third_rail', 'has_third_rail', "no third rail"),
+        ) if getattr(locomotive, need, False) and not getattr(line, has, False))
+
+    def _take_trainset_apart(self, trainset, player) -> None:
+        """Its locomotive and railcars become spares."""
+        line_name = self.operations.get_trainset_line_assignment(trainset)
+        if line_name:
+            reply = QMessageBox.question(
+                self, "Trainset Assigned",
+                f"This trainset is assigned to line '{line_name}'. Taking it apart will unassign it. Continue?",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
             )
-            dlg.close()
-            self._refresh_assets_now('DisplayRollingStockInfo', current_player)
-
-        disassemble_btn.clicked.connect(do_disassemble)
-        close_btn.clicked.connect(dlg.close)
-        dlg.exec()
+            if reply != QMessageBox.StandardButton.Yes:
+                return
+        cars = len(self.operations.get_trainset_cars(trainset))
+        try:
+            if line_name:
+                self.operations.submit_move(player, 'unassign_trainset', trainset=trainset)
+            self.operations.submit_move(player, 'disassemble_trainset', trainset=trainset)
+        except Exception as e:
+            QMessageBox.warning(self, "Take Train Apart", str(e))
+        else:
+            self.add_message(f"Trainset taken apart: its locomotive and {cars} railcar(s) are spares now.")
+        self._refresh_assets_now('DisplayRollingStockInfo', player)
 
     def on_unassign_trainset_for_trainset(self, trainset, player):
         """Unassign this trainset from its line."""
@@ -9659,7 +9463,7 @@ class MainWindow(QMainWindow):
         self.DisplayMarketplaceInfo()
         # (all of Assets at once, though the player has just clicked)
         for name in ('DisplayWorkersControls', 'DisplayRollingStockInfo', 'DisplayLinesControls'):
-            self._refresh_assets_now(name, current_player)
+            self._refresh_assets_now(name, current_player, with_lines=False)
         refresh_users = {
             CONSTRUCTION_WORKER.name: lambda: self.refresh_construction_tab(),
             LAWYER.name: lambda: self.DisplayLawInfo(current_player),
@@ -12603,13 +12407,18 @@ Static map (PyQt6-WebEngine not available). Run: poetry install && poetry run py
                     self._refresh_opened_subtab(pid)
                     return
 
-    def _refresh_assets_now(self, name: str, player) -> None:
+    def _refresh_assets_now(self, name: str, player, with_lines: bool = True) -> None:
         """Make one of the Assets lists again even while the player is clicking (its Refresh button,
-        its tab being opened, or a new game's tabs)."""
+        its tab being opened, or a new game's tabs). The rolling stock takes the lines above it
+        along when they are showing: a line's figures depend on its vehicles."""
         before = getattr(self, '_assets_refresh_now', False)
         self._assets_refresh_now = True
         try:
             getattr(self, name)(player)
+            if name == 'DisplayRollingStockInfo' and with_lines:
+                d = self.player_tabs_dict.get(self.operations.get_player_id(player)) or {}
+                if d.get('lines_tab') is not None and d['lines_tab'].isVisible():
+                    self.DisplayLinesControls(player)
         finally:
             self._assets_refresh_now = before
 
@@ -12628,12 +12437,12 @@ Static map (PyQt6-WebEngine not available). Run: poetry install && poetry run py
         for player_id, name in waiting:
             if player_id in players:
                 try:
-                    self._refresh_assets_now(name, players[player_id])
+                    self._refresh_assets_now(name, players[player_id], with_lines=False)
                 except Exception:
                     logger.exception("Refreshing %s failed", name)
 
     def _refresh_opened_subtab(self, player_id) -> None:
-        """Refresh the Lines, Workers or Rolling Stock list now showing in a company's tab, which was
+        """Refresh the Lines (with rolling stock) or Workers list now showing in a company's tab, which was
         just opened: at once, though the click that opened it was only now."""
         d = self.player_tabs_dict.get(player_id) if hasattr(self, 'player_tabs_dict') else None
         if not isinstance(d, dict) or not self.operations:
@@ -12653,10 +12462,9 @@ Static map (PyQt6-WebEngine not available). Run: poetry install && poetry run py
                 return
             if shown is d.get('lines_tab'):
                 self._refresh_assets_now('DisplayLinesControls', player)
+                self._refresh_assets_now('DisplayRollingStockInfo', player, with_lines=False)
             elif shown is d.get('workers_tab'):
                 self._refresh_assets_now('DisplayWorkersControls', player)
-            elif shown is d.get('rolling_stock_tab'):
-                self._refresh_assets_now('DisplayRollingStockInfo', player)
         except RuntimeError:
             return   # (the tab was closed)
 
@@ -13266,6 +13074,7 @@ Static map (PyQt6-WebEngine not available). Run: poetry install && poetry run py
             refresh_btn = QPushButton("Refresh")
             def refresh_with_player():
                 self._refresh_assets_now('DisplayLinesControls', player)
+                self._refresh_assets_now('DisplayRollingStockInfo', player, with_lines=False)
             refresh_btn.clicked.connect(refresh_with_player)
             lines_layout.insertWidget(0, refresh_btn)
         scroll_layout = lines_scroll_layout
@@ -13436,13 +13245,13 @@ Static map (PyQt6-WebEngine not available). Run: poetry install && poetry run py
 
     @staticmethod
     def _rolling_stock_model_header(text: str) -> QLabel:
-        """A model's subsection heading in the Rolling Stock tab."""
+        """A model's subsection heading in the Lines tab's rolling stock."""
         header = QLabel(text)
         header.setStyleSheet("font-weight: bold; color: #444; margin-top: 4px;")
         return header
 
     def _rebuild_rolling_stock_toc(self, player_id) -> None:
-        """The Rolling Stock tab's contents bar: a button per section and, indented under it, per
+        """The rolling stock's part of the Lines tab's contents bar: a button per section and, indented under it, per
         model, each scrolling to its heading."""
         d = self.player_tabs_dict.get(player_id) or {}
         toc = d.get('rolling_stock_toc_layout')
@@ -13455,7 +13264,7 @@ Static map (PyQt6-WebEngine not available). Run: poetry install && poetry run py
         except RuntimeError:
             return
         title = QLabel("Rolling Stock")
-        title.setStyleSheet("font-weight: bold;")
+        title.setStyleSheet("font-weight: bold; margin-top: 8px;")
         toc.addWidget(title)
         entries = list(d.get('rolling_stock_toc_entries') or [])
         cars, car_entries = d.get('rolling_stock_railcar_toc') or (0, [])
@@ -13475,11 +13284,10 @@ Static map (PyQt6-WebEngine not available). Run: poetry install && poetry run py
             btn.setToolTip(f"Scroll to {text}")
             btn.clicked.connect(lambda _=False, w=widget, pid=player_id: self._scroll_to_rolling_stock(pid, w))
             toc.addWidget(btn)
-        toc.addStretch()
 
     def _scroll_to_rolling_stock(self, player_id, widget) -> None:
         scroll = (self.player_tabs_dict.get(player_id) or {}).get('rolling_stock_scroll')
-        if scroll is None:
+        if scroll is None or widget is None:
             return
         try:
             top = widget.mapTo(scroll.widget(), widget.rect().topLeft()).y()
@@ -13551,13 +13359,6 @@ Static map (PyQt6-WebEngine not available). Run: poetry install && poetry run py
         self._clear_layout_widgets(railcars_content_layout)
         if player_id is not None:
             self.player_tabs_dict[player_id]['railcars_inner_layout'] = railcars_content_layout
-        
-        if not any(isinstance(w, QPushButton) and w.text() == "Refresh Rolling Stock" for i in range(rolling_stock_trainsets_layout.count()) for w in [rolling_stock_trainsets_layout.itemAt(i).widget()] if w):
-            refresh_btn = QPushButton("Refresh Rolling Stock")
-            def refresh_with_player():
-                self._refresh_assets_now('DisplayRollingStockInfo', player)
-            refresh_btn.clicked.connect(refresh_with_player)
-            rolling_stock_trainsets_layout.insertWidget(0, refresh_btn)
         
         trainsets_layout = trainsets_content_layout
         locomotives_layout = locomotives_content_layout
@@ -13634,16 +13435,9 @@ Static map (PyQt6-WebEngine not available). Run: poetry install && poetry run py
                         change_line_btn.clicked.connect(make_change_handler(ts, player))
                         trainset_layout.addWidget(change_line_btn)
                     else:
-                        assign_btn = QPushButton("Assign to Line")
-                        def make_assign_handler(t, p):
-                            return lambda: self.on_assign_trainset_for_trainset(t, p)
-                        assign_btn.clicked.connect(make_assign_handler(ts, player))
-                        trainset_layout.addWidget(assign_btn)
-                    modify_btn = QPushButton("Modify")
-                    def make_modify_handler(t, p):
-                        return lambda: self.on_modify_trainset_for_trainset(t, p)
-                    modify_btn.clicked.connect(make_modify_handler(ts, player))
-                    trainset_layout.addWidget(modify_btn)
+                        trainset_layout.addWidget(self._assign_to_line_button(ts, player, 'assign_trainset'))
+                    for menu_btn in self._trainset_menu_buttons(ts, player):
+                        trainset_layout.addWidget(menu_btn)
                     sell_btn = QPushButton("Sell")
                     def make_sell_handler(t, p):
                         return lambda: self.on_sell_trainset_from_rolling_stock(t, p)
@@ -13742,9 +13536,7 @@ Static map (PyQt6-WebEngine not available). Run: poetry install && poetry run py
                     off_btn.clicked.connect(make_off_handler(vehicles[-1], player))
                     row.addWidget(off_btn)
                 else:
-                    assign_btn = QPushButton("Assign to Line")
-                    assign_btn.clicked.connect(self.on_assign_road_water_vehicle_clicked)
-                    row.addWidget(assign_btn)
+                    row.addWidget(self._assign_to_line_button(vehicles[-1], player, 'assign_vehicle'))
                     sell_btn = QPushButton("Sell One")
                     sell_btn.setToolTip(f"Sell one spare {name} for half its price.")
                     sell_btn.clicked.connect(
