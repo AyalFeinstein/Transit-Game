@@ -1,37 +1,67 @@
 """How much faster places grow near stations and where there are streets.
 
-A place's yearly growth rate (the map's, with the area's own lean) is multiplied by its growth ratio:
-STATION_GROWTH_RATIO near stations (more of them, more), ROAD_GROWTH_RATIO where streets are open
-(more of them, more), and the two added together where it has both; 1 where it has neither. The
-map's total still follows its targets, so this moves people toward stations and streets. A place
-fills up: streets lift it at most 1 + ROAD_MAX_LIFT times, stations at most as in map.station_lift_step.
+Every place has the map's yearly growth rate (in games without counterfactual population its area's own: map.py). It is multiplied by up to
+ROAD_GROWTH_RATIO for its streets and by up to STATION_GROWTH_RATIO for the lines people there can take: by
+both where it has both. How much depends on how many more people they can get to (travel_access: a matrix of
+trips between places, with the times, fares and waits of the commute), not on how many streets or stations there
+are. A place that normally shrinks, or hardly grows, gets as much growth added as one growing MIN_GROWTH_RATE
+a year gets. The map's total still follows its targets, so this moves people toward stations and streets, but
+every place keeps growing a little by itself (OWN_GROWTH), unless its area stagnates (declining_areas). A place
+fills up: streets lift it at most 1 + ROAD_MAX_LIFT times, lines at most 1 + STATION_MAX_LIFT times (less where
+they add less), and both do less the more crowded it is, nothing at CROWDED_PEOPLE_PER_SQUARE_MILE.
+
+When lines first let the people of a place get about better, it also grows once, by up to OPENING_GROWTH.
 
 On top of that a town springs up around a train station in empty country: every year the places near
 it close TOWN_GROWTH of the gap to a town of TOWN_SHARE of the map's people (at most
 TOWN_PEOPLE_PER_SQUARE_MILE at the station). Places with more people than that are not empty and get
-nothing. The stops of long bus and ferry lines do the same, up to LONG_LINE_STRENGTH as strongly.
+nothing. The stops of long bus and ferry lines do the same, up to LONG_LINE_STRENGTH as strongly. All of it, and
+what follows, is less where the lines take people to few others.
 
-Such a railroad town also grows as it is built up: every new mile of street in a place near a train
-station brings STREET_SETTLERS_PER_MILE people (fewer farther from the station), until it has
-STREET_TOWN_PEOPLE_PER_SQUARE_MILE.
+Such a railroad town then grows with its streets: every new mile of street in a place near a train
+station brings STREET_SETTLERS_PER_MILE people at once, and every year the place closes
+STREET_TOWN_GROWTH of the gap to STREET_TOWN_PEOPLE_PER_MILE people for each mile that stands in it (fewer
+farther from the station), up to STREET_TOWN_PEOPLE_PER_SQUARE_MILE. More people call for more
+streets (street_growth), and more streets bring more people, until the land is built up.
 """
 import math
 import os
+import threading
 
 import numpy as np
 
-STATION_GROWTH_RATIO = (4.0, 5.0)    # one station ... STATIONS_FOR_MOST or more within reach
-STATIONS_FOR_MOST = 5
-ROAD_GROWTH_RATIO = (2.0, 3.0)       # one street ... ROADS_FOR_MOST or more in the map cell
-ROADS_FOR_MOST = 40
-ROAD_MAX_LIFT = 1.0
-MIN_GROWTH_RATE = 0.01               # the ratios multiply at least this (in years the map hardly grows)
+# (``strength``: travel_access.strength, how much streets or lines add to the people a place can get to)
+STATION_GROWTH_RATIO = 20.0          # where lines add STATION_FULL_STRENGTH or more
+STATION_FULL_STRENGTH = 0.04
+STATION_CURVE = 0.2                  # (a line that adds a tenth of that does 63% as much, a hundredth 40%: weak lines count too)
+STATION_MAX_LIFT = 10.0
+ROAD_GROWTH_RATIO = 4.0              # where streets add ROAD_FULL_STRENGTH or more
+ROAD_FULL_STRENGTH = 0.4
+ROAD_MAX_LIFT = 3.0
+OPENING_GROWTH = (0.10, 0.30)
+CROWDED_PEOPLE_PER_SQUARE_MILE = 150_000
+MIN_GROWTH_RATE = 0.01               # what the ratios add to a place that shrinks, or grows less than this
+
+# Every place grows a little each year even without stations and streets: at least this, or this part of the
+# map's own growth when that is slow; not a stagnating area in decline, below. What stations and streets add is shared out of the rest.
+OWN_GROWTH = (0.003, 0.2)
+TOWN_NEWCOMERS = 0.4                 # railroad towns come first, with at most this part of the rest
+
+# An area (a square of about STAGNANT_AREA_MILES) where no street opened for STAGNANT_YEARS stagnates: every year
+# it has this chance to fall into decline, for some years, losing people (streets and stations, where it has them, add growth to that). Never its last one.
+STAGNANT_AREA_MILES = 5.0
+STAGNANT_YEARS = 10
+DECLINE_CHANCE = 0.05
+DECLINE_YEARS = (3, 8)
+DECLINE_A_YEAR = (0.01, 0.03)
 
 TOWN_GROWTH = 0.15
 TOWN_SHARE = 0.01
 TOWN_PEOPLE_PER_SQUARE_MILE = 10_000
 STREET_SETTLERS_PER_MILE = 140       # (fewer than the street_growth.PEOPLE_PER_MILE who call for one: it settles down)
-STREET_TOWN_PEOPLE_PER_SQUARE_MILE = 20_000
+STREET_TOWN_PEOPLE_PER_MILE = 800
+STREET_TOWN_GROWTH = 0.08
+STREET_TOWN_PEOPLE_PER_SQUARE_MILE = 30_000
 LONG_LINE_MILES = (3.0, 10.0)        # a bus or ferry line this long starts to count ... counts in full
 LONG_LINE_STRENGTH = 0.5             # (of a train line's growth close by and of its towns)
 
@@ -104,7 +134,7 @@ class StreetPieces:
         order = np.argsort(self.middle, kind='stable')
         cells = self.middle[order]
         first = np.concatenate(([True], cells[1:] != cells[:-1]))
-        self.miles_to_here = np.empty(len(counts))
+        self.miles_to_here = np.zeros(len(counts))     # (0: other main streets, which nobody asks about)
         for kind in (~self.through, self.avenue):
             miles = np.where(kind, self.miles, 0.0)[order]
             total = np.cumsum(miles)
@@ -153,6 +183,56 @@ class StreetPieces:
         return cell[first]
 
 
+_pieces_lock = threading.Lock()
+
+
+def _pieces_cache_stamp(path: str, key: tuple) -> str:
+    """Changes with the street file, the map's size and the code that works the pieces out."""
+    import hashlib
+    here = os.path.dirname(os.path.abspath(__file__))
+    info = os.stat(path)
+    digest = hashlib.sha256(repr((key, info.st_size, info.st_mtime_ns, np.__version__)).encode())
+    for module in ('growth_bonus.py', 'street_growth.py', 'dated_roads.py'):
+        with open(os.path.join(here, module), 'rb') as f:
+            digest.update(f.read())
+    return digest.hexdigest()
+
+
+def _load_pieces(path: str, key: tuple, bounds, width: int, height: int):
+    """The StreetPieces of a street file: working them out takes seconds, so they are kept next to it
+    (.street_pieces_<file>.pkl, made again when anything they depend on changes)."""
+    import pickle
+    cache = os.path.join(os.path.dirname(path), f'.street_pieces_{os.path.basename(path)[:-4]}.pkl')
+    try:
+        stamp = _pieces_cache_stamp(path, key)
+    except OSError:                  # (the program without its source files)
+        stamp = None
+    if stamp:
+        try:
+            with open(cache, 'rb') as f:
+                if pickle.load(f) == stamp:
+                    pieces = StreetPieces.__new__(StreetPieces)
+                    pieces.__dict__.update(pickle.load(f))
+                    return pieces
+        except Exception:
+            pass                     # (none yet, or unreadable: made again)
+    with np.load(path) as data:
+        pieces = StreetPieces(data, bounds, width, height)
+    if stamp:
+        partial = f'{cache}.{os.getpid()}.tmp'
+        try:
+            with open(partial, 'wb') as f:
+                pickle.dump(stamp, f)
+                pickle.dump(pieces.__dict__, f, protocol=pickle.HIGHEST_PROTOCOL)
+            os.replace(partial, cache)   # (whole or not at all: other copies of the game may be reading it)
+        except OSError:
+            try:
+                os.remove(partial)
+            except OSError:
+                pass
+    return pieces
+
+
 def street_pieces(game_map):
     """The map's StreetPieces (kept), or None on maps without dated streets."""
     from map_preset_loader import get_map_bounds, get_preset_road_data_file
@@ -164,10 +244,13 @@ def street_pieces(game_map):
     key = (name, width, height, bounds['min_lat'], bounds['max_lat'], bounds['min_lon'], bounds['max_lon'])
     pieces = _pieces.get(key)
     if pieces is None:
-        with np.load(os.path.join(os.path.dirname(os.path.abspath(__file__)), name)) as data:
-            pieces = StreetPieces(data, bounds, width, height)
-        _pieces.clear()              # (one map at a time)
-        _pieces[key] = pieces
+        with _pieces_lock:           # (a game may start while the setup window is still loading them)
+            pieces = _pieces.get(key)
+            if pieces is None:
+                path = os.path.join(os.path.dirname(os.path.abspath(__file__)), name)
+                pieces = _load_pieces(path, key, bounds, width, height)
+                _pieces.clear()      # (one map at a time)
+                _pieces[key] = pieces
     return pieces
 
 
@@ -232,62 +315,143 @@ def street_counts(game_map, year: int) -> dict:
     return {(int(c) // side, int(c) % side): int(counts[c]) for c in np.flatnonzero(counts)}
 
 
-def new_street_miles(game_map, year: int) -> dict:
-    """{cell: miles of street built in it in ``year``}; empty without dated streets."""
+def street_miles(game_map, year: int) -> tuple:
+    """({cell: miles of street standing in it in ``year``}, {cell: those built that year}); empty
+    without dated streets."""
     from street_growth import opening_years, street_state
     try:
         state = street_state(game_map)
-        if not state:                # (history's streets: each new one runs across the place)
+        if not state:                # (history's streets: each one runs across the place)
             before, across = street_counts(game_map, int(year) - 1), game_map.miles_per_grid_unit()
-            return {cell: (n - before.get(cell, 0)) * across
-                    for cell, n in street_counts(game_map, int(year)).items() if n > before.get(cell, 0)}
+            now = street_counts(game_map, int(year))
+            return ({cell: n * across for cell, n in now.items()},
+                    {cell: (n - before.get(cell, 0)) * across for cell, n in now.items() if n > before.get(cell, 0)})
         pieces = street_pieces(game_map)
-        new = opening_years(state, pieces.years) == int(year)
-        miles = np.bincount(pieces.middle[new], weights=pieces.miles[new])
+        years = opening_years(state, pieces.years)
+        side = int(game_map.height) + 1
+        found = []
+        for built in (years <= int(year), years == int(year)):
+            miles = np.bincount(pieces.middle[built], weights=pieces.miles[built])
+            found.append({(int(c) // side, int(c) % side): float(miles[c]) for c in np.flatnonzero(miles)})
         east = math.cos(math.radians(float(pieces.lat[0]) / 1e6))
-        grid = [(cell, flat) for _name, built, cell, _line, flat in state.get('grid') or [] if built == int(year)]
+        for _name, built, cell, line, flat in state.get('grid') or []:
+            if built > int(year):
+                continue
+            ends = zip(flat[0::2], flat[1::2], flat[2::2], flat[3::2]) if line < 0 else ((*flat[:2], *flat[-2:]),)   # (straight)
+            miles = sum(math.hypot(c - a, (d - b) * east) for a, b, c, d in ends) * 69.05e-6
+            place = (int(cell) // side, int(cell) % side)
+            for totals in found if built == int(year) else found[:1]:
+                totals[place] = totals.get(place, 0.0) + miles
+        return tuple(found)
     except Exception:
-        return {}
+        return {}, {}
+
+
+def street_settlers(standing: float, new: float, pull: float, people: float, miles_per_grid_unit: float) -> float:
+    """How many people its streets bring this year to a place of ``people`` near a train station
+    (``pull``: 1 at it, fading out) with ``standing`` miles of them, ``new`` ones among them."""
+    most = STREET_TOWN_PEOPLE_PER_SQUARE_MILE * miles_per_grid_unit ** 2
+    gap = min(most, STREET_TOWN_PEOPLE_PER_MILE * float(standing)) * pull - people
+    return max(0.0, min(most - people, STREET_SETTLERS_PER_MILE * float(new) * pull + STREET_TOWN_GROWTH * max(0.0, gap)))
+
+
+def room_to_grow(people: float, miles_per_grid_unit: float) -> float:
+    """How much of the extra growth a place still gets: 1 when empty, 0 when it is crowded."""
+    return max(0.0, 1.0 - people / (CROWDED_PEOPLE_PER_SQUARE_MILE * miles_per_grid_unit ** 2))
+
+
+def least_growth(before: float, now: float) -> float:
+    """The yearly growth every place gets when the map goes from ``before`` people to ``now``: a small part of
+    the map's own. When the map loses people it is a loss, larger than the map's by as small a part."""
+    most, part = OWN_GROWTH
+    change = now / before - 1.0 if before > 0 else 0.0
+    return min(most, part * change) if change >= 0 else change - min(most, -part * change)
+
+
+def _last_openings(game_map, year: int, block: int):
+    """The latest year up to ``year`` in which a street opened in each area of ``block`` cells a side (by
+    x, y; 0: none ever), or None without dated streets."""
+    from street_growth import opening_years, street_state
     side = int(game_map.height) + 1
-    found = {(int(c) // side, int(c) % side): float(miles[c]) for c in np.flatnonzero(miles)}
-    for cell, flat in grid:
-        lat, lon = np.array(flat[0::2]) / 1e6, np.array(flat[1::2]) / 1e6
-        place = (int(cell) // side, int(cell) % side)
-        found[place] = found.get(place, 0.0) + float(np.hypot(np.diff(lat), np.diff(lon) * east).sum()) * 69.05
-    return found
+    last = np.zeros((int(game_map.width) // block + 1, int(game_map.height) // block + 1), dtype=np.int64)
+    state = street_state(game_map)
+    if state:
+        pieces = street_pieces(game_map)
+        years, cells = opening_years(state, pieces.years).astype(np.int64), pieces.middle
+    else:
+        streets = _street_cells(game_map)
+        if streets is None:
+            return None
+        years, cells = streets
+    is_open = years <= int(year)
+    np.maximum.at(last, (cells[is_open] // side // block, cells[is_open] % side // block), years[is_open])
+    for _name, built, cell, _line, _flat in (state.get('grid') or []) if state else ():
+        if built <= int(year):
+            place = int(cell) // side // block, int(cell) % side // block
+            last[place] = max(last[place], built)
+    return last
 
 
-def street_settlers(miles: float, pull: float, people: float, miles_per_grid_unit: float) -> float:
-    """How many people ``miles`` of new street bring to a place of ``people`` near a train station
-    (``pull``: 1 at it, fading out)."""
-    room = STREET_TOWN_PEOPLE_PER_SQUARE_MILE * miles_per_grid_unit ** 2 - people
-    return max(0.0, min(room, STREET_SETTLERS_PER_MILE * float(miles) * pull))
+def declining_areas(game_map, year: int, rng) -> tuple:
+    """(cells in an area's side, {area: the share of its people it loses this year}) of the stagnating
+    areas in decline. Which ones, and until when, is kept in the map's ``_declines``."""
+    block = max(1, round(STAGNANT_AREA_MILES / game_map.miles_per_grid_unit()))
+    try:
+        last = _last_openings(game_map, year, block)
+    except Exception:
+        last = None
+    if last is None:
+        return block, {}
+    declines = game_map.__dict__.setdefault('_declines', {})      # {area: (its last year, share a year)}
+    # (at the start of a game nothing has stagnated yet)
+    start = game_map.__dict__.setdefault('_declines_from', int(year) - 1)
+    stagnant = np.maximum(last, start) <= int(year) - STAGNANT_YEARS
+    for area in list(declines):
+        if declines[area][0] < int(year) or not stagnant[area]:   # (over, or new streets came)
+            del declines[area]
+    for area in zip(*(a.tolist() for a in np.nonzero(stagnant))):
+        if area not in declines and rng.random() < DECLINE_CHANCE:
+            declines[area] = int(year) + rng.randint(*DECLINE_YEARS) - 1, rng.uniform(*DECLINE_A_YEAR)
+    return block, {area: share for area, (_until, share) in declines.items()}
 
 
-def _between(ratio: tuple, count: float, most: float) -> float:
-    low, high = ratio
-    return low + (high - low) * max(0.0, min(1.0, (count - 1.0) / (most - 1.0)))
+def road_share(strength: float) -> float:
+    """How much of the most that streets can do they do, where they add ``strength`` to people's access."""
+    return max(0.0, min(1.0, strength / ROAD_FULL_STRENGTH))
 
 
-def road_ratio(streets: int) -> float:
-    return _between(ROAD_GROWTH_RATIO, streets, ROADS_FOR_MOST) if streets > 0 else 0.0
+def station_share(strength: float) -> float:
+    """The same for lines."""
+    return max(0.0, min(1.0, strength / STATION_FULL_STRENGTH)) ** STATION_CURVE
 
 
-def station_ratio(pull: float, pulls: float) -> float:
-    """``pull``: how near the closest station is (1 at it, fading to 0); ``pulls``: that of every
-    station within reach added up."""
-    if pull <= 0:
-        return 0.0
-    return pull * _between(STATION_GROWTH_RATIO, pulls / pull, STATIONS_FOR_MOST)
-
-
-def extra_growth(rate: float, streets: int, pull: float = 0.0, pulls: float = 0.0) -> tuple:
-    """(extra growth a year for its streets, for its stations) of a place whose own rate is ``rate``."""
+def extra_growth(rate: float, roads: float, stations: float) -> tuple:
+    """(extra growth a year for its streets, for its lines) of a place whose normal rate is ``rate``
+    (``roads``, ``stations``: their road_share and station_share): together
+    rate * (streets' ratio * lines' ratio - 1), to add to the rate."""
     rate = max(MIN_GROWTH_RATE, float(rate) if math.isfinite(rate) else 0.0)
-    roads = road_ratio(streets)
-    ratio = max(1.0, roads + station_ratio(pull, pulls))
-    for_roads = rate * max(0.0, roads - 1.0)
-    return for_roads, rate * (ratio - 1.0) - for_roads
+    more = (ROAD_GROWTH_RATIO - 1.0) * roads
+    return rate * more, rate * (1.0 + more) * (STATION_GROWTH_RATIO - 1.0) * stations
+
+
+def keep_real_lift(lifts: tuple, cell, steps: tuple, share: float) -> None:
+    """Count in ``lifts`` (each just multiplied by its one of ``steps``) only the growth a place really got:
+    ``share`` of it (of its logarithm), once the map's growth was shared out. Else places would seem full
+    long before they have grown that much, and their streets and lines would do no more for them."""
+    share = max(0.0, min(1.0, share))
+    for kept, step in zip(lifts, steps):
+        if step > 1.0:
+            kept[cell] *= step ** (share - 1.0)
+
+
+def lift_step(lifts: dict, cell, most: float, wanted: float) -> float:
+    """The growth factor a cell gets this time for its streets or its lines: ``wanted``, held so that they lift it at
+    most 1 + ``most`` times in all (kept in ``lifts``). Records the new lift."""
+    lift = float(lifts.get(cell, 1.0))
+    step = max(1.0, min(float(wanted), (1.0 + most) / lift))
+    if step > 1.0:
+        lifts[cell] = lift * step
+    return step
 
 
 def long_line_strength(line, miles_per_grid_unit: float) -> float:
@@ -318,14 +482,3 @@ def town_people(pull: float, total: float, miles_per_grid_unit: float, scale_mil
     """How many people a cell of a station's town grows to (``pull``: 1 at the station, fading out)."""
     per_square_mile = min(TOWN_PEOPLE_PER_SQUARE_MILE, TOWN_SHARE * total / (math.pi * scale_miles ** 2))
     return pull * per_square_mile * miles_per_grid_unit ** 2
-
-
-def road_lift_step(lifts: dict, cell, streets: int, wanted: float) -> float:
-    """The growth factor a cell with ``streets`` gets this time: ``wanted``, held so that streets lift
-    it at most 1 + ROAD_MAX_LIFT times in all (fewer streets, less). Records the new lift."""
-    lift = float(lifts.get(cell, 1.0))
-    cap = 1.0 + ROAD_MAX_LIFT * road_ratio(streets) / ROAD_GROWTH_RATIO[1]
-    step = max(1.0, min(float(wanted), cap / lift))
-    if step > 1.0:
-        lifts[cell] = lift * step
-    return step

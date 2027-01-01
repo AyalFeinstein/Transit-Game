@@ -207,7 +207,7 @@ class Game:
     def get_event_system(self):
         return self.event_system
 
-    def increase_year(self, event_population_change: float = 0.0):
+    def increase_year(self, event_population_change: float = 0.0, ops=None):
         self.timeline.advance()
         current_year = self.get_year()
         
@@ -223,7 +223,7 @@ class Game:
             population_change = event_population_change - population_reduction
             self.map.update_population_over_time(
                 current_year, population_change,
-                area_population_changes=event_effects.get('area_population_changes') or {},
+                area_population_changes=event_effects.get('area_population_changes') or {}, ops=ops,
             )
         
         pass

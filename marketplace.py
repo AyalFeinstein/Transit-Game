@@ -1048,7 +1048,8 @@ class Marketplace:
     def _replenish_locomotives(self, current_year: int, min_year: int, registry) -> None:
         """Every locomotive model on sale gets MARKETPLACE_LOCOMOTIVE_RESTOCK_PER_YEAR more copies
         each year while it has fewer than MARKETPLACE_LOCOMOTIVE_RESTOCK_MAX_STOCK in stock (the
-        yearly batch alone gives most of its copies to a single model)."""
+        yearly batch alone gives most of its copies to a single model). A model's own
+        marketplace_restock_per_year goes before that."""
         from game_presets import MARKETPLACE_LOCOMOTIVE_RESTOCK_MAX_STOCK, MARKETPLACE_LOCOMOTIVE_RESTOCK_PER_YEAR
         seen = set()
         for loco in list(registry.get_all_locomotives() or []):
@@ -1058,11 +1059,15 @@ class Marketplace:
                 continue
             seen.add(name)
             have = self._count_standalone_vehicle_qty(name, Locomotive)
-            if have >= int(MARKETPLACE_LOCOMOTIVE_RESTOCK_MAX_STOCK):
+            yearly, most = int(MARKETPLACE_LOCOMOTIVE_RESTOCK_PER_YEAR), int(MARKETPLACE_LOCOMOTIVE_RESTOCK_MAX_STOCK)
+            own = int(getattr(loco, 'marketplace_restock_per_year', 0) or 0)
+            if own > 0:     # (made in greater numbers: horsecars)
+                yearly, most = own, max(most, int(getattr(loco, 'marketplace_start_stock', 0) or 0))
+            if have >= most:
                 continue
             self._ensure_vehicle_marketplace_stock(
                 loco, name, Locomotive, current_year,
-                min(int(MARKETPLACE_LOCOMOTIVE_RESTOCK_MAX_STOCK), have + int(MARKETPLACE_LOCOMOTIVE_RESTOCK_PER_YEAR)),
+                min(most, have + yearly),
             )
 
     def _marketplace_new_locomotive_min_copies(self) -> int:

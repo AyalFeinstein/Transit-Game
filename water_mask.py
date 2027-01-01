@@ -48,6 +48,20 @@ def _point_in_ring(lon: float, lat: float, ring) -> bool:
     return inside
 
 
+def _points_in_ring(lon: np.ndarray, lat: np.ndarray, ring: np.ndarray) -> np.ndarray:
+    """_point_in_ring for many points; ``ring`` is an array."""
+    xi, yi = ring[:, 0], ring[:, 1]
+    xj, yj = np.roll(xi, 1), np.roll(yi, 1)
+    near = (np.minimum(yi, yj) <= lat.max()) & (np.maximum(yi, yj) >= lat.min()) & (yi != yj)
+    xi, yi, xj, yj = xi[near], yi[near], xj[near], yj[near]
+    found = np.zeros(len(lon), dtype=bool)
+    for i in range(0, len(lon), 256):                  # (points times edges: some at a time)
+        x, y = lon[i:i + 256, None], lat[i:i + 256, None]
+        cuts = ((yi > y) != (yj > y)) & (x < (xj - xi) * (y - yi) / (yj - yi) + xi)
+        found[i:i + 256] = cuts.sum(axis=1) % 2 == 1
+    return found
+
+
 class WaterMask:
     def __init__(self, data_file: str, coast_bbox: tuple, coastline_key: str,
                  water_keys: tuple = (), index_cache: str = None):
@@ -60,13 +74,20 @@ class WaterMask:
             os.path.dirname(os.path.abspath(data_file)), '.water_mask_index.pkl')
         self._state: dict | None = None
         self._regions: dict = {}
+        self._stamp = (None, '')           # (when the data file was changed, its checksum)
 
     def data_stamp(self) -> str:
-        """Changes whenever the data file does (for callers that cache derived results)."""
+        """Changes whenever the data file's contents do (for callers that cache derived results): the same
+        on every computer, so such results can come with the game."""
+        import zlib
         try:
-            return str(os.path.getmtime(self.data_file))
+            changed = os.path.getmtime(self.data_file)
+            if self._stamp[0] != changed:
+                with open(self.data_file, 'rb') as f:
+                    self._stamp = changed, format(zlib.crc32(f.read()), '08x')
         except OSError:
             return ''
+        return self._stamp[1]
 
     def _load(self) -> dict:
         if self._state is not None:
@@ -278,6 +299,102 @@ class WaterMask:
             if known == -1:
                 patches[patch] = int(hit)
         return hit
+
+    def are_water_latlon(self, lat, lon) -> np.ndarray:
+        """is_water_latlon for many points (arrays) at once: the same answers, much faster near shores."""
+        lat, lon = np.asarray(lat, dtype=np.float64), np.asarray(lon, dtype=np.float64)
+        out = np.zeros(len(lat), dtype=bool)
+        if not len(lat):
+            return out
+        st = self._load()
+        cells = np.floor(np.stack([lon, lat], axis=1) / _CELL_DEG).astype(np.int64)
+        places, of = np.unique(cells, axis=0, return_inverse=True)
+        of = of.reshape(-1)
+        for n, place in enumerate(places.tolist()):
+            cell, here = tuple(place), np.flatnonzero(of == n)
+            patches = st.setdefault('patches', {}).get(cell)
+            if patches is None:
+                patches = st['patches'][cell] = self._shore_free_patches(cell)
+            px = np.clip(((lon[here] / _CELL_DEG - cell[0]) * _PATCHES).astype(np.int64), 0, _PATCHES - 1)
+            py = np.clip(((lat[here] / _CELL_DEG - cell[1]) * _PATCHES).astype(np.int64), 0, _PATCHES - 1)
+            known = patches[px, py]
+            # One test does for all of a patch that no shore passes through.
+            new = np.flatnonzero(known == -1)
+            _patch, first, of_patch = np.unique(px[new] * _PATCHES + py[new], return_index=True, return_inverse=True)
+            shore = np.flatnonzero(known == -2)
+            asked = np.concatenate([shore, new[first]])
+            if len(asked):
+                x, y = lon[here[asked]], lat[here[asked]]
+                if cell in st['segs']:
+                    wet = self._sea_sides(cell, x, y)
+                else:
+                    wet = np.full(len(asked), self._coast_free_cell_is_sea(cell, float(x[0]), float(y[0])))
+                dry = np.flatnonzero(~wet)
+                wet[dry] = self._in_lakes(x[dry], y[dry])
+                patches[px[new[first]], py[new[first]]] = wet[len(shore):]
+                known[shore] = wet[:len(shore)]
+                known[new] = wet[len(shore):][of_patch.reshape(-1)]
+            out[here] = known == 1
+        return out
+
+    def _sea_sides(self, cell: tuple, lon: np.ndarray, lat: np.ndarray) -> np.ndarray:
+        """_sea_side of points that all lie in ``cell``, which a coastline passes through."""
+        if len(lon) > 256:                             # (points times segments: some at a time)
+            return np.concatenate([self._sea_sides(cell, lon[i:i + 256], lat[i:i + 256]) for i in range(0, len(lon), 256)])
+        st = self._load()
+        segs, arrays = st['segs'], st.setdefault('seg_arrays', {})
+        k = np.array([math.cos(math.radians(v)) for v in lat.tolist()])
+        best = [np.full(len(lon), np.inf), np.zeros(len(lon)), np.ones(len(lon))]   # (as in _sea_side)
+        for r in (0, 1):
+            ring = []
+            for cx in range(cell[0] - r, cell[0] + r + 1):
+                step = 1 if abs(cx - cell[0]) == r else max(1, 2 * r)
+                for cy in range(cell[1] - r, cell[1] + r + 1, step):
+                    if (cx, cy) in segs:
+                        if (cx, cy) not in arrays:
+                            arrays[(cx, cy)] = np.array(segs[(cx, cy)], dtype=np.float64)
+                        ring.append(arrays[(cx, cy)])
+            if not ring:
+                continue
+            seg = np.concatenate(ring)
+            ax, ay = (seg[:, 0] - lon[:, None]) * k[:, None], seg[:, 1] - lat[:, None]
+            dx, dy = (seg[:, 2] - lon[:, None]) * k[:, None] - ax, seg[:, 3] - lat[:, None] - ay
+            den = dx * dx + dy * dy
+            t = np.clip(-(ax * dx + ay * dy) / np.where(den > 0, den, 1.0), 0.0, 1.0)
+            t[den <= 0] = 0.0
+            qx, qy = ax + t * dx, ay + t * dy
+            d2 = qx * qx + qy * qy
+            nearest = d2.min(axis=1)
+            cross = dy * ax - dx * ay
+            clear = np.where(d2 <= nearest[:, None] + 1e-18, np.abs(cross) / np.sqrt(np.where(den > 0, den, 1e-30)), -1.0)
+            i = np.argmax(clear, axis=1)
+            row = np.arange(len(lon))
+            had = np.abs(best[1]) / np.sqrt(np.where(best[2] > 0, best[2], 1e-30))
+            better = (nearest <= best[0] + 1e-18) & ((nearest < best[0] - 1e-18) | (clear[row, i] > had))
+            for kept, found in zip(best, (nearest, cross[row, i], den[row, i])):
+                kept[better] = found[better]
+        sea = best[1] < 0
+        # (the nearest coast may be farther than the cells looked at)
+        for i in np.flatnonzero(_CELL_DEG ** 2 * np.minimum(1.0, k * k) <= best[0]).tolist():
+            sea[i] = bool(self._sea_side(float(lon[i]), float(lat[i])))
+        return sea
+
+    def _in_lakes(self, lon: np.ndarray, lat: np.ndarray) -> np.ndarray:
+        """_in_lake for many points."""
+        found = np.zeros(len(lon), dtype=bool)
+        if not len(lon):
+            return found
+        st, box = self._load(), self._lake_boxes()
+        rings = st.setdefault('lake_rings', {})
+        around = (box[:, 0] <= lon.max()) & (box[:, 1] >= lon.min()) & (box[:, 2] <= lat.max()) & (box[:, 3] >= lat.min())
+        for i in np.flatnonzero(around).tolist():
+            at = np.flatnonzero(~found & (box[i, 0] <= lon) & (box[i, 1] >= lon) & (box[i, 2] <= lat) & (box[i, 3] >= lat))
+            if not len(at):
+                continue
+            if i not in rings:
+                rings[i] = np.array([p[:2] for p in st['lakes'][i][4]], dtype=np.float64)
+            found[at] = _points_in_ring(lon[at], lat[at], rings[i])
+        return found
 
     def in_region(self, name: str, lat: float, lon: float) -> bool:
         """True when (lat, lon) is inside a named boundary stored in the data file."""

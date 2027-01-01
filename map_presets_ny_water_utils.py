@@ -20,7 +20,7 @@ _DIR = os.path.dirname(os.path.abspath(__file__))
 WATER_MASK = WaterMask(
     data_file=os.path.join(_DIR, 'ny_metro_osm_relation_polygons.json'),
     # (south, west, north, east) of the Overpass query that produced metro_coastline.
-    coast_bbox=(40.285, -74.70, 41.91, -71.72),
+    coast_bbox=(40.04, -75.285, 42.166, -71.272),
     coastline_key='metro_coastline',
     water_keys=('metro_natural_water', 'metro_river_areas'),
     index_cache=os.path.join(_DIR, '.water_mask_index.pkl'),

@@ -1980,10 +1980,10 @@ def _ai_planned_line_fares(ops, player, line, vehicles: int, years: int = 0) -> 
     import ridership_matrix
     year, bus = int(ops.get_year()) + int(years), _line_is_bus(line)
     speed = _ai_line_speed(ops, line) or ops.planned_vehicle_speed(player, bus)   # (vehicles: none yet)
-    fare = ops.planned_line_fare(year, line.route_length_miles(), speed)
+    fare = ops.planned_line_fare(year, line.route_length_miles(), speed, stops=line.stops_on_the_way(), pace=line.running_pace())
     riders = ridership_matrix.estimate_planned_route_riders(
         ops, [tuple(p[:2]) for p in line.get_route()], year, fare=fare, vehicles=vehicles,
-        speed_mph=speed,
+        speed_mph=speed, pace=line.running_pace(),
         stops=[(float(st.get_x()), float(st.get_y())) for st in ops.line_stations_in_order(line)],
         exclude_lines=(line.get_name(),), quality=_ai_planned_quality(bus), seats=ops._planned_vehicle_seats(player, bus))
     age = max(0, int(ops.get_year()) - int(getattr(line, '_ai_opened_year', None) or ops.get_year()))
@@ -5481,12 +5481,12 @@ def _ai_spare_road_or_water_vehicle(player, game_map, attr: str, cls):
 def _ai_vehicle_upkeep(vehicle) -> float:
     """What the vehicle's own maintenance costs a year. (A trainset's already counts
     VEHICLE_MAINTENANCE_COST_MULTIPLIER; a bus's or boat's is charged with its line's.)"""
-    from game_presets import VEHICLE_MAINTENANCE_COST_MULTIPLIER
+    from game_presets import LINE_UPKEEP_LEVEL, VEHICLE_MAINTENANCE_COST_MULTIPLIER
     from vehicle import Trainset
     if not hasattr(vehicle, 'get_maitnance_costs'):
         return 0.0
     cost = float(vehicle.get_maitnance_costs() or 0)
-    return cost if isinstance(vehicle, Trainset) else cost * float(VEHICLE_MAINTENANCE_COST_MULTIPLIER)
+    return cost if isinstance(vehicle, Trainset) else cost * float(VEHICLE_MAINTENANCE_COST_MULTIPLIER) * LINE_UPKEEP_LEVEL
 
 
 def _ai_boat_yearly_value(ops, player, line, boat, price: float) -> Optional[float]:
@@ -5495,8 +5495,8 @@ def _ai_boat_yearly_value(ops, player, line, boat, price: float) -> Optional[flo
     less running it at the peak, its upkeep and a share of its price
     (1 / AI_SERVICE_TRIAL_PAYBACK_YEARS). None when the riders cannot be estimated."""
     import ridership_matrix
-    from game_presets import (CAPACITY_PERIOD, HOURS_PER_YEAR, SCHEDULE_PERIOD_YEAR_FRACTIONS, speed_fare_multiplier,
-                              train_hour_flat_rate)
+    from game_presets import (CAPACITY_PERIOD, FERRY_PACE, HOURS_PER_YEAR, SCHEDULE_PERIOD_YEAR_FRACTIONS, speed_fare_multiplier,
+                              steady_pace, train_hour_flat_rate)
     from line import vehicle_train_hour_price
     try:
         year = int(ops.get_year())
@@ -5512,7 +5512,7 @@ def _ai_boat_yearly_value(ops, player, line, boat, price: float) -> Optional[flo
             return None
         riders = float(ridership_matrix.estimate_planned_route_riders(
             ops, route, year, speed_mph=speed, vehicles=len(fleet), fare=fare, exclude_lines=(line.name,),
-            stops=stops, seats=int(boat.get_capacity() or 0)))
+            stops=stops, seats=int(boat.get_capacity() or 0), pace=steady_pace(fleet, FERRY_PACE)))
         if riders <= 0:
             return None
         hours = SCHEDULE_PERIOD_YEAR_FRACTIONS.get(CAPACITY_PERIOD, 0) * HOURS_PER_YEAR
@@ -5711,7 +5711,7 @@ def _ai_vehicle_year_cost(ops, line) -> float:
     sample = (getattr(line, 'vehicles', None) or [None])[0]
     try:
         upkeep = _ai_vehicle_upkeep(sample)
-        upkeep += ops.train_line_upkeep(sample) + _ai_train_rent(ops, line)
+        upkeep += ops.train_line_upkeep(sample, line=line) + _ai_train_rent(ops, line)
     except Exception:
         upkeep = 0.0
     return run + upkeep
@@ -5810,7 +5810,7 @@ def _ai_line_riders_with_vehicles(ops, line, vehicles: float) -> float:
         return 0.0
     try:
         return float(ridership_matrix.estimate_planned_route_riders(
-            ops, route, int(ops.get_year()), speed_mph=speed, vehicles=round(float(vehicles), 2),
+            ops, route, int(ops.get_year()), speed_mph=speed, pace=line.running_pace(), vehicles=round(float(vehicles), 2),
             fare=float(ops.get_line_fare(line) or 0), exclude_lines=(line.name,), stops=stops))
     except Exception:
         return 0.0
@@ -5860,7 +5860,7 @@ def _ai_best_service_growth(ops, player, line_name: str, line,
     seats = float((ops.get_line_capacity_by_period(line) or {}).get(CAPACITY_PERIOD, 0) or 0)
     sample = vehicles[0]
     upkeep = _ai_vehicle_upkeep(sample)
-    upkeep += ops.train_line_upkeep(sample) + _ai_train_rent(ops, line)
+    upkeep += ops.train_line_upkeep(sample, line=line) + _ai_train_rent(ops, line)
     price = 0.0
     try:
         offers = _ai_vehicle_offers(ops, player, line, _ai_line_vehicle_class(line_name, line))
@@ -6098,25 +6098,26 @@ def _ai_line_year_result(ops, line_name: str, line):
 
 
 def _ai_best_fare(ops, line) -> Optional[float]:
-    """The fare (in 1-cent steps) that should bring in the most: the highest the line's riders
+    """The fare (in the year's fare steps) that should bring in the most: the highest the line's riders
     accept this year (its length, speed and quality raise it: Operations.get_line_max_acceptable_fare),
     or a lower one where the ridership model expects the extra riders to pay more in all, or where too many
     ride its slower vehicles, on which they accept less (Operations.line_fare_acceptance)."""
     import ridership_matrix
-    from inflation_utils import FARE_QUARTER_DOLLARS
+    from inflation_utils import fare_step
     y = int(ops.get_year())
+    step = fare_step(y)
     try:
         low, cap = (float(x) for x in ops.get_line_fare_range(line, y))
     except Exception:
         return None
     if cap <= 0:
         return None
-    def to_cent(dollars):   # (up: riders who accept 2.4 cents pay that on a line that asks 3)
-        return round(math.ceil(dollars / FARE_QUARTER_DOLLARS - 1e-6) * FARE_QUARTER_DOLLARS, 2)
+    def to_step(dollars):   # (up: riders who accept 2.4 cents pay that on a line that asks 2.5)
+        return round(math.ceil(dollars / step - 1e-6) * step, 3)
     def paid(fare):   # (a would-be rider, on average: some on the slower vehicles leave)
         return ops.line_fare_acceptance(line, fare, y)[1]
     # (above the fare that takes in the most from the same riders there is nothing to gain)
-    top = cap = max((max(FARE_QUARTER_DOLLARS, to_cent(low + (cap - low) * k / 8)) for k in range(9 if cap > low else 1)),
+    top = cap = max((max(step, to_step(low + (cap - low) * k / 8)) for k in range(9 if cap > low else 1)),
                     key=paid)
     route = [tuple(p[:2]) for p in (line.get_route() or [])]
     stops = [(float(st.get_x()), float(st.get_y())) for st in (line.get_stations() or [])]
@@ -6126,22 +6127,22 @@ def _ai_best_fare(ops, line) -> Optional[float]:
     # The answer is kept for the year while the line itself stays as it is (the fares are looked
     # at again after every change to any line).
     known = ops.__dict__.setdefault('_ai_best_fares', {})
-    setting = (y, low, cap, tuple(route), tuple(stops), round(speed, 3), len(line.vehicles))
+    setting = (y, low, cap, tuple(route), tuple(stops), round(speed, 3), line.running_pace(), len(line.vehicles))
     if (known.get(line.name) or (None,))[0] == setting:
         return known[line.name][1]
 
     def revenue(fare):
         return paid(fare) * float(ridership_matrix.estimate_planned_route_riders(
-            ops, route, y, speed_mph=speed, vehicles=len(line.vehicles),
+            ops, route, y, speed_mph=speed, pace=line.running_pace(), vehicles=len(line.vehicles),
             fare=fare, exclude_lines=(line.name,), stops=stops))
 
     # (nobody rides at a fare who would not ride at the lowest one: a fare that could not win even with all
     # the lowest one's riders is not looked into)
-    lowest = min((f for f in (to_cent(cap * share) for share in AI_FARE_SHARES) if f > 0), default=None)
+    lowest = min((f for f in (to_step(cap * share) for share in AI_FARE_SHARES) if f > 0), default=None)
     most_riders = None
     best, best_revenue = top, None
     for share in AI_FARE_SHARES:
-        fare = to_cent(cap * share)
+        fare = to_step(cap * share)
         if fare <= 0 or (best_revenue is not None and fare >= best):
             continue
         if best_revenue is not None and fare > lowest:
@@ -6598,6 +6599,59 @@ def _ai_track_levels(ops, player, kind: str, args: dict) -> list:
         return levels   # (the route breaks a building rule: the build itself says which)
 
 
+def _ai_levels_off_the_street(ops, player, kind: str, args: dict) -> list:
+    """The levels of a planned train line or extension (``args`` with the cheapest ones) with as much of it off the
+    street as the company can well pay for: trains are slower there. Horsecar, trolley and LRV lines
+    stay as they are, and so does a line built with a loan."""
+    from game_presets import (
+        AI_COMMUTER_GROUND_COST_SHARE, AI_OFF_STREET_LOSS_YEARS_HELD, AI_OFF_STREET_SPARE_MONEY_SHARE, AI_STREET_SHUN_FACTORS,
+        track_level_cost_factor,
+    )
+    levels = args['elevation_levels']
+    if ('street' not in levels or args.get('is_bus_line') or args.get('is_ferry_line')
+            or _AI_BUILD_LOAN is not None):
+        return levels
+
+    def stops(way, ends) -> float:   # (the first stations, dearer or cheaper with the track there)
+        people = getattr(ops.get_map(), 'population', None) or {}
+        return sum(_ai_station_cost_each(ops) * track_level_cost_factor(
+            way[k], people.get(tuple(int(round(c)) for c in points[k][:2]), 0)) for k in ends)
+    try:
+        if kind == 'create_line':
+            points, commuter = list(args['points']), bool(args.get('commuter_rail'))
+            if not commuter and _decide_ai_rail_service_type(points) == 'light':
+                return levels
+            price = lambda way: ops.get_effective_cost_for_player(
+                player, ops.calculate_line_cost(points, way)['cost']) + stops(way, (0, -1))
+        else:
+            from ai_specialties import _rail_vehicle_class
+            name, at_end = args['line_name'], args['extend_from_end']
+            line = (ops.get_map().get_lines_by_name() or {}).get(name)
+            service = _ai_line_service_type(name, line) if line is not None else 'light'
+            if (service == 'light' or _line_is_bus(line) or _line_is_ferry(line)
+                    or any(_rail_vehicle_class(v) == 'light' for v in line.vehicles or [])):
+                return levels
+            commuter, new = service == 'commuter', list(args['additional_points'])
+            points = [ops.get_line_route_including_extensions(name)[-1 if at_end else 0]] + new
+            price = lambda way: ops.get_effective_cost_for_player(
+                player, ops.calculate_extend_cost(name, new, at_end, way)['cost']) + stops(way, (-1,))
+        if len(levels) != len(points) - 1:
+            return levels
+        cheapest = price(levels)
+        losses = AI_OFF_STREET_LOSS_YEARS_HELD * max(0.0, -float(getattr(player, 'last_year_net', 0) or 0))
+        extra = AI_OFF_STREET_SPARE_MONEY_SHARE * (ops.get_player_money(player) - cheapest - losses)
+        if extra <= 0:
+            return levels
+        for factor in AI_STREET_SHUN_FACTORS:
+            way = ops.cheapest_track_levels(points, levels, player, street_factor=factor,
+                                            ground_share=AI_COMMUTER_GROUND_COST_SHARE if commuter else 1.0)
+            if way != levels and price(way) - cheapest <= extra:
+                return way
+    except ValueError:
+        pass
+    return levels
+
+
 def _ai_wire_light_rail(ops, player) -> list:
     """A light rail line from before the trolley gets its overhead wire once the company can easily
     pay for it (one line a turn), so it can run trolleys. Returns (action, result) pairs."""
@@ -6650,7 +6704,7 @@ def _ai_build_busway(ops, player) -> list:
             earned.append(fare * ridership_matrix.estimate_planned_route_riders(
                 ops, [tuple(p[:2]) for p in line.get_route()], year, speed_mph=speed, vehicles=len(line.vehicles), fare=fare,
                 stops=[(float(st.get_x()), float(st.get_y())) for st in ops.line_stations_in_order(line)],
-                exclude_lines=(name,), seats=ops._planned_vehicle_seats(player, True)))
+                exclude_lines=(name,), seats=ops._planned_vehicle_seats(player, True), pace=line.running_pace()))
         worth = (earned[1] - earned[0]) * ops.fare_keep_share(player) * AI_BUSWAY_PAYBACK_YEARS / price
         if worth >= 1.0 and (best is None or worth > best[0]):
             best = (worth, name, price)
@@ -6688,6 +6742,17 @@ def _ai_submit_build(ops, player, kind: str, **args):
         args['upgrades'] = _ai_new_line_upgrades(ops, player, args.get('points') or [])
     check = getattr(ops, 'check_build_plan', None)
     if callable(check):
+        cheapest = args.get('elevation_levels')
+        if cheapest and kind in ('create_line', 'extend_line'):
+            args['elevation_levels'] = _ai_levels_off_the_street(ops, player, kind, args)
+            if args['elevation_levels'] != cheapest:
+                try:
+                    verdict = check(player, kind, **args)
+                    fits = not (isinstance(verdict, dict) and verdict.get('success') is False)
+                except ValueError:
+                    fits = False
+                if not fits:    # (the dearer track breaks a rule: the cheapest then)
+                    args['elevation_levels'] = cheapest
         verdict = check(player, kind, **args)   # (raises ValueError for a broken rule)
         if isinstance(verdict, dict) and verdict.get('success') is False:
             return verdict
@@ -7306,7 +7371,7 @@ def _ai_trainset_fares_less_costs(ops, line, year: int, trainset=None, already=(
         )
         extra_fares = max(float(more - now), _ai_more_frequent_fares(ops, line, len(base)))
         return (extra_fares * ops.fare_keep_share(getattr(line, 'owner', None), year, against_costs=True)
-                - float(ops.trainset_annual_cost(extra, year)) - ops.train_line_upkeep(extra, year)
+                - float(ops.trainset_annual_cost(extra, year)) - ops.train_line_upkeep(extra, year, line)
                 - _ai_train_rent(ops, line, year))
     except Exception:
         return None
@@ -7412,7 +7477,7 @@ def _ai_one_more_vehicle_pays(ops, player, line) -> bool:
         cost = (float(line.busy_vehicles(CAPACITY_PERIOD, top)) / len(vehicles) * hours
                 * float(ops.get_schedule_operating_cost_per_train_hour(year, line) or 0))
         cost += _ai_vehicle_upkeep(vehicles[0])
-        cost += ops.train_line_upkeep(vehicles[0])
+        cost += ops.train_line_upkeep(vehicles[0], line=line)
         if _ai_spare_engineers(ops, player) <= 0:
             cost += _ai_engineer_annual_cost(ops, year, player)
         return fares > AI_SERVICE_TRIAL_MARGIN * cost
@@ -9132,7 +9197,6 @@ def _adjust_ai_fares(
     """Set every line's fare to the one that should bring in the most (_ai_best_fare), at once.
     Returns the names of the lines whose fare changed."""
     del current_year, rng
-    from inflation_utils import round_fare_to_quarter
     map_lines = game_map.get_lines_by_name() or {}
     updated = []
     for line_name in (line_names if line_names is not None else player.get_line_names()):
@@ -9140,7 +9204,7 @@ def _adjust_ai_fares(
         if line is None or not hasattr(line, 'fare') or len(line.get_stations() or []) < 2:
             continue
         fare = _ai_best_fare(ops, line)
-        if fare is None or fare == round_fare_to_quarter(line.fare or 0):
+        if fare is None or fare == ops.get_line_fare(line):
             continue
         try:
             ops.submit_move(player, 'set_fare', line=line, fare=fare)
@@ -9235,10 +9299,11 @@ def _ai_experience_factor(ops, is_bus: bool) -> float:
     ratios = []
     for fares, line in ran:
         try:
-            fare = ops.planned_line_fare(year, line.route_length_miles(), _ai_line_speed(ops, line))
+            fare = ops.planned_line_fare(year, line.route_length_miles(), _ai_line_speed(ops, line),
+                                         stops=line.stops_on_the_way(), pace=line.running_pace())
             riders = ridership_matrix.estimate_planned_route_riders(
                 ops, [tuple(p[:2]) for p in line.get_route()], year, fare=fare, vehicles=len(line.vehicles),
-                speed_mph=_ai_line_speed(ops, line), stops=[(float(st.get_x()), float(st.get_y())) for st in ops.line_stations_in_order(line)],
+                speed_mph=_ai_line_speed(ops, line), pace=line.running_pace(), stops=[(float(st.get_x()), float(st.get_y())) for st in ops.line_stations_in_order(line)],
                 exclude_lines=(line.get_name(),), quality=_ai_planned_quality(is_bus))
             expected = riders * fare * _ai_planned_quality_factor(is_bus)
             if expected > 0:
@@ -9292,7 +9357,7 @@ def _ai_hire_maintenance_workers(ops, player) -> int:
         if income <= 0:
             continue
         line.update_quality()
-        workers = int(getattr(line, 'maintenance_workers', 0) or 0)
+        workers = line.workers_at_stations()
         other_quality[name] = float(line.quality) - maintenance_quality_gain(workers)
         fares[name] = income / _ai_quality_earning_factor(line.quality)
     if not fares:
@@ -9301,11 +9366,19 @@ def _ai_hire_maintenance_workers(ops, player) -> int:
 
     plan = dict.fromkeys(fares, 0)
 
+    shares = ops.maintenance_hub_shares(player)    # (a line's workers also serve the lines at its hubs)
+
     def gain(name):
-        """Extra fares a year from one more worker on the line."""
-        now, more = (_ai_quality_earning_factor(other_quality[name] + maintenance_quality_gain(plan[name] + k))
-                     for k in (0, 1))
-        return fares[name] * (more - now)
+        """Extra fares a year from one more worker on the line, for it and the lines it shares hubs with."""
+        total = 0.0
+        for other in plan:
+            each = 1.0 if other == name else shares.get(other, {}).get(name, 0.0)
+            if each > 0:
+                there = plan[other] + sum(share * plan.get(b, 0) for b, share in shares.get(other, {}).items())
+                now, more = (_ai_quality_earning_factor(other_quality[other] + maintenance_quality_gain(there + k))
+                             for k in (0.0, each))
+                total += fares[other] * (more - now)
+        return total
 
     have = ops.player_maintenance_workers_rented(player)
     for _ in range(have):
@@ -9854,7 +9927,7 @@ def _ai_ferry_expected_net(ops, player, seg, current_year: int) -> float:
     of its two terminals. Negative (not worth building) when it cannot be estimated."""
     try:
         import ridership_matrix
-        from game_presets import AI_FERRY_EXPECTED_SERVICE_HOURS, FERRY_TERMINAL_MAINTENANCE_PER_YEAR
+        from game_presets import AI_FERRY_EXPECTED_SERVICE_HOURS, FERRY_PACE, FERRY_TERMINAL_MAINTENANCE_PER_YEAR, steady_pace
         from inflation_utils import get_inflation_factor
         pts = [(float(p[0]), float(p[1])) for p in seg]
         year = int(current_year)
@@ -9862,7 +9935,7 @@ def _ai_ferry_expected_net(ops, player, seg, current_year: int) -> float:
         fare = ops.planned_line_fare(year, _route_polyline_length(pts) * ops.get_map().miles_per_grid_unit(), speed)
         riders = ridership_matrix.estimate_planned_route_riders(
             ops, pts, year, speed_mph=speed, fare=float(fare),
-            stops=[pts[0], pts[-1]],
+            stops=[pts[0], pts[-1]], pace=steady_pace(getattr(player, 'ferries', None), FERRY_PACE),
         )
         revenue = float(riders) * float(fare) * ops.fare_keep_share(player, year)
         running = float(ops.get_schedule_operating_cost_per_train_hour(year)) * float(AI_FERRY_EXPECTED_SERVICE_HOURS)
@@ -13520,13 +13593,16 @@ def _ai_extension_added_revenue(ops, line_name: str, route_pts: list, merged_pts
     fare riders accept that year on a line that long and fast. None when it cannot be estimated."""
     try:
         import ridership_matrix
+        from game_presets import STEADY_PACE
         from ai_specialties import stop_spacing_grid
         spacing = stop_spacing_grid(_AI_TURN_SPECIALTY, ops.get_map())
         line = (ops.get_map().get_lines_by_name() or {}).get(line_name)
         speed, scale = _ai_line_speed(ops, line) if line is not None else None, ops.get_map().miles_per_grid_unit()
-        fare, fare_now = (ops.planned_line_fare(int(current_year), _route_polyline_length(pts) * scale, speed)
+        pace = line.running_pace() if line is not None else STEADY_PACE
+        fare, fare_now = (ops.planned_line_fare(int(current_year), _route_polyline_length(pts) * scale, speed, pace=pace,
+                                                stops=len(ridership_matrix.planned_stops(pts, spacing, scale)) - 1)
                           for pts in (merged_pts, route_pts))
-        kw = dict(stop_spacing=spacing, exclude_lines={line_name}, speed_mph=speed,
+        kw = dict(stop_spacing=spacing, exclude_lines={line_name}, speed_mph=speed, pace=pace,
                   vehicles=max(1, len(line.vehicles or [])) if line is not None else 1)
         with_ext = ridership_matrix.estimate_planned_route_riders(ops, merged_pts, int(current_year), fare=fare, **kw)
         without = ridership_matrix.estimate_planned_route_riders(ops, route_pts, int(current_year), fare=fare_now, **kw)

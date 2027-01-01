@@ -41,12 +41,14 @@ import os
 
 import numpy as np
 
+from game_presets import STEADY_PACE
+
 from game_presets import (
     RIDERSHIP_COST_PER_HOUR_VALUE, RIDERSHIP_COST_WEIGHT, RIDERSHIP_DISTANCE_MINUTES_PER_MILE, RIDERSHIP_TIME_WEIGHT,
 )
 
 MAX_WALK_DISTANCE = 5.0        # Operations.find_stations_near_point
-WALKING_SPEED_MPH = 3.0        # Operations.calculate_walking_time
+WALKING_SPEED_MPH = 2.8        # (3 until 30 December 2026)
 # (driving: game_presets.CAR_*, see car_terms)
 TIME_WEIGHT = float(RIDERSHIP_TIME_WEIGHT)
 TRANSFER_PENALTY_HOURS = 0.25
@@ -62,10 +64,12 @@ def taxi_terms(year: int):
     """(time score per mile on empty roads, distance and fare score per mile, score per trip) of a taxi in
     ``year``: its door-to-door time at that
     year's speed, counted 1 / TAXI_COMFORT as much (it is comfortable), the miles themselves, plus its fare (base and
-    per mile, times that year's fare factor; fixed in money like the cost of driving), in the same score
-    as walking and the lines."""
+    per mile, times the fare factor; fixed in money like the cost of driving), in the same score
+    as walking and the lines. None while there are no taxis."""
     import game_presets as g
-    fare = g.taxi_fare_factor(int(year))
+    if g.taxi_max_trip_share(int(year)) <= 0:
+        return None
+    fare = float(g.TAXI_FARE_FACTOR)
     return (TIME_WEIGHT / (g.taxi_speed_mph(int(year)) * float(g.TAXI_COMFORT)),
             TIME_WEIGHT * DISTANCE_HOURS_PER_MILE + float(g.TAXI_FARE_PER_MILE) * fare * _COST_FACTOR,
             float(g.TAXI_BASE_FARE) * fare * _COST_FACTOR)
@@ -235,7 +239,7 @@ def _station_times(ops, line, stations) -> tuple:
     Cached on ``ops`` until the network changes (invalidate_ridership_cache)."""
     cache = ops.__dict__.setdefault('_station_times_cache', {})
     key = (id(line), tuple(id(st) for st in stations), tuple(id(v) for v in (line.get_vehicles() or [])),
-           len(line.get_route() or []), round(ops.line_ride_speed(line) or 0.0, 6))
+           len(line.get_route() or []), round(ops.line_ride_speed(line) or 0.0, 6), line.running_pace())
     hit = cache.get(key)
     if hit is not None:
         return hit
@@ -247,10 +251,11 @@ def _station_times(ops, line, stations) -> tuple:
 def _station_times_uncached(ops, line, stations) -> tuple:
     """(hours, miles): the same hours as Operations.calculate_train_route_time for every pair of stations, worked
     out at once: the miles between them along the track at the speed riders travel at (the average of
-    its vehicles, a bus in its traffic: Operations.line_ride_speed), plus the
-    dwell at each stop on the way (Operations.portion_station_visits: their places on the track,
+    its vehicles, a bus in its traffic: Operations.line_ride_speed; a train slowed by each stop:
+    game_presets.running_hours), plus the
+    stopping time at each stop on the way (Operations.portion_station_visits: their places on the track,
     whatever the order of the station list); inf between pieces of a cut line, 0 at the same spot."""
-    from game_presets import STATION_DWELL_MINUTES_PER_STOP
+    from game_presets import running_hours
     from operations import vehicle_speed_source
     k = len(stations)
     times, apart = np.full((k, k), np.inf), np.full((k, k), np.inf)
@@ -282,8 +287,9 @@ def _station_times_uncached(ops, line, stations) -> tuple:
             continue
         who, miles, number = np.array(who), np.array(miles), np.array(number)
         between = np.abs(miles[:, None] - miles[None, :])
-        hours = (between / speed
-                 + np.abs(number[:, None] - number[None, :]) * STATION_DWELL_MINUTES_PER_STOP / 60.0)
+        stops = np.abs(number[:, None] - number[None, :])
+        pace = line.running_pace()
+        hours = running_hours(between, stops, speed, pace) + stops * pace[2]
         np.minimum.at(times, (who[:, None], who[None, :]), hours)
         np.minimum.at(apart, (who[:, None], who[None, :]), between)
     return times, apart
@@ -1282,7 +1288,7 @@ def _planned_stops(route_points: list, spacing: float) -> list:
 
 
 def estimate_planned_route_riders(ops, route_points: list, current_year: int, *, speed_mph: float = None,
-                                  stop_spacing: float = None, vehicles: int = 1, fare: float = None,
+                                  pace: tuple = STEADY_PACE, stop_spacing: float = None, vehicles: int = 1, fare: float = None,
                                   exclude_lines=(), stops: list = None, seats: int = None,
                                   quality: float = None) -> float:
     """Riders a year a planned line along ``route_points`` would carry, from the same trip matrix
@@ -1291,9 +1297,10 @@ def estimate_planned_route_riders(ops, route_points: list, current_year: int, *,
     existing lines and the planned one by the quadratic share rule. Only the places near the
     planned stops are computed, so it is fast enough for build decisions. ``seats``: of one
     vehicle; the peak's riders are then limited to the seats it runs, as on real lines. ``quality``:
-    the line's expected quality, which riders weigh the ride by (PLANNED_LINE_QUALITY)."""
+    the line's expected quality, which riders weigh the ride by (PLANNED_LINE_QUALITY). ``pace``: the
+    line's Line.running_pace (a usual bus line's if not given)."""
     from game_presets import (
-        SCHEDULE_PERIODS, TERMINAL_TURNAROUND_MINUTES, STATION_DWELL_MINUTES_PER_STOP,
+        SCHEDULE_PERIODS, TERMINAL_TURNAROUND_MINUTES,
         frequency_ridership_factor, ridership_period_share, trip_making_share,
     )
     if not route_points or len(route_points) < 2:
@@ -1302,20 +1309,20 @@ def estimate_planned_route_riders(ops, route_points: list, current_year: int, *,
     cache = ops.__dict__.setdefault('_planned_estimate_cache', {})
     key = (tuple((round(float(p[0]), 3), round(float(p[1]), 3)) for p in route_points), int(current_year),
            speed_mph, stop_spacing, vehicles, fare, tuple(sorted(exclude_lines or ())),
-           tuple(tuple(p) for p in stops) if stops else None, seats, quality)
+           tuple(tuple(p) for p in stops) if stops else None, seats, quality, pace)
     if key in cache:
         return cache[key]
     import ai_clock
     started = ai_clock.now()
     # (the same line at another fare or with another fleet: only the choices are worked out again)
-    setting = key[:4] + key[6:8] + (quality,)
+    setting = key[:4] + key[6:8] + (quality, pace)
     kept = cache.setdefault('prepared', {})
     if setting not in kept:
         while len(kept) >= PREPARED_ROUTES_KEPT:
             kept.pop(next(iter(kept)))
         kept[setting] = _prepare_planned_route(
             ops, route_points, current_year, speed_mph=speed_mph, stop_spacing=stop_spacing,
-            exclude_lines=exclude_lines, stops=stops, cache=cache, quality=quality, shared=True)
+            exclude_lines=exclude_lines, stops=stops, cache=cache, quality=quality, shared=True, pace=pace)
     prepared = kept[setting]
     value = (_planned_route_riders(ops, prepared, current_year, fare, vehicles, seats, choices=_PlannedChoices)
              if prepared is not None else 0.0)
@@ -1905,13 +1912,19 @@ def _stops_along(ops, route_points, stops) -> tuple:
     return [stop for _at, stop in placed], [at for at, _stop in placed]
 
 
+def planned_stops(route_points: list, stop_spacing: float, miles_per_grid_unit: float) -> list:
+    """Where a planned line is taken to stop: every ``stop_spacing`` grid units (None: about a mile)."""
+    return _planned_stops(route_points, float(stop_spacing) if stop_spacing else max(0.5, 1.0 / max(1e-6, miles_per_grid_unit)))
+
+
 def _prepare_planned_route(ops, route_points, current_year, *, speed_mph, stop_spacing,
-                           exclude_lines, stops, cache, quality=None, shared=False):
+                           exclude_lines, stops, cache, quality=None, shared=False, pace=STEADY_PACE):
     """All of a planned line's estimate that does not depend on its fare or fleet, for
     _planned_route_riders: (router, the planned line, which routes use it, people of each place,
     all people, its length in miles, hours of a vehicle's round trip), or None when nobody can use it.
     ``shared``: for _PlannedChoices, which takes the running lines from the _Network in ``cache``."""
-    from game_presets import SCHEDULE_PERIODS, TERMINAL_TURNAROUND_MINUTES, STATION_DWELL_MINUTES_PER_STOP
+    from game_presets import (SCHEDULE_PERIODS, TERMINAL_TURNAROUND_MINUTES, running_hours,
+                              running_speed)
     game_map = ops.game.get_map()
     places = cache.get('places')    # (every inhabited place, its people, all people)
     if places is None:
@@ -1929,12 +1942,11 @@ def _prepare_planned_route(ops, route_points, current_year, *, speed_mph, stop_s
         mpg = float(get_preset_miles_per_grid_unit(getattr(game_map, 'map_preset_name', None)) or 1.0)
     except Exception:
         mpg = 1.0
-    spacing = float(stop_spacing) if stop_spacing else max(0.5, 1.0 / max(1e-6, mpg))  # ~a mile
     along = None
     if stops:
         stops, along = _stops_along(ops, route_points, stops)
     else:
-        stops = _planned_stops(route_points, spacing)
+        stops = planned_stops(route_points, stop_spacing, mpg)
     sxy = np.array(stops, dtype=np.float64)
     # Places near the planned stops, and near the stations of lines it meets (riders can change
     # to them at a shared stop).
@@ -1990,8 +2002,8 @@ def _prepare_planned_route(ops, route_points, current_year, *, speed_mph, stop_s
     k = len(stops)
     order = np.arange(k)
     miles = np.abs(arc[:, None] - arc[None, :]) * mpg
-    ride = (miles / speed_mph
-            + np.abs(order[:, None] - order[None, :]) * STATION_DWELL_MINUTES_PER_STOP / 60.0)
+    ride = (running_hours(miles, np.abs(order[:, None] - order[None, :]), speed_mph, pace)
+            + np.abs(order[:, None] - order[None, :]) * pace[2])
     np.fill_diagonal(ride, np.inf)
     # (riders weigh the ride by a new line's quality, as for running lines)
     from game_presets import PLANNED_LINE_QUALITY, quality_ride_time_factor
@@ -2001,7 +2013,7 @@ def _prepare_planned_route(ops, route_points, current_year, *, speed_mph, stop_s
     router = _Router.__new__(_Router)
     router.coords = coords
     router.n = len(coords)
-    router.planned_speed = speed_mph
+    router.planned_speed = running_speed(float(arc[-1] * mpg), k - 1, speed_mph, pace)
     _setup_cars(router, ops.game, int(current_year), coords)
     router.dest_weight = None
     router.taxi = taxi_terms(int(current_year))
@@ -2024,7 +2036,7 @@ def _prepare_planned_route(ops, route_points, current_year, *, speed_mph, stop_s
     if planned is None:
         return None
     planned_number = len(lines)
-    one_way = arc[-1] * mpg / speed_mph + k * STATION_DWELL_MINUTES_PER_STOP / 60.0
+    one_way = running_hours(float(arc[-1] * mpg), k - 1, speed_mph, pace) + k * pace[2]
     round_trip = max(1e-6, 2 * one_way + TERMINAL_TURNAROUND_MINUTES / 60.0)
     router.lines = lines + [planned]
     # Riders can change between the planned line and a line with a station where it stops.
@@ -2172,7 +2184,7 @@ def estimate_duplicate_line_riders(ops, line, stops: list, current_year: int, ow
     import copy
     route = [tuple(p[:2]) for p in (line.get_route() or [])]
     prepared = _prepare_planned_route(ops, route, current_year, speed_mph=speed_mph, stop_spacing=None,
-                                      exclude_lines=(), stops=stops, cache={})
+                                      exclude_lines=(), stops=stops, cache={}, pace=line.running_pace())
     if prepared is None:
         return 0.0, 0.0
     router, planned, uses_planned, *rest = prepared

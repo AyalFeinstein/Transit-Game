@@ -1,10 +1,12 @@
 """Counterfactual population: the map's great towns grow up somewhere else in every game.
 
 A map preset lists the places a town may grow around in ``POPULATION_CENTERS`` ((name, lat, lon), ...)
-and how many of them a game gets in ``POPULATION_CENTER_COUNT``. With the New Game setting on, that
-many are drawn at random, CENTER_SPACING_MILES apart, and one of them is the largest city, as large as
-history's (the preset's ``LARGEST_CENTER_PEOPLE``: Manhattan). People live
-around each in a bell curve (Gaussian) that widens as it grows; a small share lives all over the land.
+and at least how many of them a game gets in ``POPULATION_CENTER_COUNT``. With the New Game setting on, one for
+every LAND_PER_CENTER square miles of land is drawn at random, spread over the map. One of them is the largest
+city, as large as history's (the preset's ``LARGEST_CENTER_PEOPLE``: Manhattan), and larger maps have more great
+cities besides it: one for every LAND_PER_GREAT_CITY, GREAT_CITY_SIZE times as large as the other centres. People live
+around each in a bell curve (Gaussian), wider for more people; a small share lives all over the land.
+That is how a game starts: from then on every place grows by what is there (growth_bonus), the centres too.
 The map's total is still history's. The map keeps the centres in ``_population_centers``:
 [{'name', 'x', 'y', 'share'}, ...], the largest first ('share': how the others compare in size).
 """
@@ -14,10 +16,13 @@ import numpy as np
 
 COUNTRY_SHARE = 0.3          # of the people outside the largest city live evenly over all the land, the rest in the other centres
 SIZE_SPREAD = (0.5, 1.5)     # how unequal the other centres are
-CENTER_SPACING_MILES = 3.0
+LAND_PER_CENTER = 900        # square miles
+CENTER_SPACING_MILES = 3.0   # at least; on larger maps a third of the side of the square each centre has
+LAND_PER_GREAT_CITY = 4000   # square miles (the largest city is one of them)
+GREAT_CITY_SIZE = 4.0
+GREAT_CITY_SPACING_MILES = 25.0
 LARGEST_EDGE_SHARE = 0.05    # the largest city is at least this share of the map's longer side from every edge
 PEOPLE_PER_SQUARE_MILE = 60_000   # in the middle of a centre: more people, a wider bell curve
-KEEP_SHAPE = 0.05            # of a cell's gap to its place in the bell curves (random swings...) is closed a year
 MIN_SPREAD_MILES = 0.7       # the narrowest one (its standard deviation)
 
 
@@ -49,12 +54,18 @@ def choose_centers(game_map, rng) -> list:
         if len(homes) and np.hypot(homes[:, 0] - x, homes[:, 1] - y).min() <= 1.0:   # (not in the water)
             places.append((name, x, y))
     rng.shuffle(places)
-    wanted = int(_preset_hook(game_map.map_preset_name, 'POPULATION_CENTER_COUNT', 5) or 5)
+    land = len(homes) * miles ** 2
+    wanted = max(int(_preset_hook(game_map.map_preset_name, 'POPULATION_CENTER_COUNT', 5) or 5), round(land / LAND_PER_CENTER))
+    spacing = max(CENTER_SPACING_MILES, math.sqrt(land / wanted) / 3)
     chosen = []
-    for name, x, y in places:
-        if len(chosen) < wanted and all(
-                math.hypot(x - c['x'], y - c['y']) * miles >= CENTER_SPACING_MILES for c in chosen):
-            chosen.append({'name': name, 'x': x, 'y': y})
+
+    def apart(c, others, spacing: float) -> bool:
+        return all(math.hypot(c['x'] - o['x'], c['y'] - o['y']) * miles >= spacing for o in others)
+    for apart_by in {spacing: 1, CENTER_SPACING_MILES: 1}:   # (closer together only when there is no room)
+        for name, x, y in places:
+            c = {'name': name, 'x': x, 'y': y}
+            if len(chosen) < wanted and apart(c, chosen, apart_by):
+                chosen.append(c)
     if not chosen:
         return []
     margin = LARGEST_EDGE_SHARE * max(game_map.width, game_map.height)
@@ -65,6 +76,11 @@ def choose_centers(game_map, rng) -> list:
         chosen.insert(0, inside[0])
     for c in chosen:
         c['share'] = rng.uniform(*SIZE_SPREAD)
+    great = chosen[:1]
+    for c in chosen[1:]:
+        if len(great) < round(land / LAND_PER_GREAT_CITY) and apart(c, great, GREAT_CITY_SPACING_MILES):
+            c['share'] *= GREAT_CITY_SIZE
+            great.append(c)
     return chosen
 
 
@@ -132,24 +148,19 @@ def start(game_map, year: int, rng) -> None:
     add_special_location_population(game_map, year)
 
 
-def growth(game_map, year: int):
-    """{cell: its growth factor from ``year`` - 1 to ``year``} as its centres grow (stations, streets
-    and the random swing come on top), or None where the population is history's."""
-    if not getattr(game_map, '_population_centers', None):
-        return None
+def correct_lifts(game_map, year: int) -> None:
+    """Games saved before 30 December 2026 counted growth that places never got as done by their lines and
+    streets (growth_bonus.keep_real_lift): bring that down to how many times more people than in the bell
+    curves live there."""
+    lifts = [getattr(game_map, name, None) or {} for name in ('_station_lifts', '_road_lifts')]
+    if not getattr(game_map, '_population_centers', None) or not any(lifts):
+        return
     homes = _homes(game_map)
-    cells = np.array(homes, dtype=float)
-    # (after the last census target the map declines as a whole: see post_end_population_factor)
-    before, now = (
-        _spread(game_map, cells, _total(game_map, y), y) for y in (year - 1, year))
-    decline = game_map.post_end_population_factor(year) / game_map.post_end_population_factor(year - 1)
-    # What stations and streets have added to a cell stays; other drift slowly goes back to the curves.
-    stations, roads = getattr(game_map, '_station_lifts', None) or {}, getattr(game_map, '_road_lifts', None) or {}
-    towns = getattr(game_map, '_station_towns', None) or {}
-    lifts = np.array([stations.get(c, 1.0) * roads.get(c, 1.0) for c in homes])
-    town = np.array([towns.get(c, 0.0) for c in homes])
-    fitting = before * lifts + town * before.sum()
-    fitting_now = now * lifts + town * now.sum()
-    people = np.array([game_map.population[c] for c in homes], dtype=float)
-    gap = fitting / fitting.sum() / (people / people.sum())
-    return dict(zip(homes, (fitting_now / fitting * decline * gap ** KEEP_SHAPE).tolist()))
+    without = _spread(game_map, np.array(homes, dtype=float), _total(game_map, year), year)
+    for cell, people in zip(homes, without.tolist()):
+        counted = math.prod(kept.get(cell, 1.0) for kept in lifts)
+        real = max(1.0, game_map.population[cell] / max(people, 1e-9))
+        if counted > real:
+            for kept in lifts:
+                if cell in kept:
+                    kept[cell] **= math.log(real) / math.log(counted)

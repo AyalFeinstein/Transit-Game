@@ -74,7 +74,7 @@ from PyQt6.QtWidgets import (
 from PyQt6.QtGui import QColor, QPainter, QPen, QBrush, QAction, QPixmap, QIcon, QGuiApplication
 from PyQt6.QtCore import Qt, QRectF, QPointF, QEvent, QSize
 from operations import Operations
-from game_presets import STARTING_MONEY
+from game_presets import STARTING_MONEY, STEADY_PACE
 
 from qt_auxilliary import APP_LOGO_PATH, APP_SPLASH_PATH, LINE_EXTENSION_MAX_MS_PER_SEGMENT, MAP_DISPLAY_MAX_ROADS, MAP_JS_CLEAR_PENDING_ADD_STATION, MAP_JS_CLEAR_PENDING_EXTEND_LINE, MAP_JS_FINISH_LINE_CREATION, MAP_JS_READ_AND_CLEAR_PENDING_ADD_STATION, MAP_JS_READ_AND_CLEAR_PENDING_DUPLICATE_LINE, MAP_JS_READ_AND_CLEAR_PENDING_SEGMENT_SELL, MAP_JS_READ_PENDING_EXTEND_LINE, MAP_REFRESH_MAX_MS, SAVEGAMES_DIR, _MAP_ENSURE_VISIBLE_JS, _get_embedded_leaflet, _locomotive_is_self_contained, _parse_rules_markdown_sections, _write_map_html_for_osm, build_map_overview_text, build_osm_map_html, historic_streets_scripts, map_place_labels, station_place_labels, build_roads_overlay_data, compute_map_view_config, filter_population_within_bounds, grid_point_to_map_latlon, grid_route_to_map_line_points, group_marketplace_listings, marketplace_sale_html_suffix, osm_map_html_timeout_placeholder, parse_map_latlon_points_json, player_owned_line_combo_entries
 
@@ -129,6 +129,62 @@ def _make_tab_body_scroll() -> tuple:
     body.setLayout(body_layout)
     scroll.setWidget(body)
     return scroll, body_layout
+
+
+def _with_contents_bar(scroll: QScrollArea, shown: bool) -> tuple:
+    """(a row with a contents bar on the left of ``scroll``, the layout its buttons go in)."""
+    bar = QScrollArea()
+    bar.setWidgetResizable(True)
+    bar.setFixedWidth(190)
+    bar.setFrameShape(QFrame.Shape.StyledPanel)
+    inside = QWidget()
+    page = QVBoxLayout(inside)
+    page.setContentsMargins(4, 4, 4, 4)
+    buttons = QVBoxLayout()
+    buttons.setSpacing(1)
+    page.addLayout(buttons)
+    page.addStretch()
+    bar.setWidget(inside)
+    bar.setVisible(shown)
+    row = QHBoxLayout()
+    row.addWidget(bar)
+    row.addWidget(scroll, 1)
+    return row, buttons
+
+
+def _keep_scroll_place(scroll: QScrollArea) -> None:
+    """Call before making a list in ``scroll`` again: it stays scrolled to where it is. (Emptied, it would
+    jump to the top; and the focus, passing from the button just clicked to another, would scroll to that.)"""
+    bar = scroll.verticalScrollBar()
+    kept = getattr(scroll, '_kept_place', None)       # (made again twice in a row: the first place counts)
+    if kept is None:
+        kept = scroll._kept_place = [bar.value()]
+
+        def put(*_):
+            if getattr(scroll, '_kept_place', None) is kept:
+                bar.setValue(kept[0])
+
+        def settled():
+            try:
+                put()
+                bar.rangeChanged.disconnect(put)
+                if getattr(scroll, '_kept_place', None) is kept:
+                    scroll._kept_place = None
+            except (RuntimeError, TypeError):
+                pass   # (the tab was closed)
+        bar.rangeChanged.connect(put)
+        # (the new widgets are laid out, and the range is right again, once the event loop has run)
+        QTimer.singleShot(0, lambda: QTimer.singleShot(0, settled))
+    focused = QApplication.focusWidget()
+    if focused is not None and scroll.isAncestorOf(focused):
+        scroll.setFocus(Qt.FocusReason.OtherFocusReason)
+
+
+def _scroll_to(scroll: QScrollArea, widget: QWidget) -> None:
+    """Scroll so that ``widget`` is at the top."""
+    scroll._kept_place = None
+    top = widget.mapTo(scroll.widget(), widget.rect().topLeft()).y()
+    scroll.verticalScrollBar().setValue(max(0, top - 4))
 
 
 def _wrap_settings_tab_scroll(content: QWidget) -> QScrollArea:
@@ -924,7 +980,7 @@ def install_ok_only_popups_as_messages():
             setattr(QMessageBox, kind, staticmethod(_ok_only_popup_as_message(kind)))
 
 
-# The lists in Assets (Lines, rolling stock, Workers) are not made again while the player is clicking,
+# The lists in Assets (Lines, Workers, Rolling Stock) are not made again while the player is clicking,
 # only once there has been no click for this long.
 ASSETS_REFRESH_QUIET_SECONDS = 5.0
 
@@ -3360,7 +3416,7 @@ class MainWindow(QMainWindow):
         self._strip_controls_batch = getattr(self, '_strip_controls_batch', 0) + 1
         try:
             for player in players:
-                self._refresh_assets_now('DisplayRollingStockInfo', player, with_lines=False)
+                self._refresh_assets_now('DisplayRollingStockInfo', player)
             self.DisplayMarketplaceInfo()
             self.DisplayMapInfo()
             for player in players:
@@ -3486,7 +3542,7 @@ class MainWindow(QMainWindow):
             self._other_players_container.currentChanged.connect(self._on_game_session_other_subtab_changed)
             self.tabs.insertTab(1, self._other_players_container, "Other Players")
         for name in ('DisplayRollingStockInfo', 'DisplayLinesControls', 'DisplayWorkersControls'):
-            self._refresh_assets_now(name, new_player, with_lines=False)
+            self._refresh_assets_now(name, new_player)
         self.DisplayGovernmentInfo(new_player)
         try:
             self.DisplayLawInfo(new_player)
@@ -3617,12 +3673,7 @@ class MainWindow(QMainWindow):
             return (t or '').replace('&', '').strip()
 
         want = _norm_tab_title(subtab_name)
-        if want == 'Rolling Stock':
-            # (part of the Lines tab: open that and scroll to it)
-            want = 'Lines'
-            QTimer.singleShot(0, lambda pid=player_id: self._scroll_to_rolling_stock(
-                pid, (self.player_tabs_dict.get(pid) or {}).get('rolling_stock_tab')))
-        # Lines and Workers are inside Assets in the player's own tab.
+        # Lines, Workers and Rolling Stock are inside Assets in the player's own tab.
         assets, inner = d.get('assets_tab'), d.get('assets_subtabs')
         if assets is not None and inner is not None and tabs.indexOf(assets) >= 0:
             for j in range(inner.count()):
@@ -4102,12 +4153,12 @@ class MainWindow(QMainWindow):
         })
 
     def _create_player_tabs(self, player, for_other_player: bool = False):
-        """Create player tabs. When for_other_player=True: read-only, subtabs are Lines (with rolling stock), Workers, Finance, Construction."""
+        """Create player tabs. When for_other_player=True: read-only, subtabs are Lines, Workers, Rolling Stock, Finance, Construction."""
         player_id = self.operations.get_player_id(player)
         player_name = player.get_name()
         player_tabs = QTabWidget()
         player_tabs_dict = {'for_other_player': for_other_player}
-        # Assets tab: Lines (with rolling stock) and Workers combined (our player) or direct tabs (other players)
+        # Assets tab: Lines, Workers and Rolling Stock combined (our player) or direct tabs (other players)
         assets_tab = QWidget()
         assets_main_layout = QVBoxLayout()
         assets_tab.setLayout(assets_main_layout)
@@ -4117,12 +4168,7 @@ class MainWindow(QMainWindow):
         lines_tab = QWidget()
         lines_layout = QVBoxLayout()
         lines_tab.setLayout(lines_layout)
-        # One page: the company's lines, and under them its rolling stock.
-        lines_scroll, lines_page_layout = _make_tab_body_scroll()
-        lines_list = QWidget()
-        lines_scroll_layout = QVBoxLayout(lines_list)
-        lines_scroll_layout.setContentsMargins(0, 0, 0, 0)
-        lines_page_layout.addWidget(lines_list)
+        lines_scroll, lines_scroll_layout = _make_tab_body_scroll()
         if getattr(player, 'is_ai', False):
             from ai_specialties import label as specialty_label, specialties_of
             spec_names = [specialty_label(sp) for sp in specialties_of(player)]
@@ -4135,26 +4181,8 @@ class MainWindow(QMainWindow):
                 )
                 lines_layout.addWidget(spec_label)
         # The lines list (scrolls as usual) with a contents bar on the left: a button per line
-        # that scrolls to its section, then one per section and model of the rolling stock.
-        lines_body_row = QHBoxLayout()
-        lines_toc_scroll = QScrollArea()
-        lines_toc_scroll.setWidgetResizable(True)
-        lines_toc_scroll.setFixedWidth(190)
-        lines_toc_scroll.setFrameShape(QFrame.Shape.StyledPanel)
-        lines_toc_widget = QWidget()
-        toc_page_layout = QVBoxLayout(lines_toc_widget)
-        toc_page_layout.setContentsMargins(4, 4, 4, 4)
-        lines_toc_layout = QVBoxLayout()
-        lines_toc_layout.setSpacing(2)
-        toc_page_layout.addLayout(lines_toc_layout)
-        rolling_stock_toc_layout = QVBoxLayout()   # (filled by _rebuild_rolling_stock_toc)
-        rolling_stock_toc_layout.setSpacing(1)
-        toc_page_layout.addLayout(rolling_stock_toc_layout)
-        toc_page_layout.addStretch()
-        lines_toc_scroll.setWidget(lines_toc_widget)
-        lines_toc_scroll.setVisible(not for_other_player)
-        lines_body_row.addWidget(lines_toc_scroll)   # (the contents bar on the left)
-        lines_body_row.addWidget(lines_scroll, 1)
+        # that scrolls to its section.
+        lines_body_row, lines_toc_layout = _with_contents_bar(lines_scroll, not for_other_player)
         lines_layout.addLayout(lines_body_row, 1)
         player_tabs_dict['lines_toc_layout'] = lines_toc_layout
         if not for_other_player:
@@ -4169,16 +4197,18 @@ class MainWindow(QMainWindow):
         workers_scroll, workers_scroll_layout = _make_tab_body_scroll()
         workers_layout.addWidget(workers_scroll, 1)
         assets_subtabs.addTab(workers_tab, "Workers")
-        # Rolling stock, under the lines. Full trainsets first; spare locomotives and
+        # Rolling Stock: one page, no sub-tabs. Full trainsets first; spare locomotives and
         # railcars (not in any trainset) are listed underneath them.
         rolling_stock_tab = QWidget()
-        rolling_stock_body_layout = QVBoxLayout(rolling_stock_tab)
-        rolling_stock_body_layout.setContentsMargins(0, 0, 0, 0)
+        rolling_stock_main_layout = QVBoxLayout(rolling_stock_tab)
         rolling_stock_tabs = None  # (kept for older references; there are no sub-tabs now)
-        lines_page_layout.addWidget(rolling_stock_tab)
-        lines_page_layout.addStretch()
+        rolling_stock_scroll, rolling_stock_body_layout = _make_tab_body_scroll()
+        # (its contents bar, a button per section and per model, is filled by _rebuild_rolling_stock_toc)
+        rolling_stock_body_row, rolling_stock_toc_layout = _with_contents_bar(rolling_stock_scroll, not for_other_player)
+        rolling_stock_main_layout.addLayout(rolling_stock_body_row, 1)
+        assets_subtabs.addTab(rolling_stock_tab, "Rolling Stock")
         player_tabs_dict['rolling_stock_toc_layout'] = rolling_stock_toc_layout
-        player_tabs_dict['rolling_stock_scroll'] = lines_scroll
+        player_tabs_dict['rolling_stock_scroll'] = rolling_stock_scroll
         rolling_stock_section_headers = {}
 
         def _rolling_stock_section(title):
@@ -4197,10 +4227,7 @@ class MainWindow(QMainWindow):
         rolling_stock_trainsets_layout = QVBoxLayout()
         rolling_stock_trainsets_layout.setContentsMargins(0, 0, 0, 0)
         rolling_stock_trainsets_tab.setLayout(rolling_stock_trainsets_layout)
-        rolling_stock_title = QLabel("Rolling Stock")
-        rolling_stock_title.setStyleSheet("font-weight: bold; font-size: 15px; margin-top: 10px;")
-        rolling_stock_body_layout.insertWidget(0, rolling_stock_title)
-        rolling_stock_body_layout.insertWidget(1, rolling_stock_trainsets_tab)
+        rolling_stock_body_layout.insertWidget(0, rolling_stock_trainsets_tab)
         trainsets_header = QLabel("Trainsets")
         trainsets_header.setStyleSheet("font-weight: bold; font-size: 13px;")
         rolling_stock_trainsets_layout.addWidget(trainsets_header)
@@ -4214,10 +4241,12 @@ class MainWindow(QMainWindow):
         rolling_stock_railcars_tab, rolling_stock_railcars_layout = _rolling_stock_section(
             "Spare railcars (not in a trainset)")
         rolling_stock_railcars_content_layout = rolling_stock_railcars_layout
+        rolling_stock_body_layout.addStretch()
         if for_other_player:
-            # Other players: subtabs are Lines (with rolling stock), Workers, Finance, Construction (no Assets wrapper)
+            # Other players: subtabs are Lines, Workers, Rolling Stock, Finance, Construction (no Assets wrapper)
             player_tabs.addTab(lines_tab, "Lines")
             player_tabs.addTab(workers_tab, "Workers")
+            player_tabs.addTab(rolling_stock_tab, "Rolling Stock")
             other_finance_tab = self._create_finance_tab(player, player_tabs_dict, read_only=True)
             player_tabs.addTab(other_finance_tab, "Finance")
             player_tabs.currentChanged.connect(
@@ -4356,10 +4385,8 @@ class MainWindow(QMainWindow):
             stock_market_btn = QPushButton("Buy Rolling Stock from the Marketplace…")
             stock_market_btn.setToolTip("Trainsets, locomotives, railcars, ferries, horse cars and trolleys, and resources.")
             stock_market_btn.clicked.connect(lambda _=False, pid=player_id: self._open_marketplace_popup(pid, 'rolling_stock'))
-            market_row = QHBoxLayout()
-            market_row.addWidget(lines_market_btn)
-            market_row.addWidget(stock_market_btn)
-            lines_layout.insertLayout(0, market_row)
+            lines_layout.insertWidget(0, lines_market_btn)
+            rolling_stock_main_layout.insertWidget(0, stock_market_btn)
         map_tab = QWidget()
         # Create main horizontal layout: sidebar on left, map on right
         map_main_layout = QHBoxLayout()
@@ -4671,8 +4698,8 @@ class MainWindow(QMainWindow):
         player_tabs_dict['government_layout'] = gov_layout
         player_tabs_dict['assets_tab'] = assets_tab
         player_tabs_dict['assets_subtabs'] = assets_subtabs
-        # Every tab refreshes when it is opened (Assets' sub-tabs, and other players' Lines
-        # and Workers tabs, which sit directly in their company tab).
+        # Every tab refreshes when it is opened (Assets' sub-tabs, and other players' Lines,
+        # Workers and Rolling Stock tabs, which sit directly in their company tab).
         assets_subtabs.currentChanged.connect(
             lambda _i, pid=player_id: QTimer.singleShot(0, lambda: self._refresh_opened_subtab(pid)))
         player_tabs.currentChanged.connect(
@@ -6157,7 +6184,7 @@ class MainWindow(QMainWindow):
         if not rents:
             return ''
         who = ' and '.join(f"${fmt_money(dollars)} a year to {self.operations.get_player_name(p)}" for p, dollars in rents)
-        return f"It runs on top of another company's track, so each train on it will also pay rent: about {who}. "
+        return f"It runs on top of another company's track, so each train on it will pay rent there instead of upkeep: about {who}. "
 
     @staticmethod
     def _ground_crossings_text(cost_info: dict) -> str:
@@ -7878,9 +7905,7 @@ class MainWindow(QMainWindow):
         if box is None or scroll is None:
             return
         try:
-            bar = scroll.verticalScrollBar()
-            top = box.mapTo(scroll.widget(), box.rect().topLeft()).y()
-            bar.setValue(max(0, top - 4))
+            _scroll_to(scroll, box)
         except RuntimeError:
             pass
 
@@ -8321,59 +8346,6 @@ class MainWindow(QMainWindow):
             QMessageBox.warning(self, "Rename Station", f"Failed to rename the station: {e}")
         self._refresh_after_human_line_build()
 
-    def on_change_trainset_line(self, trainset, player):
-        current_line = self.operations.get_trainset_line_assignment(trainset)
-        line_names = (self.operations.get_player_rail_line_names(player) if hasattr(self.operations, 'get_player_rail_line_names') else self.operations.get_player_line_names(player))[:]
-        line_names.append("Unassign")
-        
-        dlg = QDialog(self)
-        dlg.setWindowTitle("Change Trainset Line Assignment")
-        dlg.setGeometry(200, 200, 400, 200)
-        layout = QVBoxLayout()
-        
-        layout.addWidget(QLabel(f"Current assignment: {current_line if current_line else 'Unassigned'}"))
-        layout.addWidget(QLabel("Select new line:"))
-        
-        line_combo = QComboBox()
-        line_combo.addItem("Unassign", None)
-        for line_name in line_names:
-            if line_name != "Unassign":
-                line_combo.addItem(line_name, line_name)
-        if current_line:
-            idx = line_combo.findData(current_line)
-            if idx >= 0:
-                line_combo.setCurrentIndex(idx)
-        
-        layout.addWidget(line_combo)
-        
-        btn_layout = QHBoxLayout()
-        assign_btn = QPushButton("Assign")
-        cancel_btn = QPushButton("Cancel")
-        btn_layout.addWidget(assign_btn)
-        btn_layout.addWidget(cancel_btn)
-        layout.addLayout(btn_layout)
-        dlg.setLayout(layout)
-        
-        def do_assign():
-            new_line = line_combo.currentData()
-            try:
-                if new_line:
-                    self.operations.submit_move(player, 'assign_trainset', trainset=trainset, line_name=new_line)
-                    self.add_message(f"Trainset assigned to line '{new_line}'.")
-                    QMessageBox.information(dlg, "Line Assignment Changed", f"Trainset assigned to line '{new_line}'.")
-                else:
-                    if self.operations.get_trainset_line_assignment(trainset):
-                        self.operations.submit_move(player, 'unassign_trainset', trainset=trainset)
-                    QMessageBox.information(dlg, "Line Assignment Changed", "Trainset unassigned from line.")
-                dlg.close()
-                self._refresh_assets_now('DisplayRollingStockInfo', player)
-            except Exception as e:
-                QMessageBox.warning(dlg, "Error", str(e))
-        
-        assign_btn.clicked.connect(do_assign)
-        cancel_btn.clicked.connect(dlg.close)
-        dlg.exec()
-
     def on_unassign_trainset_clicked(self):
         current_player = self.operations.get_current_player(self.current_player_index)
         if not current_player:
@@ -8427,10 +8399,11 @@ class MainWindow(QMainWindow):
         cancel.clicked.connect(dlg.close)
         dlg.exec()
 
-    def _assign_to_line_button(self, vehicle, player, move: str) -> QPushButton:
+    def _assign_to_line_button(self, vehicle, player, move: str, now_on: str = None) -> QPushButton:
         """'Assign to Line' drop-down menu of a spare vehicle: the company's lines of its kind;
         choosing one puts the vehicle on it at once. ``move`` is 'assign_trainset' or
-        'assign_vehicle' (buses, ferries and boats)."""
+        'assign_vehicle' (buses, ferries and boats). 'Change Line' for one that is ``now_on`` a line:
+        it takes its engineer along."""
         def fill(menu):
             def note(text):
                 menu.addAction(text).setEnabled(False)
@@ -8439,8 +8412,16 @@ class MainWindow(QMainWindow):
             if not names:
                 note(f"You have no {kind} line")
                 return
-            free = ops.get_player_engineer_count(player) - ops.get_player_assigned_trainsets_count(player)
-            note(f"Free engineers: {free}" if free > 0 else "No free engineer: hire one first")
+            if now_on:
+                note(f"Now on {now_on}".replace('&', '&&'))
+                names, can_run = [n for n in names if n != now_on], True
+                if not names:
+                    note(f"You have no other {kind} line")
+                    return
+            else:
+                free = ops.get_player_engineer_count(player) - ops.get_player_assigned_trainsets_count(player)
+                can_run = free > 0
+                note(f"Free engineers: {free}" if can_run else "No free engineer: hire one first")
             menu.addSeparator()
             lines = ops.get_map_lines() or {}
             loco = getattr(vehicle, 'locomotive', None)
@@ -8448,8 +8429,10 @@ class MainWindow(QMainWindow):
                 missing = self._line_lacks_power_for(loco, lines.get(name))
                 text = name + (f" ({missing})" if missing else "")
                 action = menu.addAction(text.replace('&', '&&'))
-                action.setEnabled(free > 0 and not missing)
+                action.setEnabled(can_run and not missing)
                 action.triggered.connect(lambda _=False, n=name: self._assign_to_line(vehicle, player, move, n))
+        if now_on:
+            return self._menu_button("Change Line", "Choose another line for it to run on.", fill)
         return self._menu_button("Assign to Line", "Choose the line it will run on.", fill)
 
     def _lines_for_vehicle(self, vehicle, player, move: str) -> tuple:
@@ -9463,7 +9446,7 @@ class MainWindow(QMainWindow):
         self.DisplayMarketplaceInfo()
         # (all of Assets at once, though the player has just clicked)
         for name in ('DisplayWorkersControls', 'DisplayRollingStockInfo', 'DisplayLinesControls'):
-            self._refresh_assets_now(name, current_player, with_lines=False)
+            self._refresh_assets_now(name, current_player)
         refresh_users = {
             CONSTRUCTION_WORKER.name: lambda: self.refresh_construction_tab(),
             LAWYER.name: lambda: self.DisplayLawInfo(current_player),
@@ -9901,10 +9884,40 @@ class MainWindow(QMainWindow):
                 page.runJavaScript(js)
 
     def _refresh_map_overlays(self) -> None:
-        """Redraw lines and stations on existing map webviews without reloading HTML."""
+        """Redraw lines, stations and people on existing map webviews without reloading HTML."""
         self._refresh_map_lines_overlay()
         self._refresh_map_stations_overlay()
+        self._refresh_map_population_overlay()
         self._invalidate_all_map_web_views()
+
+    def _refresh_map_population_overlay(self) -> None:
+        """Give the existing map webviews the people of every place as they are now (when they changed)."""
+        import json
+        game_map = self.operations.get_map() if self.operations else None
+        if not game_map or not hasattr(self, 'player_tabs_dict'):
+            return
+        if hasattr(self, 'view_show_population_action') and not self.view_show_population_action.isChecked():
+            return
+        now = hash(frozenset((game_map.population or {}).items()))
+        js = None
+        for player_id, player_tabs_dict in self.player_tabs_dict.items():
+            web_view = player_tabs_dict.get(f'map_web_view_{player_id}')
+            page = self._safe_get_webview_page(web_view) if web_view else None
+            if not page or player_tabs_dict.get('map_people_shown') == (id(web_view), now):
+                continue
+            if js is None:
+                view = compute_map_view_config(game_map)
+                points = filter_population_within_bounds(
+                    self.operations.get_population_points_for_display(game_map),
+                    view.min_lat, view.max_lat, view.min_lon, view.max_lon)
+                js = "window.refreshMapPopulation ? window.refreshMapPopulation({}) : false;".format(json.dumps(
+                    [[p['grid_x'], p['grid_y'], int(p['pop']), round(p['lat'], 6), round(p['lon'], 6)] for p in points],
+                    separators=(',', ':')))
+
+            def shown(done, tabs=player_tabs_dict, key=(id(web_view), now)):
+                if done:             # (not while the page still loads: the next refresh tries again)
+                    tabs['map_people_shown'] = key
+            page.runJavaScript(js, shown)
 
     def _refresh_map_lines_overlay(self) -> None:
         """Redraw line polylines on existing map webviews without reloading HTML."""
@@ -9947,7 +9960,7 @@ class MainWindow(QMainWindow):
                 station = min(candidates, key=lambda st: (st.get_x() - gx) ** 2 + (st.get_y() - gy) ** 2)
             except (TypeError, ValueError):
                 pass
-        cost = ops.station_line_expansion_cost()
+        cost = ops.station_line_expansion_cost(station, line_name)
         answer = QMessageBox.question(
             self, "Serve Line at Station",
             f"Have {line_name} stop at {station_name}?\n\nCost: ${cost:,}",
@@ -12407,18 +12420,13 @@ Static map (PyQt6-WebEngine not available). Run: poetry install && poetry run py
                     self._refresh_opened_subtab(pid)
                     return
 
-    def _refresh_assets_now(self, name: str, player, with_lines: bool = True) -> None:
+    def _refresh_assets_now(self, name: str, player) -> None:
         """Make one of the Assets lists again even while the player is clicking (its Refresh button,
-        its tab being opened, or a new game's tabs). The rolling stock takes the lines above it
-        along when they are showing: a line's figures depend on its vehicles."""
+        its tab being opened, or a new game's tabs)."""
         before = getattr(self, '_assets_refresh_now', False)
         self._assets_refresh_now = True
         try:
             getattr(self, name)(player)
-            if name == 'DisplayRollingStockInfo' and with_lines:
-                d = self.player_tabs_dict.get(self.operations.get_player_id(player)) or {}
-                if d.get('lines_tab') is not None and d['lines_tab'].isVisible():
-                    self.DisplayLinesControls(player)
         finally:
             self._assets_refresh_now = before
 
@@ -12437,12 +12445,12 @@ Static map (PyQt6-WebEngine not available). Run: poetry install && poetry run py
         for player_id, name in waiting:
             if player_id in players:
                 try:
-                    self._refresh_assets_now(name, players[player_id], with_lines=False)
+                    self._refresh_assets_now(name, players[player_id])
                 except Exception:
                     logger.exception("Refreshing %s failed", name)
 
     def _refresh_opened_subtab(self, player_id) -> None:
-        """Refresh the Lines (with rolling stock) or Workers list now showing in a company's tab, which was
+        """Refresh the Lines, Workers or Rolling Stock list now showing in a company's tab, which was
         just opened: at once, though the click that opened it was only now."""
         d = self.player_tabs_dict.get(player_id) if hasattr(self, 'player_tabs_dict') else None
         if not isinstance(d, dict) or not self.operations:
@@ -12462,7 +12470,8 @@ Static map (PyQt6-WebEngine not available). Run: poetry install && poetry run py
                 return
             if shown is d.get('lines_tab'):
                 self._refresh_assets_now('DisplayLinesControls', player)
-                self._refresh_assets_now('DisplayRollingStockInfo', player, with_lines=False)
+            elif shown is d.get('rolling_stock_tab'):
+                self._refresh_assets_now('DisplayRollingStockInfo', player)
             elif shown is d.get('workers_tab'):
                 self._refresh_assets_now('DisplayWorkersControls', player)
         except RuntimeError:
@@ -12950,15 +12959,13 @@ Static map (PyQt6-WebEngine not available). Run: poetry install && poetry run py
         if hasattr(self, 'ai_watch_finances_up_text') and self.ai_watch_finances_up_text:
             self.ai_watch_finances_up_text.setPlainText("\n".join(up_lines))
 
-    def _fare_slider_quarter_bounds(self) -> tuple[int, int]:
-        """Slider range in 1-cent steps: the 1830 base fare (2 cents) to $15.00 times the
+    def _fare_slider_bounds(self, step: float) -> tuple[int, int]:
+        """Slider range in steps of ``step`` dollars: 2 cents (a little under the 1830 base fare) to $15.00 times the
         long-distance and speed multipliers (long and fast lines may charge that many times the year's cap)."""
         from game_presets import LONG_DISTANCE_FARE_MAX_MULTIPLIER, SPEED_FARE_MAX_MULTIPLIER
-        from inflation_utils import FARE_QUARTER_DOLLARS, get_nominal_fare_cap
-        min_fare, _ = get_nominal_fare_cap(1830, start_year=1830, end_year=2050)
-        min_quarters = int(round(float(min_fare) / FARE_QUARTER_DOLLARS))
-        max_quarters = int(round(15.0 * LONG_DISTANCE_FARE_MAX_MULTIPLIER * SPEED_FARE_MAX_MULTIPLIER / FARE_QUARTER_DOLLARS))
-        return min_quarters, max_quarters
+        lowest = int(round(0.02 / step))
+        highest = int(round(15.0 * LONG_DISTANCE_FARE_MAX_MULTIPLIER * SPEED_FARE_MAX_MULTIPLIER / step))
+        return lowest, highest
 
     @staticmethod
     def _slider_number_box(slider, scale: float, decimals: int, prefix: str = "", suffix: str = ""):
@@ -12991,43 +12998,42 @@ Static map (PyQt6-WebEngine not available). Run: poetry install && poetry run py
         return box
 
     def _add_line_fare_controls(self, line, layout) -> None:
-        from inflation_utils import FARE_QUARTER_DOLLARS, format_fare_display
+        from inflation_utils import fare_step, format_fare_display
 
-        min_fare_quarters, max_fare_quarters = self._fare_slider_quarter_bounds()
+        step = fare_step(self.operations.get_year())
+        lowest, highest = self._fare_slider_bounds(step)
         current_fare = self.operations.get_line_fare(line)
-        current_quarters = int(round(current_fare / FARE_QUARTER_DOLLARS))
-        current_quarters = max(min_fare_quarters, min(max_fare_quarters, current_quarters))
 
         layout.addWidget(QLabel("Fare:"))
         fare_slider = QSlider(Qt.Orientation.Horizontal)
-        fare_slider.setMinimum(min_fare_quarters)
-        fare_slider.setMaximum(max_fare_quarters)
-        fare_slider.setValue(current_quarters)
+        fare_slider.setMinimum(lowest)
+        fare_slider.setMaximum(highest)
+        fare_slider.setValue(max(lowest, min(highest, int(round(current_fare / step)))))
         fare_slider.setSingleStep(1)
-        fare_slider.setPageStep(int(round(0.10 / FARE_QUARTER_DOLLARS)))  # 10 cents
+        fare_slider.setPageStep(int(round(0.10 / step)))  # 10 cents
         fare_slider.setTickPosition(QSlider.TickPosition.TicksBelow)
-        fare_slider.setTickInterval(int(round(1.0 / FARE_QUARTER_DOLLARS)))  # $1
+        fare_slider.setTickInterval(int(round(1.0 / step)))  # $1
         fare_slider.setMinimumWidth(200)
 
         fare_label = QLabel(format_fare_display(current_fare))
         fare_label.setMinimumWidth(48)
 
-        def update_fare(quarters, line_obj=line, label=fare_label, slider=fare_slider):
-            fare = quarters * FARE_QUARTER_DOLLARS
+        def update_fare(steps, line_obj=line, label=fare_label, slider=fare_slider):
+            fare = steps * step
             self.operations.submit_move(self._acting_player(), 'set_fare', line=line_obj, fare=fare)
             label.setText(format_fare_display(fare))
             self._schedule_fare_forecast()
 
         fare_slider.valueChanged.connect(update_fare)
         layout.addWidget(fare_slider)
-        layout.addWidget(self._slider_number_box(fare_slider, FARE_QUARTER_DOLLARS, 2, prefix="$"))
+        layout.addWidget(self._slider_number_box(fare_slider, step, 3 if step < 0.01 else 2, prefix="$"))
         accepted = self._line_accepted_fare_text(line)
         if accepted:
             accepted_label = QLabel(accepted)
             accepted_label.setToolTip(
                 "Riders pay at most this fare: the year's base fare, times more on longer lines "
                 "(up to 1.5x at 20 miles), on faster vehicles (up to 1.5x at an average of 50 mph; "
-                "a bus is slowed by the traffic of the time of day) and on better lines (up to 1.1x at quality 3). "
+                "stations and street-level track slow trains, so fewer stops make a train line faster; a bus is slowed by the traffic of the time of day) and on better lines (up to 1.1x at quality 3). "
                 "Ask more and riders leave the line: none are left at one and a half times this fare. "
                 "Where it is a range, riders on the slowest vehicles or in the worst traffic accept the lower fare.")
             layout.addWidget(accepted_label)
@@ -13045,10 +13051,14 @@ Static map (PyQt6-WebEngine not available). Run: poetry install && poetry run py
             speeds = [f"{m[k]:.2f}" for k in ('speed_low', 'speed_high')]
         except Exception:
             return ""
+        average = ops.line_ride_speed(line)
+        runs = (f"\nTrains run at {average * line.stop_speed_factor():.0f} mph with this line's stops"
+                f"{' and street-level track' if line.street_level_share() > 0 else ''} "
+                f"(their average speed: {average:.0f} mph)" if average and line.running_pace()[:2] != STEADY_PACE[:2] else "")
         return (f"Riders accept up to {cap if low == cap else f'{low}–{cap}'} "
                 f"(base {format_fare_display(base)} × distance {m['distance']:.2f} "
                 f"× speed {'–'.join(dict.fromkeys(speeds))} "
-                f"× quality {m['quality']:.2f})")
+                f"× quality {m['quality']:.2f})" + runs)
     
     def DisplayLinesControls(self, player=None):
         if player is None:
@@ -13074,7 +13084,6 @@ Static map (PyQt6-WebEngine not available). Run: poetry install && poetry run py
             refresh_btn = QPushButton("Refresh")
             def refresh_with_player():
                 self._refresh_assets_now('DisplayLinesControls', player)
-                self._refresh_assets_now('DisplayRollingStockInfo', player, with_lines=False)
             refresh_btn.clicked.connect(refresh_with_player)
             lines_layout.insertWidget(0, refresh_btn)
         scroll_layout = lines_scroll_layout
@@ -13172,7 +13181,7 @@ Static map (PyQt6-WebEngine not available). Run: poetry install && poetry run py
                 maint_spin.setRange(0, assigned_here + self.operations.player_maintenance_workers_free(data_player))
                 maint_spin.setValue(assigned_here)
                 maint_spin.setToolTip(
-                    "Maintenance workers on this line. They raise line quality, each a little less than the last "
+                    "Maintenance workers on this line, spread evenly over its stations. At a hub they also work for your other lines there. They raise line quality, each a little less than the last "
                     "(about +0.27 for the first, +1.0 for 5, +1.5 for 10, +1.9 for 20, never past 3.0), which draws more riders. Rent maintenance workers in the Workers tab."
                 )
 
@@ -13185,6 +13194,10 @@ Static map (PyQt6-WebEngine not available). Run: poetry install && poetry run py
                     return on_change
                 maint_spin.valueChanged.connect(make_maint_handler(line_name, data_player, maint_spin))
                 line_layout.addWidget(maint_spin)
+                if line.hub_workers:
+                    hub_label = QLabel(f"+{line.hub_workers:.1f} at hubs")
+                    hub_label.setToolTip("Maintenance workers of your other lines at the stations this line shares with them.")
+                    line_layout.addWidget(hub_label)
                 if not for_other and self.operations.get_available_line_upgrades(line):
                     upgrade_btn = QPushButton("Upgrade")
                     def make_upgrade_handler(l, p):
@@ -13245,13 +13258,13 @@ Static map (PyQt6-WebEngine not available). Run: poetry install && poetry run py
 
     @staticmethod
     def _rolling_stock_model_header(text: str) -> QLabel:
-        """A model's subsection heading in the Lines tab's rolling stock."""
+        """A model's subsection heading in the Rolling Stock tab."""
         header = QLabel(text)
         header.setStyleSheet("font-weight: bold; color: #444; margin-top: 4px;")
         return header
 
     def _rebuild_rolling_stock_toc(self, player_id) -> None:
-        """The rolling stock's part of the Lines tab's contents bar: a button per section and, indented under it, per
+        """The Rolling Stock tab's contents bar: a button per section and, indented under it, per
         model, each scrolling to its heading."""
         d = self.player_tabs_dict.get(player_id) or {}
         toc = d.get('rolling_stock_toc_layout')
@@ -13263,9 +13276,6 @@ Static map (PyQt6-WebEngine not available). Run: poetry install && poetry run py
                 toc.takeAt(0)
         except RuntimeError:
             return
-        title = QLabel("Rolling Stock")
-        title.setStyleSheet("font-weight: bold; margin-top: 8px;")
-        toc.addWidget(title)
         entries = list(d.get('rolling_stock_toc_entries') or [])
         cars, car_entries = d.get('rolling_stock_railcar_toc') or (0, [])
         headers = d.get('rolling_stock_section_headers') or {}
@@ -13290,8 +13300,7 @@ Static map (PyQt6-WebEngine not available). Run: poetry install && poetry run py
         if scroll is None or widget is None:
             return
         try:
-            top = widget.mapTo(scroll.widget(), widget.rect().topLeft()).y()
-            scroll.verticalScrollBar().setValue(max(0, top - 4))
+            _scroll_to(scroll, widget)
         except RuntimeError:
             pass
 
@@ -13429,11 +13438,7 @@ Static map (PyQt6-WebEngine not available). Run: poetry install && poetry run py
                             return lambda: self.on_unassign_trainset_for_trainset(t, p)
                         unassign_btn.clicked.connect(make_unassign_handler(ts, player))
                         trainset_layout.addWidget(unassign_btn)
-                        change_line_btn = QPushButton("Change Line")
-                        def make_change_handler(t, p):
-                            return lambda: self.on_change_trainset_line(t, p)
-                        change_line_btn.clicked.connect(make_change_handler(ts, player))
-                        trainset_layout.addWidget(change_line_btn)
+                        trainset_layout.addWidget(self._assign_to_line_button(ts, player, 'assign_trainset', line_assignment))
                     else:
                         trainset_layout.addWidget(self._assign_to_line_button(ts, player, 'assign_trainset'))
                     for menu_btn in self._trainset_menu_buttons(ts, player):
@@ -16042,6 +16047,13 @@ def _when_not_clicking(method):
             return None
         waiting.pop((player_id, name), None)
         made.add(name)
+        scroll = tabs.get({'DisplayLinesControls': 'lines_scroll', 'DisplayWorkersControls': 'workers_scroll'}.get(
+            name, 'rolling_stock_scroll'))
+        if scroll is not None:
+            try:
+                _keep_scroll_place(scroll)
+            except RuntimeError:   # (the tab was closed)
+                pass
         return method(self, player)
     return wrapper
 

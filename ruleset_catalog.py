@@ -39,6 +39,7 @@ def _locomotive_to_dict(loco: Locomotive) -> dict:
         "miles_per_unit": loco.miles_per_unit,
         "top_speed": loco.top_speed,
         "average_speed": loco.average_speed,
+        "stopping_time": loco.stopping_time,
         "capacity": loco.capacity,
         "needs_third_rail": bool(loco.needs_third_rail),
         "needs_overhead_wire": bool(loco.needs_overhead_wire),
@@ -53,6 +54,8 @@ def _locomotive_to_dict(loco: Locomotive) -> dict:
         **({"category": loco.category} if getattr(loco, "category", None) else {}),
         **({"marketplace_start_stock": loco.marketplace_start_stock}
            if getattr(loco, "marketplace_start_stock", 0) else {}),
+        **({"marketplace_restock_per_year": loco.marketplace_restock_per_year}
+           if getattr(loco, "marketplace_restock_per_year", 0) else {}),
     }
 
 
@@ -79,6 +82,7 @@ def _ferry_to_dict(ferry: Ferry) -> dict:
         "miles_per_unit": ferry.miles_per_unit,
         "top_speed": ferry.top_speed,
         "average_speed": ferry.average_speed,
+        "stopping_time": ferry.stopping_time,
         "capacity": ferry.capacity,
         "quality": ferry.quality,
         "maitnance_costs": ferry.maitnance_costs,
@@ -97,6 +101,7 @@ def _bus_to_dict(bus: Bus) -> dict:
         "miles_per_unit": bus.miles_per_unit,
         "top_speed": bus.top_speed,
         "average_speed": bus.average_speed,
+        "stopping_time": bus.stopping_time,
         "capacity": bus.capacity,
         "quality": bus.quality,
         "maitnance_costs": bus.maitnance_costs,
@@ -124,6 +129,8 @@ def _dict_to_locomotive(d: dict) -> Locomotive:
     loco = _new_locomotive(d)
     # Copies the marketplace has of it when it first goes on sale (0: the usual number).
     loco.marketplace_start_stock = int(d.get("marketplace_start_stock", 0) or 0)
+    # Copies it gets more each year (0: as every locomotive).
+    loco.marketplace_restock_per_year = int(d.get("marketplace_restock_per_year", 0) or 0)
     return loco
 
 
@@ -197,6 +204,14 @@ def _dict_to_bus(d: dict) -> Bus:
     )
 
 
+def _with_stopping_time(vehicle, d: dict):
+    """The vehicle with its ruleset's own stopping time, if it has one other than its model's usual one."""
+    seconds = d.get("stopping_time")
+    if seconds is not None and float(seconds) != vehicle.stopping_time:
+        vehicle.stopping_time = seconds
+    return vehicle
+
+
 def vehicles_data_to_registry(data: dict):
     """Build a VehicleRegistry from a vehicles.json document."""
     from vehicle_presets import VehicleRegistry
@@ -208,16 +223,16 @@ def vehicles_data_to_registry(data: dict):
     reg._buses = []
     for item in data.get("locomotives") or []:
         if isinstance(item, dict):
-            reg._locomotives.append(_dict_to_locomotive(item))
+            reg._locomotives.append(_with_stopping_time(_dict_to_locomotive(item), item))
     for item in data.get("railcars") or []:
         if isinstance(item, dict):
             reg._railcars.append(_dict_to_railcar(item))
     for item in data.get("ferries") or []:
         if isinstance(item, dict):
-            reg._ferries.append(_dict_to_ferry(item))
+            reg._ferries.append(_with_stopping_time(_dict_to_ferry(item), item))
     for item in data.get("buses") or []:
         if isinstance(item, dict):
-            reg._buses.append(_dict_to_bus(item))
+            reg._buses.append(_with_stopping_time(_dict_to_bus(item), item))
     return reg
 
 
