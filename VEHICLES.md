@@ -10,6 +10,7 @@ Each vehicle has the following key attributes:
 - **Fuel Type**: Coal, Wood, Oil, Electricity, or Food
 - **Top Speed**: Maximum speed in mph
 - **Average Speed**: Typical operating speed in mph
+- **Stopping Time**: Seconds it stands at each station: 10-20 for buses and coaches, 20-30 for horsecars, trolleys and LRVs, 30-45 for EMUs, DMUs and subway cars, 60-90 for trains pulled by a locomotive, 180-300 for ferries, depending on the model
 - **Miles per Unit**: Fuel efficiency
 - **Maintenance Costs**: Annual maintenance cost
 - **Base Price**: Base purchase price (before inflation)

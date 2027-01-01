@@ -666,6 +666,8 @@ def polyline_has_self_overlap(points: list, tolerance: float = 0.02) -> bool:
     return False
 
 
+# Worked out here, and (new maps, whose first start would take most of a minute) shipped with the game.
+_SHIPPED_WATER_CELLS_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'water_cells')
 _WATER_CELLS_CACHE_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), '.water_cells_cache')
 
 
@@ -679,13 +681,14 @@ def _water_cells_cache_path(cache_key: str, cells: list, data_stamp: str = '') -
 def _cached_water_cells(cache_key: str, cells: list, data_stamp: str = ''):
     import json
     path, digest = _water_cells_cache_path(cache_key, cells, data_stamp)
-    try:
-        with open(path, encoding='utf-8') as f:
-            data = json.load(f)
-        if data.get('digest') == digest:
-            return [tuple(c) for c in data.get('wet', [])]
-    except Exception:
-        pass
+    for file in (path, os.path.join(_SHIPPED_WATER_CELLS_DIR, os.path.basename(path))):
+        try:
+            with open(file, encoding='utf-8') as f:
+                data = json.load(f)
+            if data.get('digest') == digest:
+                return [tuple(c) for c in data.get('wet', [])]
+        except Exception:
+            pass
     return None
 
 

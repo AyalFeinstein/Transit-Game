@@ -1,12 +1,12 @@
 """Build the dated streets of the New York City (nyc_historic) and New York Metropolitan Zone
-(ny_metro_wide, and the smaller ny_metro_large and ny_metro_historic of older saves) maps. For each map (MAPS):
+(ny_metro_region, and the smaller ny_metro_wide, ny_metro_large and ny_metro_historic of older saves) maps. For each map (MAPS):
 
     static/<map>_streets.js     what the map draws (land, water, parks, streets)
     <map>_roads.npz             the same streets for the game's rules (AI routes, bus lines...;
                                 see dated_roads.py)
 
     pip install shapely          (needed only here, not by the game)
-    python generate_nyc_historic_streets.py [nyc_historic | ny_metro_wide | ny_metro_large | ny_metro_historic]
+    python generate_nyc_historic_streets.py [nyc_historic | ny_metro_region | ny_metro_wide | ny_metro_large | ny_metro_historic]
 
 Both files come from the same pieces with the same years, so a street that is not drawn does not
 exist for the rules either. Geometry comes from OpenStreetMap (Overpass API; answers are kept in
@@ -106,12 +106,18 @@ QUERIES['metro_parks_east'] = (
 # The strips around it that only the wide map has.
 _WIDE = {'west': '(40.285,-74.70,41.91,-74.53)', 'south': '(40.285,-74.53,40.40,-71.72)',
          'north': '(41.86,-74.53,41.91,-71.72)', 'far_east': '(40.40,-71.74,41.86,-71.72)'}
-for _side, _tile in _WIDE.items():
-    QUERIES[f'wide_roads_{_side}'] = (
+# The strips around that one that only the region map has.
+_REGION_STRIPS = {
+    'southwest': '(40.04,-75.285,40.50,-74.70)', 'west': '(40.50,-75.285,41.20,-74.70)',
+    'northwest': '(41.20,-75.285,42.166,-74.70)', 'south': '(40.04,-74.70,40.285,-71.272)',
+    'north': '(41.91,-74.70,42.166,-73.30)', 'northeast': '(41.91,-73.30,42.166,-71.272)',
+    'east': '(40.285,-71.72,41.91,-71.272)'}
+for _side, _tile in [(f'wide_%s_{k}', v) for k, v in _WIDE.items()] + [(f'region_%s_{k}', v) for k, v in _REGION_STRIPS.items()]:
+    QUERIES[_side % 'roads'] = (
         'way["highway"~"^(motorway|trunk|primary|secondary|tertiary|motorway_link|trunk_link|primary_link'
         f'|secondary_link|tertiary_link|pedestrian|busway)$"]{_tile};out tags geom;')
-    QUERIES[f'wide_side_streets_{_side}'] = f'way["highway"~"^(unclassified|residential|living_street)$"]{_tile};out tags geom;'
-    QUERIES[f'wide_parks_{_side}'] = (
+    QUERIES[_side % 'side_streets'] = f'way["highway"~"^(unclassified|residential|living_street)$"]{_tile};out tags geom;'
+    QUERIES[_side % 'parks'] = (
         f'(way{_NAMED_PARK}{_tile};relation{_NAMED_PARK}{_tile};way["landuse"="cemetery"]["name"]{_tile};'
         f'relation["landuse"="cemetery"]["name"]{_tile};'
         f'relation["boundary"~"^(national_park|protected_area)$"]["name"]{_tile};);out geom;')
@@ -147,6 +153,12 @@ MAPS['ny_metro_wide'] = {
     'area': (-74.69, 40.295, -71.73, 41.90),
     'roads': MAPS['ny_metro_large']['roads'] + [k for k in QUERIES if k.startswith(('wide_roads', 'wide_side_streets'))],
     'parks': MAPS['ny_metro_large']['parks'] + [k for k in QUERIES if k.startswith('wide_parks')],
+}
+MAPS['ny_metro_region'] = {
+    **MAPS['ny_metro_wide'],
+    'area': (-75.275, 40.05, -71.28, 42.156),
+    'roads': MAPS['ny_metro_wide']['roads'] + [k for k in QUERIES if k.startswith(('region_roads', 'region_side_streets'))],
+    'parks': MAPS['ny_metro_wide']['parks'] + [k for k in QUERIES if k.startswith('region_parks')],
 }
 MAP_NAME = sys.argv[1] if len(sys.argv) > 1 else 'nyc_historic'
 if MAP_NAME not in MAPS:

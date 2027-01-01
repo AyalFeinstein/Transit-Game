@@ -99,6 +99,9 @@ class RightOfWay:
 class Line(RightOfWay):
     # Quality before maintenance workers and vehicles add to it (ferry and bus lines have their own).
     base_quality = TRAIN_LINE_BASE_QUALITY
+    # Its company's other lines' maintenance workers at the stations it shares with them
+    # (Operations.spread_maintenance_workers).
+    hub_workers = 0.0
 
     def __init__(self,
                  name,
@@ -143,6 +146,10 @@ class Line(RightOfWay):
             'night': 0.0
         }
     
+    def workers_at_stations(self) -> float:
+        """Maintenance workers at all its stations: its own and, at hubs, those of the lines it shares them with."""
+        return float(self.maintenance_workers or 0) + float(self.hub_workers or 0)
+
     def update_quality(self):
         """Update quality based on maintenance workers, locomotive quality, and railcar quality.
         Line quality = base (base_quality + maintenance_quality_gain(workers): diminishing returns, approaching +2.0)
@@ -152,7 +159,8 @@ class Line(RightOfWay):
         Quality range is now 1.0-15.0, with 10.0-15.0 reserved for first class cars.
         Max line quality is 3.0 (for ridership calculations), but individual vehicle quality can be up to 15.0."""
         # Maintenance workers on strike do no work (their line gets no quality from them).
-        working = int(self.maintenance_workers or 0)
+        # Those of the company's other lines at shared stations look after this line too.
+        working = self.workers_at_stations()
         owner = getattr(self, 'owner', None)
         try:
             rental = owner.get_worker_rental("Maintenance Worker") if owner is not None else None
@@ -244,15 +252,53 @@ class Line(RightOfWay):
             speed = self._effective_train_speed_mph(avg_speed_mph)
             if speed <= 0:
                 return 0.0
-            travel_hours = total_distance / speed
+            from game_presets import running_hours
+            travel_hours = running_hours(total_distance, self.stops_on_the_way(), speed, self.running_pace())
             if include_station_dwell:
-                from game_presets import STATION_DWELL_MINUTES_PER_STOP
                 num_stations = len(self.get_stations()) if hasattr(self, 'get_stations') else 0
-                travel_hours += num_stations * (STATION_DWELL_MINUTES_PER_STOP / 60.0)
+                travel_hours += num_stations * self.running_pace()[2]
             self.traversal_time_hours = travel_hours
             return travel_hours
         except Exception:
             return 0
+
+    def running_pace(self) -> tuple:
+        """How its trains run between stations, what each stop costs them and how long they stand there (the average train's; none: a usual
+        one's), slower the more of its track is at street level: game_presets.train_pace. Steady on bus and ferry
+        lines."""
+        from ai_specialties import _rail_vehicle_class
+        from game_presets import train_pace
+        paces, street = [], self.street_level_share()
+        for vehicle in self.vehicles or []:
+            loco = getattr(vehicle, 'locomotive', None) or vehicle
+            paces.append(train_pace(getattr(loco, 'average_speed', None), getattr(loco, 'top_speed', None),
+                                    _rail_vehicle_class(vehicle) == 'light', street,
+                                    getattr(loco, 'stopping_time', None)))
+        if not paces:
+            return train_pace(street_share=street)
+        return tuple(round(sum(p[k] for p in paces) / len(paces), 9 if k == 2 else 6) for k in (0, 1, 2))
+
+    def street_level_share(self) -> float:
+        """How much of its track (by length, 0-1) is at street level."""
+        route, levels = self.route or [], getattr(self, 'elevation_levels', None) or []
+        known = self.__dict__.get('_street_share_known')
+        if known is not None and known[0] == levels and known[1] == route:
+            return known[2]
+        lengths = [math.hypot(b[0] - a[0], b[1] - a[1]) for a, b in zip(route, route[1:])]
+        street = sum(d for i, d in enumerate(lengths) if i >= len(levels) or levels[i] == 'street')
+        share = round(street / sum(lengths), 6) if sum(lengths) > 0 else 1.0
+        self._street_share_known = (list(levels), list(route), share)
+        return share
+
+    def stops_on_the_way(self) -> int:
+        """How many times a vehicle slows down for a station and starts again from one end to the other."""
+        return max(0, len(self.get_stations() or []) - 1)
+
+    def stop_speed_factor(self) -> float:
+        """How many times its vehicles' average speed they really run at with the line's stops: more than 1
+        with few stops, less with many or at street level (1 on bus and ferry lines)."""
+        from game_presets import running_speed
+        return running_speed(self.route_length_miles(), self.stops_on_the_way(), 1.0, self.running_pace())
 
     def _effective_train_speed_mph(self, fallback: float = 30.0) -> float:
         """Average speed from assigned trainsets (mph)."""
@@ -565,12 +611,29 @@ class Line(RightOfWay):
         return self.profit
     
     def track_upkeep_factor(self, segment: int) -> float:
-        """Upkeep of the route's segment as a factor of street track's: not 1 only for ground-level
+        """Upkeep of the route's segment as a factor of TRACK_UPKEEP_PER_UNIT: before that of its level, not 1 only for ground-level
         track, by the population when it was built (ground_upkeep), bridges and tunnels over open water, and track several lines run on
-        (duplicate lines, line_duplicates): each pays its part."""
+        (line_duplicates): each pays its part, and none where it pays another company rent. Times the factor of its
+        level (level_upkeep_factor)."""
         shares = getattr(self, '_track_shares', None)
         part = shares[segment] if shares and len(shares) == len(self.route) - 1 else 1.0
-        return part * self.ground_upkeep_factor(segment)
+        return part * self.ground_upkeep_factor(segment) * self.level_upkeep_factor(segment)
+
+    upkeep_by_level = True      # (game_presets.LEVEL_UPKEEP_FACTOR)
+
+    def level_upkeep_factor(self, segment: int = None) -> float:
+        """How many times the usual maintenance the segment's level makes it cost (game_presets.LEVEL_UPKEEP_FACTOR);
+        without a segment, the average of the line's track by length. 1 for bus and ferry lines."""
+        if not self.upkeep_by_level:
+            return 1.0
+        from game_presets import LEVEL_UPKEEP_FACTOR
+        levels, route = getattr(self, 'elevation_levels', None) or [], self.route or []
+        factor = lambda i: LEVEL_UPKEEP_FACTOR.get(levels[i] if i < len(levels) else 'street', 1.0)
+        if segment is not None:
+            return factor(segment)
+        lengths = [math.hypot(b[0] - a[0], b[1] - a[1]) for a, b in zip(route, route[1:])]
+        total = sum(lengths)
+        return sum(d * factor(i) for i, d in enumerate(lengths)) / total if total > 0 else LEVEL_UPKEEP_FACTOR['street']
 
     def ground_upkeep_factor(self, segment: int) -> float:
         known = getattr(self, 'ground_upkeep', None)
@@ -590,6 +653,7 @@ class Line(RightOfWay):
         total_maitnance = 0
         for vehicle in self.vehicles:
             total_maitnance += vehicle.get_maitnance_costs(current_year)
+        total_maitnance *= self.level_upkeep_factor()
         # Distance-based track maintenance (grid units ≈ km). Vertex count must not matter.
         from game_presets import TRACK_UPKEEP_PER_UNIT
         total_distance = 0.0
@@ -646,6 +710,11 @@ class Ferry(Line):
     """Ferry line - can traverse water and areas within 60m of water.
     Only terminals need to be constructed, the route itself is free."""
     base_quality = FERRY_LINE_BASE_QUALITY
+    upkeep_by_level = False
+
+    def running_pace(self) -> tuple:
+        from game_presets import FERRY_PACE, steady_pace
+        return steady_pace(self.vehicles, FERRY_PACE)
 
     def __init__(self,
                  name: str,
@@ -687,6 +756,11 @@ class Bus(Line):
     """Bus line - can only traverse streets/roads, not water or off-road terrain.
     Buses are cheaper to build but get stuck in traffic when it exists."""
     base_quality = BUS_LINE_BASE_QUALITY
+    upkeep_by_level = False
+
+    def running_pace(self) -> tuple:
+        from game_presets import steady_pace
+        return steady_pace(self.vehicles)
 
     def __init__(self,
                  name: str,
@@ -737,9 +811,8 @@ class Bus(Line):
 
             travel_hours = total_distance / effective_speed if effective_speed > 0 else 0
             if include_station_dwell:
-                from game_presets import STATION_DWELL_MINUTES_PER_STOP
                 num_stations = len(self.get_stations()) if hasattr(self, 'get_stations') else 0
-                travel_hours += num_stations * (STATION_DWELL_MINUTES_PER_STOP / 60.0)
+                travel_hours += num_stations * self.running_pace()[2]
             self.traversal_time_hours = travel_hours
             return travel_hours
         except Exception:

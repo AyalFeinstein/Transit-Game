@@ -1,4 +1,5 @@
-"""New York Metropolitan Zone map (the one new games get), with the streets of each game year.
+"""New York Metropolitan Zone map, with the streets of each game year (for games saved on it: new games
+get map_presets_ny_metro_region, whose edges are farther out still).
 
 map_presets_ny_metro_large with more cells on every side (EXTRA_CELLS): from Princeton and the
 Delaware's hills to Charlestown, Rhode Island, and from Long Branch to Winsted, so that every town a
@@ -11,8 +12,8 @@ import os
 
 MAP_NAME = "New York Metropolitan Zone"
 MAP_ID = "ny_metro_wide"
-NEW_GAME_DEFAULT = True
-REPLACED_BY = None
+NEW_GAME_DEFAULT = False
+REPLACED_BY = "ny_metro_region"
 
 HISTORIC_STREETS_FILE = 'ny_metro_wide_streets.js'      # drawn, in static/
 ROAD_DATA_FILE = 'ny_metro_wide_roads.npz'              # the same dated streets, for the rules and the AI
@@ -124,6 +125,8 @@ _EDGE_CENTERS = [{'name': name, 'lat': lat, 'lon': lon, 'pop_1830': people, 'spr
     ('Port Jervis', 41.375, -74.692, 500), ('Winsted', 41.921, -73.060, 1000), ('Westerly', 41.377, -71.827, 1200),
 )]
 
+_AREA_BOXES = (("Mercer County", 40.15, 40.42, -74.94, -74.46), ("Sussex County", 40.92, 41.36, -75.00, -74.37))
+
 
 def _load_rules():
     """map_presets_ny_metro_large again, as a module of its own with this map's edges."""
@@ -139,7 +142,7 @@ def _load_rules():
                 value.__module__ = __name__
     geography.PLACE_NAMES += _EDGE_PLACE_NAMES
     geography.METRO_SUBURB_POPULATION_CENTERS += _EDGE_CENTERS
-    geography.AREA_BOXES += (("Mercer County", 40.15, 40.42, -74.94, -74.46), ("Sussex County", 40.92, 41.36, -75.00, -74.37))
+    geography.AREA_BOXES += _AREA_BOXES
     return module
 
 

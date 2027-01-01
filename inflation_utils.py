@@ -60,10 +60,10 @@ def inflate_economic_value(
 
 
 # The base fare riders accept at the start of the timeline (1830), and the ceiling it rises to
-# by the end, by the same percentage every year (about 2.2%): 2.4 cents in 1840, 3.9 in 1860, 9 in 1900, 28
-# in 1950, 90 in 2000. (In a straight line until 28 December 2026: 14 cents in 1840, 36 in 1860.) A line's own limit is this times its distance, speed and quality multipliers
+# by the end, by the same percentage every year (about 2.0%): 3.7 cents in 1840, 5.5 in 1860, 12 in 1900, 33
+# in 1950, 91 in 2000. (In a straight line until 28 December 2026: 14 cents in 1840, 36 in 1860.) A line's own limit is this times its distance, speed and quality multipliers
 # (game_presets.long_distance_fare_multiplier, game_presets.speed_fare_multiplier, game_presets.quality_fare_multiplier).
-FARE_AT_START = 0.02   # (3 cents, rising to $3.50, until 24 December 2026)
+FARE_AT_START = 0.03   # (3 cents, rising to $3.50, until 24 December 2026; 2 cents until 29 December, 2.5 until 30 December 2026)
 FARE_CAP_AT_END = 2.50
 
 
@@ -76,7 +76,7 @@ def get_nominal_fare_cap(
     max_real_fare: float = FARE_CAP_AT_END,
     inflation_max_factor: float = 5.5,
 ) -> tuple[float, float]:
-    """Nominal min/max acceptable base fare (FARE_AT_START, 2 cents, floor; ceiling rises from it
+    """Nominal min/max acceptable base fare (FARE_AT_START, 3 cents, floor; ceiling rises from it
     to FARE_CAP_AT_END ($2.50) by end_year). A line's own limit multiplies the ceiling by its
     distance, speed and quality multipliers (Operations.get_line_max_acceptable_fare).
 
@@ -90,18 +90,25 @@ def get_nominal_fare_cap(
                                       (float(year) - float(start_year)) / float(end_year - start_year))
 
 
-FARE_QUARTER_DOLLARS = 0.01  # fares move in 1-cent steps (the name predates the change from 25 cents)
+HALF_CENT_FARES_UNTIL = 1920   # fares move in half cents before this year, in whole cents from it on
 
 
-def round_fare_to_quarter(dollars: float) -> float:
-    """Round a fare to the nearest fare step (FARE_QUARTER_DOLLARS, 1 cent)."""
-    q = round(float(dollars) / FARE_QUARTER_DOLLARS)
-    return round(q * FARE_QUARTER_DOLLARS, 2)
+def fare_step(year: int) -> float:
+    """The step fares move in that year, in dollars."""
+    return 0.005 if int(year) < HALF_CENT_FARES_UNTIL else 0.01
+
+
+def round_fare(dollars: float, year: int) -> float:
+    """Round a fare to the nearest of the year's fare steps."""
+    step = fare_step(year)
+    return round(round(float(dollars) / step) * step, 3)
 
 
 def format_fare_display(dollars: float) -> str:
-    """Format a fare for UI labels ($0.05, $1.25, etc.)."""
-    fare = round_fare_to_quarter(dollars)
+    """Format a fare for UI labels ($0.05, 12.5¢, $1.25, etc.)."""
+    fare = round(float(dollars), 2)
+    if abs(abs(dollars - fare) - 0.005) < 1e-6:            # (a half cent)
+        return f"{dollars * 100:.1f}¢" if dollars < 1 else f"${dollars:,.3f}"
     if 0 < dollars < 0.10 and abs(dollars - fare) > 0.0005:   # (what riders accept, between two cents)
         return f"{dollars * 100:.1f}¢"
     if abs(fare - round(fare)) < 1e-9:
@@ -117,4 +124,4 @@ def get_timeline_fare_target(
 ) -> int:
     """Nominal fare for a calendar year: low at game start, rising toward the timeline cap."""
     _, max_fare = get_nominal_fare_cap(year, start_year=start_year, end_year=end_year)
-    return round_fare_to_quarter(max_fare)
+    return round_fare(max_fare, year)

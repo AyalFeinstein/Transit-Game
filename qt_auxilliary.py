@@ -514,9 +514,11 @@ def vehicle_fuel_name(vehicle) -> str:
 
 
 def marketplace_fuel_text(vehicle) -> str:
-    """' | Fuel: <fuel>' for a marketplace listing, '' when it has none."""
+    """' | Fuel: <fuel> | Stops: <seconds> s' for a marketplace listing (a train's from its locomotive), '' for
+    a car without an engine."""
     name = vehicle_fuel_name(vehicle)
-    return f" | Fuel: {name}" if name else ''
+    seconds = getattr(getattr(vehicle, 'locomotive', None) or vehicle, 'stopping_time', None)
+    return f" | Fuel: {name}" + (f" | Stops: {seconds:g} s" if seconds is not None else '') if name else ''
 
 
 def marketplace_sale_html_suffix(sale_item, current_year: int) -> str:
@@ -1013,17 +1015,18 @@ def build_osm_map_html(
         //    mouse move; clicks are resolved below with a small spatial index instead of one
         //    popup object per marker.
         window.populationMarkers = [];
+        var populationMarkerAt = {{}};
         var populationIndex = {{}};
         var POP_INDEX_DEG = 0.02;
-        if (populationData && populationData.length > 0) {{
-            var populationRenderer = L.canvas({{ padding: 0.2 }});
-            window._populationRenderer = populationRenderer;
-            populationData.forEach(function(item) {{
+        function populationRadius(pop) {{ return Math.max(2, Math.min(2.5, Math.sqrt(Math.max(1, pop) / 50))); }}
+        function addPopulationPoint(item) {{
+                if (!window._populationRenderer) window._populationRenderer = L.canvas({{ padding: 0.2 }});
+                var populationRenderer = window._populationRenderer;
                 var pop = item.pop || 0;
                 var marker = L.circleMarker([item.lat, item.lon], {{
                     renderer: populationRenderer,
                     interactive: false,
-                    radius: Math.max(2, Math.min(2.5, Math.sqrt(Math.max(1, pop) / 50))),
+                    radius: populationRadius(pop),
                     fillColor: getPopulationColor(pop),
                     color: '#000',
                     weight: 1,
@@ -1032,10 +1035,40 @@ def build_osm_map_html(
                 }});
                 marker.addTo(mapInstance);
                 window.populationMarkers.push(marker);
+                marker._item = item;
+                populationMarkerAt[item.grid_x + ',' + item.grid_y] = marker;
                 var key = Math.floor(item.lat / POP_INDEX_DEG) + ':' + Math.floor(item.lon / POP_INDEX_DEG);
                 (populationIndex[key] = populationIndex[key] || []).push(item);
-            }});
         }}
+        (populationData || []).forEach(addPopulationPoint);
+        function populationText(item) {{
+            return 'Population: ' + Math.round(item.pop || 0).toLocaleString('en-US') + '<br/>Coordinates: (' + item.grid_x + ', ' + item.grid_y + ')';
+        }}
+        // The people of each place as they are now ([x, y, people, lat, lon], ...), after a year end.
+        window.refreshMapPopulation = function(points) {{
+            var seen = {{}};
+            points.forEach(function(p) {{
+                var key = p[0] + ',' + p[1], marker = populationMarkerAt[key];
+                seen[key] = true;
+                if (!marker) {{
+                    addPopulationPoint({{grid_x: p[0], grid_y: p[1], pop: p[2], lat: p[3], lon: p[4]}});
+                    return;
+                }}
+                marker._item.pop = p[2];
+                var color = getPopulationColor(p[2]), radius = populationRadius(p[2]);
+                if (marker.options.fillColor !== color) marker.setStyle({{fillColor: color}});
+                if (marker.options.radius !== radius) marker.setRadius(radius);
+                if (!mapInstance.hasLayer(marker)) marker.addTo(mapInstance);
+            }});
+            Object.keys(populationMarkerAt).forEach(function(key) {{
+                if (seen[key]) return;
+                populationMarkerAt[key]._item.pop = 0;       // (nobody lives there any more)
+                if (mapInstance.hasLayer(populationMarkerAt[key])) mapInstance.removeLayer(populationMarkerAt[key]);
+            }});
+            var open = window._populationPopup;
+            if (open && open.isOpen()) open.setContent(populationText(open._item));
+            return true;
+        }};
         mapInstance.on('popupopen', function() {{ window._lastPopupOpenTs = Date.now(); }});
         function showPopulationAtClick(e) {{
             // Not while drawing, and not when the click just opened a line/station popup.
@@ -1053,6 +1086,7 @@ def build_osm_map_html(
                     var bucket = populationIndex[(cy + dy) + ':' + (cx + dx)];
                     if (!bucket) continue;
                     for (var k = 0; k < bucket.length; k++) {{
+                        if (!bucket[k].pop) continue;
                         var p = mapInstance.latLngToContainerPoint([bucket[k].lat, bucket[k].lon]);
                         var d = (p.x - clickPt.x) * (p.x - clickPt.x) + (p.y - clickPt.y) * (p.y - clickPt.y);
                         if (d <= bestD) {{ bestD = d; best = bucket[k]; }}
@@ -1060,11 +1094,9 @@ def build_osm_map_html(
                 }}
             }}
             if (!best) return;
-            var gridX = best.grid_x !== undefined ? best.grid_x : 'N/A';
-            var gridY = best.grid_y !== undefined ? best.grid_y : 'N/A';
-            L.popup().setLatLng([best.lat, best.lon])
-                .setContent('Population: ' + Math.round(best.pop || 0).toLocaleString('en-US') + '<br/>Coordinates: (' + gridX + ', ' + gridY + ')')
-                .openOn(mapInstance);
+            window._populationPopup = L.popup().setLatLng([best.lat, best.lon]).setContent(populationText(best));
+            window._populationPopup._item = best;
+            window._populationPopup.openOn(mapInstance);
         }}
         mapInstance.on('click', showPopulationAtClick);
         
@@ -1079,12 +1111,12 @@ def build_osm_map_html(
             return '<br/>Last year (' + lastYear + ') riders' + (where || '') + ': ' + riderText + ' · Fare profit: $' + profitText;
         }}
         // Lines thin out a little as the map zooms out (full width from zoom 15 in, down to 40%),
-        // so stations, which shrink the same way, still sit on top of them.
+        // so stations, which shrink the same way (and go on shrinking), still sit on top of them.
         var MAP_FULL_DETAIL_ZOOM = 15;
         window._lineLayersByZoom = window._lineLayersByZoom || [];
-        function mapZoomScale() {{
+        function mapZoomScale(least) {{
             var steps = (typeof mapInstance !== 'undefined' && mapInstance ? mapInstance.getZoom() : MAP_FULL_DETAIL_ZOOM) - MAP_FULL_DETAIL_ZOOM;
-            return Math.max(0.4, Math.min(1.0, Math.pow(1.4, steps)));
+            return Math.max(least === undefined ? 0.4 : least, Math.min(1.0, Math.pow(1.4, steps)));
         }}
         function lineWeightForZoom(baseWeight) {{
             return Math.max(1.5, baseWeight * mapZoomScale());
@@ -1348,8 +1380,8 @@ def build_osm_map_html(
             
             // Stations: filled with the owner's colour (like its lines), one dark outline for
             // everyone, and sized by zoom so they shrink when zooming out as lines do.
-            // A station is never smaller than the widest line under it plus its outline, so it always
-            // covers the line. Everything about it (outline, merged-hub ring, name) scales with it.
+            // They shrink all the way out, only never narrower than the line under them (a dot of about
+            // 2 pixels). Everything about it (outline, merged-hub ring, name) scales with it.
             var STATION_LABEL_FROM_PX = 9;
             var STATION_OUTLINE = '#1b1b1b';
             window._stationMarkers = window._stationMarkers || [];
@@ -1360,8 +1392,8 @@ def build_osm_map_html(
             }}
             function stationDotPx(isMerged) {{
                 var full = isMerged ? 16 : 12;
-                var covers = Math.ceil(lineWeightForZoom(4)) + 4 + (isMerged ? 2 : 0);
-                return Math.max(covers, Math.min(full, Math.round(full * mapZoomScale())));
+                var covers = Math.ceil(lineWeightForZoom(4)) + (isMerged ? 1 : 0);
+                return Math.max(covers, Math.round(full * mapZoomScale(0)));
             }}
             function stationIcon(station) {{
                 var isMerged = station.is_merged === true || (station.num_lines || 0) >= 2;
@@ -1374,14 +1406,16 @@ def build_osm_map_html(
                 var lineNames = station.line_names || [];
                 var scale = dotSize / (isMerged ? 16 : 12);           // 1 at full size
                 var labelPx = Math.max(7, Math.round(9 * scale));
-                var labelStyle = 'font-size:' + labelPx + 'px;font-weight:bold;color:#333;text-shadow:0 0 2px #fff,0 0 2px #fff;white-space:nowrap;pointer-events:none;';
                 var ringGap = Math.max(1, Math.round(3 * scale));
+                var labelStyle = 'position:absolute;top:50%;transform:translateY(-50%);line-height:normal;left:' + (dotSize + ringGap + 2) + 'px;font-size:' + labelPx + 'px;font-weight:bold;color:#333;text-shadow:0 0 2px #fff,0 0 2px #fff;white-space:nowrap;pointer-events:none;';
                 var ringWidth = Math.max(1, Math.round(2 * scale));
-                var mergeRing = isMerged ? '<div style="position:absolute;left:-' + ringGap + 'px;top:50%;margin-top:-' + Math.round(dotSize / 2 + ringGap) + 'px;width:' + (dotSize + 2 * ringGap) + 'px;height:' + (dotSize + 2 * ringGap) + 'px;border-radius:50%;border:' + ringWidth + 'px dashed ' + STATION_OUTLINE + ';opacity:0.7;box-sizing:border-box;"></div>' : '';
+                var halo = dotSize >= 6 ? 'box-shadow:0 0 0 1px rgba(255,255,255,0.8);' : '';   // (on a tiny dot it would be most of it)
+                var mergeRing = (isMerged && dotSize >= 6) ? '<div style="position:absolute;left:-' + ringGap + 'px;top:50%;margin-top:-' + Math.round(dotSize / 2 + ringGap) + 'px;width:' + (dotSize + 2 * ringGap) + 'px;height:' + (dotSize + 2 * ringGap) + 'px;border-radius:50%;border:' + ringWidth + 'px dashed ' + STATION_OUTLINE + ';opacity:0.7;box-sizing:border-box;"></div>' : '';
                 var mergeBadge = isMerged ? '<span style="font-size:' + Math.max(6, Math.round(8 * scale)) + 'px;color:#333;margin-left:2px;">[' + (station.num_lines || lineNames.length) + ' lines]</span>' : '';
-                var markerHtml = '<div style="display:inline-block;vertical-align:middle;position:relative;white-space:nowrap;">' + mergeRing +
-                    '<div class="station-dot" style="display:inline-block;vertical-align:middle;background-color:' + color + ';width:' + dotSize + 'px;height:' + dotSize +
-                    'px;border-radius:50%;border:' + border + 'px solid ' + STATION_OUTLINE + ';box-sizing:border-box;box-shadow:0 0 0 1px rgba(255,255,255,0.8);"></div>' +
+                // (the box is the dot's own size, its name hangs beside it: text would push the dot off its place)
+                var markerHtml = '<div style="position:relative;white-space:nowrap;width:' + dotSize + 'px;height:' + dotSize + 'px;">' + mergeRing +
+                    '<div class="station-dot" style="position:absolute;left:0;top:0;background-color:' + color + ';width:' + dotSize + 'px;height:' + dotSize +
+                    'px;border-radius:50%;border:' + border + 'px solid ' + STATION_OUTLINE + ';box-sizing:border-box;' + halo + '"></div>' +
                     (showLabel ? '<span class="station-name-tag" style="' + labelStyle + '"> ' + ((station.name || '').replace(/</g, '&lt;')) + mergeBadge + '</span>' : '') + '</div>';
                 return L.divIcon({{
                     className: 'station-marker' + (isMerged ? ' station-marker-merged' : '') +
@@ -1415,7 +1449,7 @@ def build_osm_map_html(
                         expandBtnsHtml += '<br/><button class="expand-station-btn" data-station-name="' + encodedName +
                             '" data-line-name="' + encodeURIComponent(expandLine) +
                             '" data-station-lat="' + station.lat + '" data-station-lon="' + station.lon +
-                            '" title="This line passes close by. Cost: $' + (station.expand_cost || 0).toLocaleString() +
+                            '" title="This line passes close by. Cost: $' + ((station.expand_costs || {{}})[expandLine] || 0).toLocaleString() +
                             '">Serve ' + safeLine + ' here</button>';
                     }});
                     (station.drop_lines || []).forEach(function(dropLine) {{

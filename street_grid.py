@@ -72,6 +72,12 @@ class _Frame:
             return True
         return not self.water.is_water_latlon(self.lat0 + y / _METRES, self.lon0 + x / self.east)
 
+    def are_dry(self, points) -> np.ndarray:
+        """is_dry for many points (rows of x, y)."""
+        if self.water is None:
+            return np.ones(len(points), dtype=bool)
+        return ~self.water.are_water_latlon(self.lat0 + points[:, 1] / _METRES, self.lon0 + points[:, 0] / self.east)
+
 
 def _crossings(across: float, axis: int, segments) -> list:
     """Where the line x = across (axis 1) or y = across (axis 0) meets the segments (x0, y0, x1, y1)."""
@@ -87,22 +93,38 @@ def _distance(points, segments):
     """From each point to the nearest of the segments."""
     if not len(segments):
         return np.full(len(points), np.inf)
-    d = segments[:, 2:] - segments[:, :2]
-    to = points[:, None, :] - segments[None, :, :2]
-    t = np.clip((to * d).sum(axis=2) / np.maximum((d * d).sum(axis=1), 1e-9), 0.0, 1.0)
-    return np.hypot(*np.moveaxis(to - t[:, :, None] * d, 2, 0)).min(axis=1)
-
-
-def _inside(points, rings) -> np.ndarray:
-    """Which of the points are inside any of the rings (rows of x, y)."""
-    found = np.zeros(len(points), dtype=bool)
     x, y = points[:, 0, None], points[:, 1, None]
-    for ring in rings:
-        x0, y0 = ring[:, 0], ring[:, 1]
-        x1, y1 = np.roll(x0, -1), np.roll(y0, -1)
-        cuts = (y0 > y) != (y1 > y)
-        found |= (cuts & (x < x0 + (x1 - x0) * (y - y0) / np.where(y1 == y0, 1.0, y1 - y0))).sum(axis=1) % 2 == 1
-    return found
+    x0, y0 = segments[:, 0], segments[:, 1]
+    dx, dy = segments[:, 2] - x0, segments[:, 3] - y0
+    x, y = x - x0, y - y0
+    t = np.clip((x * dx + y * dy) / np.maximum(dx * dx + dy * dy, 1e-9), 0.0, 1.0)
+    x, y = x - t * dx, y - t * dy
+    return np.sqrt((x * x + y * y).min(axis=1))
+
+
+def _edges(rings) -> tuple:
+    """The edges (x0, y0, x1, y1) of all the rings (rows of x, y), and the number of each one's ring."""
+    if not len(rings):
+        return np.empty((0, 4)), np.empty(0, dtype=np.int64)
+    return (np.concatenate([np.concatenate([ring, np.roll(ring, -1, axis=0)], axis=1) for ring in rings]),
+            np.repeat(np.arange(len(rings)), [len(ring) for ring in rings]))
+
+
+def _inside(points, edges: tuple) -> np.ndarray:
+    """Which of the points are inside any of the rings that have these _edges."""
+    edge, ring = edges
+    if not len(points) or not len(edge):
+        return np.zeros(len(points), dtype=bool)
+    x, y = points[:, 0, None], points[:, 1, None]
+    # (no other edge can count)
+    beside = ((np.minimum(edge[:, 1], edge[:, 3]) <= y.max()) & (np.maximum(edge[:, 1], edge[:, 3]) >= y.min())
+              & (edge[:, 1] != edge[:, 3]))
+    if not beside.any():
+        return np.zeros(len(points), dtype=bool)
+    (x0, y0, x1, y1), ring = edge[beside].T, ring[beside]
+    cuts = ((y0 > y) != (y1 > y)) & (x < x0 + (x1 - x0) * (y - y0) / (y1 - y0))
+    first = np.flatnonzero(np.diff(ring, prepend=-1))
+    return (np.add.reduceat(cuts, first, axis=1, dtype=np.int64) % 2 == 1).any(axis=1)
 
 
 def _span(box, axis: int) -> tuple:
@@ -116,9 +138,10 @@ def _gaps(frame, cell: int, real, parks) -> list:
     """The lattice's lines in a cell that run through land without streets: [(line, sample numbers,
     whether each sample can be built on, whether it is far from every ``real`` street, where it crosses
     those), ...]."""
-    box, found = frame.box(cell), []
+    box, lines = frame.box(cell), []
     parks = [p for p in parks if p[:, 0].min() <= box[2] + REACH_M and p[:, 0].max() >= box[0] - REACH_M
              and p[:, 1].min() <= box[3] + REACH_M and p[:, 1].max() >= box[1] - REACH_M]
+    parks = _edges(parks)
     for axis in (0, 1):                                # (0: east-west streets, 1: avenues)
         gap = BLOCK_M[axis]
         begin, end = _span(box, axis)
@@ -136,10 +159,19 @@ def _gaps(frame, cell: int, real, parks) -> list:
             reach = math.ceil((CLEAR_M + SAMPLE_M) / SAMPLE_M)
             free = np.convolve(far, np.ones(2 * reach + 1), mode='same') > 0
             free[free] = ~_inside(places[free], parks)
-            for i in np.flatnonzero(free).tolist():
-                free[i] = frame.is_dry(*places[i].tolist())
-            if (free & far).any():
-                found.append((line, numbers, free, far, _crossings(across, axis, real)))
+            lines.append((line, numbers, free, far, places))
+    if not lines:
+        return []
+    # (the shore is looked at once for all of them: much faster than point by point)
+    dry = frame.are_dry(np.concatenate([places[free] for _line, _numbers, free, _far, places in lines]))
+    found, at = [], 0
+    for line, numbers, free, far, _places in lines:
+        some = int(free.sum())
+        free[free] = dry[at:at + some]
+        at += some
+        if (free & far).any():
+            axis = line % 2
+            found.append((line, numbers, free, far, _crossings((line // 2) * BLOCK_M[axis], axis, real)))
     return found
 
 
@@ -303,7 +335,7 @@ def _odd_street(frame, cell: int, grid: list, real, rails, parks, rng):
         swing = bend * ODD_STREET_CURVE_M * np.sin(np.pi * t)
         points = np.stack([i * BLOCK_M[1] + t * dx - swing * dy / length, j * BLOCK_M[0] + t * dy + swing * dx / length], axis=1)
         inner = points[1:-1]
-        if (_distance(inner, solid) <= ODD_STREET_CLEAR_M).any() or _inside(points, parks).any() \
+        if (_distance(inner, solid) <= ODD_STREET_CLEAR_M).any() or _inside(points, _edges(parks)).any() \
                 or not all(frame.is_dry(*p) for p in points.tolist()):
             return None
         return inner.tolist() if bend else []
