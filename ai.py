@@ -10575,7 +10575,7 @@ def _line_name_from_street_base(
 
 
 def _format_street_label(raw: str) -> str:
-    s = (raw or '').replace('_', ' ').strip()
+    s = (raw or '').split('~', 1)[0].replace('_', ' ').strip()
     if not s:
         return ''
     return ' '.join(part.capitalize() for part in s.split())

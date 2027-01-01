@@ -244,7 +244,7 @@ def _cell_street_buckets(ru, game_map, cell, year: int, mx: float, my: float, bo
             continue
         label = labels.get(road_name)
         if label is None:
-            low = (road_name or "").lower().replace("_", " ")
+            low = (road_name or "").split("~", 1)[0].lower().replace("_", " ")
             skip = not low or any(w in low.split() or low.endswith(w) for w in _SKIP_ROAD_WORDS)
             label = labels[road_name] = "" if skip else short_street_name(road_name, ru)
         if not label:
