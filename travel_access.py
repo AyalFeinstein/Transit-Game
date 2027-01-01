@@ -59,7 +59,7 @@ class _Places:
         self.xy, self.people, self.region = xy.astype(np.float32), people.astype(np.float32), region
         self.slow = slowness(streets).astype(np.float32)
         weight = rm.TIME_WEIGHT
-        foot = weight / rm.WALKING_SPEED_MPH
+        foot = weight / rm.FELT_WALKING_SPEED_MPH
         miles = weight * rm.DISTANCE_HOURS_PER_MILE
         self.ways = [(1.0, foot * self.slow + miles, foot * NO_STREETS_SLOWDOWN + miles + 0 * self.slow)]
         terms = rm.car_terms(year)
@@ -184,7 +184,7 @@ def _walks(places: _Places, stops, stop_land) -> tuple:
     # (people live all over a place, not at its middle: about 0.38 of its width from it)
     miles = np.hypot(*(places.xy[place] - stops[stop]).T)
     miles = np.sqrt(miles ** 2 + 0.38 ** 2)
-    hours = miles * (places.slow[place] / rm.WALKING_SPEED_MPH + rm.DISTANCE_HOURS_PER_MILE)
+    hours = miles * (places.slow[place] / rm.FELT_WALKING_SPEED_MPH + rm.DISTANCE_HOURS_PER_MILE)
     return stop, place, (hours * rm.TIME_WEIGHT).astype(np.float32)
 
 

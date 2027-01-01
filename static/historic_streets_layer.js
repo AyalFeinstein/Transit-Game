@@ -133,9 +133,16 @@ window.addHistoricStreets = function(map, data, startYear, options) {
     function addStreet(s, id) {
         var p = decode(s[3]), b = boundsOf(p);
         ways[id] = {id: id, name: data.names[s[0]], rank: s[1], year: s[2], pts: p, box: b};
-        for (var x = Math.floor(b[0] * cellScale); x <= Math.floor(b[2] * cellScale); x++) {
-            for (var y = Math.floor(b[1] * cellScale); y <= Math.floor(b[3] * cellScale); y++) {
-                (cells[x + ':' + y] = cells[x + ':' + y] || []).push(id);
+        file(cells, cellScale, id, b);
+        for (var r = 1; r <= Math.min(s[1], 2); r++) file(coarse[r], coarseScale, id, b);
+    }
+    // Streets by place: every one in cells[] (small cells), and for the zooms that leave the lighter ones out
+    // those of rank 1 and up in coarse[1], rank 2 and up in coarse[2] (big cells).
+    var coarse = {1: {}, 2: {}}, coarseScale = Math.pow(2, 10) / TILE;
+    function file(index, scale, id, b) {
+        for (var x = Math.floor(b[0] * scale); x <= Math.floor(b[2] * scale); x++) {
+            for (var y = Math.floor(b[1] * scale); y <= Math.floor(b[3] * scale); y++) {
+                (index[x + ':' + y] = index[x + ':' + y] || []).push(id);
             }
         }
     }
@@ -143,16 +150,18 @@ window.addHistoricStreets = function(map, data, startYear, options) {
     prepare();
 
     function touches(b, v) { return b[0] <= v[2] && b[2] >= v[0] && b[1] <= v[3] && b[3] >= v[1]; }
-    function waysIn(v) {
-        var x0 = Math.floor(v[0] * cellScale), x1 = Math.floor(v[2] * cellScale);
-        var y0 = Math.floor(v[1] * cellScale), y1 = Math.floor(v[3] * cellScale);
-        if ((x1 - x0 + 1) * (y1 - y0 + 1) > 1024) return gridWays.concat(ways).filter(function(w) { return touches(w.box, v); });
+    function waysIn(v, least) {              // those of rank ``least`` and up
+        var index = least ? coarse[least] : cells, scale = least ? coarseScale : cellScale;
+        var x0 = Math.floor(v[0] * scale), x1 = Math.floor(v[2] * scale);
+        var y0 = Math.floor(v[1] * scale), y1 = Math.floor(v[3] * scale);
+        if (!least && (x1 - x0 + 1) * (y1 - y0 + 1) > 1024) return gridWays.concat(ways).filter(function(w) { return touches(w.box, v); });
         var found = {}, ids = [];
         for (var x = x0; x <= x1; x++) for (var y = y0; y <= y1; y++) {
-            (cells[x + ':' + y] || []).forEach(function(id) { if (!found[id]) { found[id] = true; ids.push(id); } });
+            (index[x + ':' + y] || []).forEach(function(id) { if (!found[id]) { found[id] = true; ids.push(id); } });
         }
         ids.sort(function(a, b) { return a - b; });   // data order: side streets first, highways on top
-        return gridWays.concat(ids.map(function(id) { return ways[id]; })).filter(function(w) { return touches(w.box, v); });
+        var list = ids.map(function(id) { return ways[id]; });
+        return (least ? list : gridWays.concat(list)).filter(function(w) { return touches(w.box, v); });
     }
     function trace(ctx, p, k, ox, oy) {
         ctx.moveTo(p[0] * k - ox, p[1] * k - oy);
@@ -231,7 +240,7 @@ window.addHistoricStreets = function(map, data, startYear, options) {
                 place(a.name, text, (a.box[0] + a.box[2]) / 2 * k, (a.box[1] + a.box[3]) / 2 * k, 0, '#4c7a35');
             }
         });
-        var near = zoom >= 15 ? waysIn(area) : [];
+        var near = zoom >= 15 ? waysIn(area, 0) : [];
         for (var n = near.length - 1; n >= 0; n--) {
             var w = near[n], p = w.pts;
             if (!w.name || !streetOpen(w)) continue;
@@ -270,7 +279,7 @@ window.addHistoricStreets = function(map, data, startYear, options) {
         ctx.strokeStyle = RUNWAY; ctx.lineWidth = Math.max(1.5, 6 * Math.pow(2, zoom - 14)); ctx.stroke();
         ctx.lineCap = ctx.lineJoin = 'round';
         var least = lightest(zoom);
-        var shown = waysIn(v).filter(function(w) { return streetOpen(w) && w.rank >= least; });
+        var shown = waysIn(v, least).filter(streetOpen);
         function stroke(list, color, extra) {
             for (var rank = 0; rank < 4; rank++) {
                 ctx.beginPath();
@@ -295,7 +304,7 @@ window.addHistoricStreets = function(map, data, startYear, options) {
     }
 
     // Tiles are painted a few at a time, so the map keeps answering the mouse meanwhile.
-    var PAINT_MS = 12, queue = [], painting = false;
+    var PAINT_MS = 8, queue = [], painting = false;
     function paintSome() {
         var until = performance.now() + PAINT_MS;
         while (queue.length && performance.now() < until) {
@@ -319,7 +328,7 @@ window.addHistoricStreets = function(map, data, startYear, options) {
         }
     });
     var layer = new Layer({
-        tileSize: TILE, minZoom: options.minZoom, maxZoom: options.maxZoom, keepBuffer: 2,
+        tileSize: TILE, minZoom: options.minZoom, maxZoom: options.maxZoom, keepBuffer: 2, updateWhenZooming: false,
         attribution: '© <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors'
     });
     layer.on('tileunload', function(e) { e.tile.leftTheMap = true; });

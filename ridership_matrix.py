@@ -45,6 +45,7 @@ from game_presets import STEADY_PACE
 
 from game_presets import (
     RIDERSHIP_COST_PER_HOUR_VALUE, RIDERSHIP_COST_WEIGHT, RIDERSHIP_DISTANCE_MINUTES_PER_MILE, RIDERSHIP_TIME_WEIGHT,
+    walking_time_factor,
 )
 
 MAX_WALK_DISTANCE = 5.0        # Operations.find_stations_near_point
@@ -55,8 +56,9 @@ TRANSFER_PENALTY_HOURS = 0.25
 _COST_FACTOR = float(RIDERSHIP_COST_WEIGHT) / float(RIDERSHIP_COST_PER_HOUR_VALUE)
 # Every mile travelled counts this many hours besides the time it takes (all ways alike).
 DISTANCE_HOURS_PER_MILE = float(RIDERSHIP_DISTANCE_MINUTES_PER_MILE) / 60.0
-# A mile on foot as riders feel it: the time it takes and the mile itself.
-WALK_HOURS_PER_MILE = 1.0 / WALKING_SPEED_MPH + DISTANCE_HOURS_PER_MILE
+# A mile on foot as riders feel it: the time it takes (by the quality of walking) and the mile itself.
+FELT_WALKING_SPEED_MPH = WALKING_SPEED_MPH / walking_time_factor()
+WALK_HOURS_PER_MILE = 1.0 / FELT_WALKING_SPEED_MPH + DISTANCE_HOURS_PER_MILE
 
 
 
