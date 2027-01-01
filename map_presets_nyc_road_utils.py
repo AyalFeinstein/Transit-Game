@@ -1678,9 +1678,7 @@ def get_streets_route_runs_along(
 
 def format_osm_road_name_for_display(road_key: str) -> str:
     """Readable street label from an OSM road key (underscores, borough suffixes, ordinals)."""
-    s = (road_key or "")
-    if "~" in s and s.rsplit("~", 1)[1].isdigit():
-        s = s.rsplit("~", 1)[0]   # (a separate piece of a street with the same name)
+    s = (road_key or "").split("~", 1)[0]   # ("~2", "~1/1", "~g107": which piece of the street it is)
     s = s.replace("_", " ").strip()
     if not s:
         return ""
