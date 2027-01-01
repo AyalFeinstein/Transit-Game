@@ -10,16 +10,8 @@ from map_presets import OSM_SETTINGS  # settings shared by every map
 # STATION_AREA_REACH_SCALES of those scales.
 STATION_AREA_SCALE_MILES = 0.75
 STATION_AREA_REACH_SCALES = 2.5
-# Places near stations grow several times as fast (growth_bonus.STATION_GROWTH_RATIO; roads add to
-# it), less farther out, until the place has grown 1 + STATION_AREA_MAX_LIFT times (at full pull; less farther out) beyond what it would
-# have without stations: neighbourhoods fill up around a station, they do not grow forever.
-STATION_AREA_MAX_LIFT = 2.0
-# Railroad stations draw people to the blocks right around them most of all: on top of the above,
-# a place gets STATION_NEAR_GROWTH more a year at a railroad station, falling off much faster
-# (scale STATION_NEAR_SCALE_MILES: about 80% of it an eighth of a mile away, a third a quarter
-# mile away, almost none past half a mile; long bus and ferry lines: growth_bonus.LONG_LINE_STRENGTH). It counts toward the same 1 + STATION_AREA_MAX_LIFT limit. (Added 20 December 2026.)
-STATION_NEAR_GROWTH = 0.05
-STATION_NEAR_SCALE_MILES = 0.25
+# (This is for the towns that spring up around stations. How much faster places grow for their stations and
+# streets depends on where people can get to from them: growth_bonus, travel_access.)
 # Neighbourhoods grow at different rates: the yearly random growth of each cell comes from a
 # field drawn on blocks of this many cells and blended between them (no lone cell races ahead).
 GROWTH_FIELD_BLOCK = 4
@@ -56,18 +48,6 @@ def station_area_weights(points, population: dict, miles_per_grid_unit: float,
                 if w > weights.get((x, y), 0.0):
                     weights[(x, y)] = w
     return weights
-
-
-def station_lift_step(lifts: dict, cell, pull: float, wanted: float) -> float:
-    """The growth factor a cell near a station gets this time: ``wanted`` (1 + extra growth),
-    held so the cell's total station lift (kept in ``lifts``) stays within
-    1 + STATION_AREA_MAX_LIFT * pull. Records the new lift."""
-    lift = float(lifts.get(cell, 1.0))
-    cap = 1.0 + STATION_AREA_MAX_LIFT * float(pull)
-    step = max(1.0, min(float(wanted), cap / lift))
-    if step > 1.0:
-        lifts[cell] = lift * step
-    return step
 
 
 def smooth_growth_field(rng, low: float, high: float, block: int = GROWTH_FIELD_BLOCK):
@@ -590,13 +570,16 @@ class Map:
         return (1.0 - float(POST_END_POPULATION_DECLINE_PER_YEAR)) ** (int(year) - end)
 
     def update_population_over_time(self, current_year: int, event_population_change: float = 0.0,
-                                    area_population_changes: dict = None, rng=None):
+                                    area_population_changes: dict = None, rng=None, ops=None):
         """Update population levels based on the current year.
-        Population grows over time, with some locations growing faster than others.
+        With counterfactual population every place grows as the map does, and only what is there makes it grow
+        faster or slower: its streets, its lines, how crowded it is (growth_bonus). Otherwise areas also have
+        growth of their own: a slowly drifting lean, and towns their census history (population_areas).
         event_population_change: additional percentage change from events (e.g., 0.05 for 5% increase)
         area_population_changes: {event name: area change} from the game's events (extra growth
         in some boroughs or boxes); looked up from the game when not given.
-        rng: random numbers to use instead of the shared ones (forecasts)."""
+        rng: random numbers to use instead of the shared ones (forecasts).
+        ops: the game's Operations, which knows how fast and often the lines run (None: as without lines)."""
         if rng is None:
             import random as rng
         
@@ -645,39 +628,36 @@ class Map:
             base_growth_rate = pop_settings['population_growth_rate']
             min_var, max_var = pop_settings['population_variation']
             growth_rate = base_growth_rate + rng.uniform(min_var, max_var)
-            growth_factor = (1.0 + growth_rate) ** years_passed
+            growth_factor = 1.0 + growth_rate
         
-        # Places with a station (each place once, however many lines stop there).
-        station_points = set()
-        for station in getattr(self, 'stations', []):
-            if hasattr(station, 'get_x') and hasattr(station, 'get_y'):
-                station_points.add((round(float(station.get_x()), 3), round(float(station.get_y()), 3)))
-        for line in self.lines.values():
-            if hasattr(line, 'stations'):
-                for station in line.stations:
-                    if hasattr(station, 'get_x') and hasattr(station, 'get_y'):
-                        station_points.add((round(float(station.get_x()), 3), round(float(station.get_y()), 3)))
-        pull_sums = {}
-        station_pull = station_area_weights(station_points, self.population, self.miles_per_grid_unit(), sums=pull_sums)
-        # Train stations, and less the stops of long bus and ferry lines: the strong pull close by,
-        # and the towns that spring up around them in empty country (growth_bonus).
+        # Train stations, and less the stops of long bus and ferry lines: the towns that spring up around
+        # them in empty country (growth_bonus).
         from growth_bonus import TOWN_GROWTH, strong_stops, town_people
-        near_pull, town_pull, rail_pull = {}, {}, {}
+        town_pull, rail_pull = {}, {}
         for strength, points in strong_stops(list(self.lines.values()), self.miles_per_grid_unit()).items():
-            for pulls, scale in ((near_pull, STATION_NEAR_SCALE_MILES), (town_pull, STATION_AREA_SCALE_MILES)):
-                for cell, w in station_area_weights(points, self.population, self.miles_per_grid_unit(),
-                                                    scale_miles=scale).items():
-                    pulls[cell] = max(pulls.get(cell, 0.0), strength * w)
-                    if strength >= 1.0 and pulls is town_pull:   # (trains)
-                        rail_pull[cell] = max(rail_pull.get(cell, 0.0), w)
+            for cell, w in station_area_weights(points, self.population, self.miles_per_grid_unit()).items():
+                town_pull[cell] = max(town_pull.get(cell, 0.0), strength * w)
+                if strength >= 1.0:   # (trains)
+                    rail_pull[cell] = max(rail_pull.get(cell, 0.0), w)
         everyone = max(1, sum(self.population.values()))
         station_towns = self.__dict__.setdefault('_station_towns', {})   # {cell: its townspeople's share of the map's}
         no_town = getattr(self, '_uninhabited_cell_caps', None) or {}
         station_lifts = self._station_lift_record()
         # Streets open by now in each place (growth_bonus: people settle along them too).
-        from growth_bonus import extra_growth, new_street_miles, road_lift_step, street_counts, street_settlers
-        streets = street_counts(self, current_year)
-        new_miles = new_street_miles(self, current_year) if rail_pull and years_passed > 0 else {}
+        from growth_bonus import (OPENING_GROWTH, ROAD_MAX_LIFT, STATION_MAX_LIFT, TOWN_NEWCOMERS, declining_areas, extra_growth,
+                                  keep_real_lift, least_growth, lift_step, road_share, room_to_grow, station_share, street_counts,
+                                  street_miles, street_settlers)
+        # What the streets and the lines of each place add to the people it can get to (travel_access).
+        from travel_access import growth_strengths
+        by_streets, by_lines = (growth_strengths(ops, self, current_year, street_counts(self, current_year))
+                                if years_passed > 0 else ({}, {}))
+        # {cell: the most its lines have done for it so far}: it grows once when they do more. (A game saved
+        # before this was kept has had that growth.)
+        served = self.__dict__.get('_station_served')
+        if served is None:
+            served = self._station_served = {c: station_share(s) for c, s in by_lines.items()} if station_lifts else {}
+        standing_miles, new_miles = street_miles(self, current_year) if rail_pull and years_passed > 0 else ({}, {})
+        cell_miles = self.miles_per_grid_unit()
         road_lifts = self.__dict__.setdefault('_road_lifts', {})
         
         import math
@@ -686,6 +666,9 @@ class Map:
         min_pop = pop_settings.get('min_population_per_location', 0)
         min_var, max_var = pop_settings['location_growth_variation']
         event_multiplier = (1.0 + event_population_change) if event_population_change != 0.0 else 1.0
+        if event_multiplier < 1.0 and (pop_settings.get('population_targets_by_year')
+                                       or not self.map_preset_name or self.map_preset_name == DEFAULT_PRESET_NAME):
+            event_multiplier = 1.0   # (the map's total follows its targets below: a fall everywhere changes nothing)
 
         # Get area-specific population changes from events (if preset map)
         if area_population_changes is None:
@@ -726,7 +709,8 @@ class Map:
         swing = getattr(self, '_growth_swing', None)
         if swing is None:
             swing = self._growth_swing = {}
-        growth_field = drifting_growth_field(swing, rng, min_var, max_var)
+        own_rates = not getattr(self, '_population_centers', None)
+        growth_field = drifting_growth_field(swing, rng, min_var, max_var) if own_rates else lambda x, y: 1.0
         pop_items = list(self.population.items())
         # The swing moves people between areas; it does not change the map's growth (the
         # targets set that), so it is measured against the people-weighted average lean.
@@ -742,11 +726,18 @@ class Map:
         # people inside it, and part of its new people settle where there are still few.
         import population_areas
         import counterfactual_population
-        cell_growth = counterfactual_population.growth(self, current_year) if years_passed > 0 else None
+        if not self.__dict__.get('_real_lifts'):
+            counterfactual_population.correct_lifts(self, current_year - 1)
+            self._real_lifts = True
         area_of, area_growth = (population_areas.growth(self, current_year)
-                                if years_passed > 0 and cell_growth is None else (None, None))
+                                if years_passed > 0 and own_rates else (None, None))
         area_people, area_lean, area_cells, no_houses = {}, {}, {}, None
         grown, area_after, street_people = {}, {}, {}
+        settled_now = {}               # {cell: the people its railroad town gets}
+        area_side, declines = declining_areas(self, current_year, rng) if years_passed > 0 else (1, {})
+        in_decline = {}                # {cell: the people left in it}
+        shrinking = set()              # (cells an event takes people from)
+        lifted = {}                    # {cell: (its people without this year's lifts, streets' lift, lines')}
         if area_of is not None:
             from special_locations import uninhabited_checker
             limit = uninhabited_checker(self)
@@ -797,7 +788,9 @@ class Map:
                             bounds['min_lon'] <= lon <= bounds['max_lon']):
                             area_multiplier *= (1.0 + area_change['change_percent'])
             
-            own_growth = (growth_factor if cell_growth is None else cell_growth.get((x, y), 1.0)) * lean / swing_mean
+            if area_multiplier < 1.0:
+                shrinking.add((x, y))
+            own_growth = growth_factor * lean / swing_mean
             settled = 1.0
             area = area_of.get((x, y)) if area_of is not None and (x, y) not in no_houses else None
             if area is not None:
@@ -817,30 +810,44 @@ class Map:
             if not math.isfinite(location_growth) or location_growth < 0:
                 location_growth = 1.0
             
-            pull = station_pull.get((x, y), 0.0)
-            here = streets.get((x, y), 0)
-            if pull or here:   # (people settle near stations and along streets, until a place fills up)
+            loss = declines.get((x // area_side, y // area_side), 0.0) if declines and area is None else 0.0
+            if loss:                       # (a stagnating area: people leave)
+                location_growth = min(location_growth, 1.0 - loss)
+            roads, stations = road_share(by_streets.get((x, y), 0.0)), station_share(by_lines.get((x, y), 0.0))
+            if roads or stations:   # (people settle near stations and along streets, until a place fills up)
                 for_streets, for_stations = extra_growth(
-                    own_growth - 1.0, here, pull, pull_sums.get((x, y), 0.0))
+                    min(own_growth, 1.0 - loss) - 1.0 if loss else own_growth - 1.0, roads, stations)
+                room = room_to_grow(current_pop, cell_miles)
+                for_streets, for_stations = for_streets * room, for_stations * room
+                plain, lift, line_lift = current_pop * location_growth, 1.0, 1.0
                 if for_streets > 0:
-                    lift = road_lift_step(road_lifts, (x, y), here, 1.0 + for_streets)
+                    lift = lift_step(road_lifts, (x, y), ROAD_MAX_LIFT * roads, 1.0 + for_streets)
                     if area is not None:   # (a town's history has its streets: they move people inside it only)
                         street_people[area] = street_people.get(area, 0.0) + current_pop * location_growth * (lift - 1.0)
                     location_growth *= lift
-                if pull:
-                    location_growth *= station_lift_step(
-                        station_lifts, (x, y), pull,
-                        1.0 + for_stations + STATION_NEAR_GROWTH * near_pull.get((x, y), 0.0))
-                town = town_pull.get((x, y), 0.0)
+                if stations:
+                    better = stations - served.get((x, y), 0.0)
+                    if better > 0:     # (new or better lines: people move in at once)
+                        served[(x, y)] = stations
+                        for_stations += rng.uniform(*OPENING_GROWTH) * better * room
+                    line_lift = lift_step(station_lifts, (x, y), STATION_MAX_LIFT * stations, 1.0 + for_stations)
+                    location_growth *= line_lift
+                if lift * line_lift > 1.0:
+                    lifted[(x, y)] = plain, lift, line_lift
+                town = town_pull.get((x, y), 0.0) * stations   # (no town where the trains lead nowhere)
                 if town and (x, y) not in no_town and years_passed > 0:
                     settlers = TOWN_GROWTH * (town_people(
-                        town, everyone, self.miles_per_grid_unit(), STATION_AREA_SCALE_MILES) - current_pop)
-                    settlers = max(0.0, settlers) + street_settlers(   # (its new streets bring people too)
-                        new_miles.get((x, y), 0.0), rail_pull.get((x, y), 0.0), current_pop, self.miles_per_grid_unit())
+                        town, everyone, cell_miles, STATION_AREA_SCALE_MILES) - current_pop)
+                    settlers = max(0.0, settlers) + street_settlers(   # (its streets bring people too)
+                        standing_miles.get((x, y), 0.0), new_miles.get((x, y), 0.0), rail_pull.get((x, y), 0.0) * stations,
+                        current_pop, cell_miles)
                     if settlers > 0:
                         location_growth += settlers / current_pop
+                        settled_now[(x, y)] = settlers
                         station_towns[(x, y)] = station_towns.get((x, y), 0.0) + settlers / everyone
 
+            if loss and location_growth < 1.0:
+                in_decline[(x, y)] = current_pop * location_growth
             if area is not None:
                 grown[(x, y)] = current_pop * location_growth, area
                 area_after[area] = area_after.get(area, 0.0) + current_pop * own_growth * settled * event_multiplier * area_multiplier
@@ -877,12 +884,43 @@ class Map:
                 ref_total = int(pop_settings.get('total_population_1830', 100000) * ((1.02) ** years_passed))
                 target = int(ref_total * map_area / ref_area * self.post_end_population_factor(current_year))
                 scale_factor = target / current_total
+            # Every place grows at least a little (or shrinks a little more than the map, when that shrinks): only
+            # what is above that is scaled, else places near stations would take people from everywhere at once.
+            # (Not places an event empties, nor towns with a census history of their own, which may shrink.)
+            least = {}
+            before = sum(people for cell, people in pop_items if people > 0 and cell not in deleted)
+            slow = least_growth(before, current_total * scale_factor) if years_passed > 0 else 0.0
+            if slow != 0:
+                least = {cell: people * (1.0 + slow) for cell, people in pop_items
+                         if people > 0 and cell not in deleted and cell not in grown and cell not in shrinking}
+                least.update(in_decline)
+                above = sum(max(0.0, self.population[cell] - settled_now.get(cell, 0.0) - people) for cell, people in least.items())
+                to_towns = sum(settled_now.get(cell, 0.0) for cell in least)
+                others = sum(people for cell, people in self.population.items() if cell not in least)
+                left = current_total * scale_factor - sum(least.values())
+                if above + others > 0 and left > 0:
+                    town_share = min(1.0, TOWN_NEWCOMERS * left / to_towns) if to_towns > 0 else 0.0
+                    scale_factor = (left - to_towns * town_share) / (above + others)
+                else:
+                    least = {}
             if scale_factor != 1.0 and scale_factor > 0:
                 for (x, y) in self.population:
                     if (x, y) in deleted:
                         continue  # Never scale deleted points
                     if self.population[(x, y)] > 0:
-                        new_val = max(min_pop, 1, int(self.population[(x, y)] * scale_factor + rng.random()))
+                        if (x, y) in in_decline and least:
+                            continue
+                        low = least.get((x, y))
+                        people = (self.population[(x, y)] * scale_factor if low is None
+                                  else low + settled_now.get((x, y), 0.0) * town_share
+                                  + max(0.0, self.population[(x, y)] - settled_now.get((x, y), 0.0) - low) * scale_factor)
+                        if low is not None and (x, y) in lifted:
+                            plain, *steps = lifted[(x, y)]
+                            got = people - settled_now.get((x, y), 0.0) * town_share
+                            without = low + max(0.0, plain - low) * scale_factor
+                            keep_real_lift((road_lifts, station_lifts), (x, y), steps,
+                                           math.log(max(1.0, got / without)) / math.log(steps[0] * steps[1]))
+                        new_val = max(min_pop, 1, int(people + rng.random()))
                         if max_pop_int is not None:
                             new_val = min(max_pop_int, new_val)
                         self.population[(x, y)] = new_val
@@ -918,27 +956,10 @@ class Map:
                  the_line: Line):
         self.lines[the_line.name] = the_line
         the_line.miles_per_grid_unit = self.miles_per_grid_unit()
-        
-        # When a line is built, people settle near it: every populated cell near its stations
-        # (its route while it has none yet) grows once, by 10-30% at a station and less farther
-        # out (station_area_weights), not once per route point.
-        import random
-        points = [(float(st.get_x()), float(st.get_y())) for st in (getattr(the_line, 'stations', None) or [])
-                  if hasattr(st, 'get_x') and hasattr(st, 'get_y')]
-        if not points and hasattr(the_line, 'get_route'):
-            points = [(float(p[0]), float(p[1])) for p in (the_line.get_route() or [])
-                      if isinstance(p, (list, tuple)) and len(p) >= 2]
-        if points:
-            deleted = getattr(self, '_deleted_population_points', set()) or set()
-            lifts = self._station_lift_record()
-            for cell, pull in station_area_weights(set(points), self.population, self.miles_per_grid_unit()).items():
-                if cell in deleted:
-                    continue
-                step = station_lift_step(lifts, cell, pull, 1.0 + random.uniform(0.10, 0.30) * pull)
-                self.population[cell] = int(self.population[cell] * step)
+        # (People settle near its stations once it runs: update_population_over_time.)
 
     def _station_lift_record(self) -> dict:
-        """{cell: how many times stations have grown it so far} (see station_lift_step)."""
+        """{cell: how many times stations have grown it so far} (see growth_bonus.lift_step)."""
         lifts = getattr(self, '_station_lifts', None)
         if lifts is None:
             lifts = self._station_lifts = {}

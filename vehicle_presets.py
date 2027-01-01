@@ -70,6 +70,8 @@ dmu_additional_car.year_introduced = 1950
 f_unit = Locomotive(name="Budd RDC-1", object_id=10, fuel=Oil(), miles_per_unit=0.8, top_speed=70, average_speed=40, capacity=100, maitnance_costs=65, year_introduced=1950, can_have_railcars=True, max_cars=3, associated_railcar_name="Budd RDC-9", base_price=299)
 
 """ Trolleys/LRVs Cars """
+# Every car in this section, "More models" too, and the horsecar is charged only a third of the maitnance_costs
+# given here (game_presets.STREET_CAR_MAINTENANCE_FACTOR).
 
 pcc = Locomotive(name="PCC Streetcar", fuel=Electricity(), miles_per_unit=2.2, top_speed=40, average_speed=20, capacity=80, needs_overhead_wire=True, maitnance_costs=30, year_introduced=1936, can_have_railcars=False, base_price=238)
 
@@ -253,7 +255,8 @@ horse_omnibus = Bus(name="Abbot-Downing Omnibus", object_id=14, fuel=Food(), mil
 horse_omnibus.year_introduced = 1827
 
 horse_streetcar = Locomotive(name="John Stephenson Horsecar", object_id=15, fuel=Food(), miles_per_unit=0.03, top_speed=10, average_speed=6, capacity=30, maitnance_costs=20, year_introduced=1830, can_have_railcars=False, quality=1.2, base_price=180)
-horse_streetcar.marketplace_start_stock = 8   # copies on sale when it first appears
+horse_streetcar.marketplace_start_stock = 16   # copies on sale when it first appears
+horse_streetcar.marketplace_restock_per_year = 6   # more copies on sale each year, up to that many
 horse_streetcar.year_introduced = 1830  # available from the start of the game
 
 # Horse-drawn carriage (pre-rail era) - early passenger transport on streets, runs on Food resource

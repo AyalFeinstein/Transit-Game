@@ -1,5 +1,5 @@
 """New York Metropolitan Zone map, with the streets of each game year (for games saved on it: new games
-get map_presets_ny_metro_wide, which loads this file a second time with farther edges).
+get map_presets_ny_metro_region; it and map_presets_ny_metro_wide load this file again with farther edges).
 
 map_presets_ny_metro with cells added on every side (EXTRA_CELLS), so that all of Long Island and
 2 miles past Montauk Point are on it: from Watch Hill, Rhode Island, to Morris Plains and from the
@@ -13,7 +13,7 @@ import os
 MAP_NAME = "New York Metropolitan Zone"
 MAP_ID = globals().get('MAP_ID', "ny_metro_large")
 NEW_GAME_DEFAULT = False
-REPLACED_BY = "ny_metro_wide"
+REPLACED_BY = "ny_metro_region"
 MAP_VIEW_CENTER = (40.758, -73.9855)
 
 HISTORIC_STREETS_FILE = 'ny_metro_large_streets.js'      # drawn, in static/

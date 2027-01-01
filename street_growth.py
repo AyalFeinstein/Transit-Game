@@ -15,7 +15,9 @@ calls for more streets than history had, new ones fill its gaps (street_grid).
 The map keeps its streets in ``_street_state``: {'id': new with every change, 'year': up to when they
 are settled, 'shift': years later than in history, one a street, packed, 'cuts': {street number: its
 remaining parts, each [lat, lon, lat, lon...] in millionths of a degree}, 'grid': the streets history
-never had (street_grid)}. None: history's streets.
+never had (street_grid)}. None: history's streets.No errors so far. But one result needs explaining: total riders fell 4% in the 1895 save even though most lines got faster. I'll isolate the cause.
+
+
 """
 import base64
 import math

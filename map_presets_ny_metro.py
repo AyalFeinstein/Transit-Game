@@ -7,7 +7,7 @@ Follows standardized preset format for easy customization."""
 MAP_NAME = "New York Metropolitan Zone"
 # Every town with its own census history and map cells (see population_areas.py).
 POPULATION_AREAS_FILE = 'ny_metro_town_populations.json'
-REPLACED_BY = "ny_metro_wide"   # (new games get the streets of their year; this one stays for old saves)
+REPLACED_BY = "ny_metro_region"   # (new games get the streets of their year; this one stays for old saves)
 # The NYC street data covers only the five boroughs: the streets of the rest of the map (Long
 # Island, Westchester, New Jersey, Connecticut) come from this file, made by
 # generate_ny_metro_outer_roads_from_osm.py from OpenStreetMap.
@@ -1248,8 +1248,10 @@ def _metro_suburb_raw_population(lat: float, lon: float) -> int:
     boost = {'New Rochelle', 'Newark', 'Jersey City', 'Paterson', 'Hoboken', 'Elizabeth', 'New London', 'Norwalk', 'Bridgeport'}
     total = float(rural_floor)
     for center in METRO_SUBURB_POPULATION_CENTERS:
-        dist_km = _distance_km(lat, lon, center['lat'], center['lon'])
         spread = center['spread_km']
+        if abs(lat - center['lat']) * 111.0 > spread * 3.5:   # (too far, without working out how far)
+            continue
+        dist_km = _distance_km(lat, lon, center['lat'], center['lon'])
         if dist_km > spread * 3.5:
             continue
         weight = math.exp(-(dist_km / spread) ** 2)

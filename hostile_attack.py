@@ -102,7 +102,7 @@ def _empty_area(game_map, year: int, centre, radius: float, loss: float) -> int:
     had_special = getattr(game_map, '_special_locations_year', None)
     remove_special_location_population(game_map)
     for c, d in near.items():
-        population[c] = int(population[c] * (1.0 - loss * (1.0 - 0.5 * d / max(1e-9, radius))))
+        population[c] = max(min(1, population[c]), int(population[c] * (1.0 - loss * (1.0 - 0.5 * d / max(1e-9, radius)))))
     hurt = dict(getattr(game_map, '_attacked_locations', None) or {})
     for loc in map_special_locations(game_map):
         if any(c in near for c in footprint_cells(game_map, loc)):

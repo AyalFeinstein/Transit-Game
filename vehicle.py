@@ -8,14 +8,34 @@ class Vehicle:
                  maitnance_costs: int = 100,
                  year_introduced: int = None,
                  base_price: int = None,
-                 obselete_by: str = None):
+                 obselete_by: str = None,
+                 stopping_time: float = None):
         self.name = name
+        if stopping_time is not None:
+            self.stopping_time = stopping_time
         self.object_id = object_id
         self.maitnance_costs = maitnance_costs
         self.year_introduced = year_introduced
         self.purchase_year = None
         self.base_price = base_price  # Base price before inflation (older vehicles have lower base prices)
         self.obselete_by = obselete_by
+
+    @property
+    def stopping_time(self) -> float:
+        """Seconds it stands at each station: its own if given one, else its model's (STOPPING_TIME_SECONDS)."""
+        own = self.__dict__.get('_own_stopping_time')
+        if own is not None:
+            return own
+        from game_presets import model_stopping_time
+        return model_stopping_time(self.stopping_kind(), self)
+
+    @stopping_time.setter
+    def stopping_time(self, seconds: float):
+        self._own_stopping_time = None if seconds is None else max(0.0, float(seconds))
+
+    def stopping_kind(self) -> str:
+        """Which of STOPPING_TIME_SECONDS it has: 'bus', 'light_rail', 'multiple_unit', 'heavy_rail' or 'ferry'."""
+        return 'heavy_rail'
 
     def __setstate__(self, state):
         """Loading a saved vehicle: an old catalog name becomes the name that replaced
@@ -43,6 +63,9 @@ class Vehicle:
     def get_maitnance_costs(self, current_year: int = None):
         """Get maintenance costs, with dramatic increase for outdated locomotives"""
         base_cost = self.maitnance_costs
+        if isinstance(self, Locomotive) and self.is_street_car():
+            from game_presets import STREET_CAR_MAINTENANCE_FACTOR
+            base_cost *= STREET_CAR_MAINTENANCE_FACTOR
         
         # Only apply outdated penalty to locomotives (not railcars)
         if not isinstance(self, Locomotive):
@@ -65,7 +88,7 @@ class Vehicle:
         if years_outdated > 20:
             exponent = (years_outdated - 20) / 20.0
             outdated_factor = 20.0 if exponent >= 4.32 else (2.0 ** exponent)
-            return int(base_cost * outdated_factor)
+            return base_cost * outdated_factor if self.is_street_car() else int(base_cost * outdated_factor)
         
         return base_cost
 
@@ -93,8 +116,9 @@ class Locomotive(Vehicle):
                  maintenance_workers: int = 0,
                  base_price: int = None,
                  obselete_by: str = None,
-                 category: str = None):
-        super().__init__(name, object_id, maitnance_costs, year_introduced, base_price, obselete_by)
+                 category: str = None,
+                 stopping_time: float = None):
+        super().__init__(name, object_id, maitnance_costs, year_introduced, base_price, obselete_by, stopping_time)
         if category:
             self.category = category
         self.fuel = fuel
@@ -110,7 +134,18 @@ class Locomotive(Vehicle):
         self.quality = quality  # Quality rating (1.0 base, can be improved with maintenance)
         self.maintenance_workers = maintenance_workers  # Maintenance workers assigned to this locomotive
         self.obselete_by = obselete_by
-    
+
+    def is_street_car(self) -> bool:
+        """True for a horsecar, trolley or LRV: a car that runs by itself, drawn by horses or fed by an overhead wire."""
+        fuel = getattr(self.fuel, 'name', self.fuel)
+        return not self.can_have_railcars and bool(self.needs_overhead_wire or fuel == 'Food')
+
+    def stopping_kind(self) -> str:
+        """Horsecars, trolleys and LRVs; EMUs, DMUs, subway cars and other powered cars; or a locomotive's train."""
+        if self.is_street_car():
+            return 'light_rail'
+        return 'multiple_unit' if is_multiple_unit(self) or not self.can_have_railcars else 'heavy_rail'
+
     def update_quality(self):
         """Update quality based on maintenance workers (1.0 base + 0.1 per worker, max 9.0 for locomotives).
         Note: Quality range is 1.0-15.0, but locomotives are capped at 9.0 (10.0-15.0 reserved for first class railcars)."""
@@ -183,7 +218,8 @@ def multiple_unit_max_size(locomotive) -> int:
 def estimated_weight_tons(vehicle) -> float:
     """Rough weight in tons of a train or vehicle, for track wear. A car weighs 5 t plus 0.3 t a
     seat; a locomotive that pulls cars 5 t plus 6 t for each car it can pull (its power) plus its
-    seats; one that pulls none (a horsecar) 2 t plus its seats; a train its locomotive and cars."""
+    seats; one that pulls none 2 t plus its seats; a train its locomotive and cars. Horsecars,
+    trolleys and LRVs are light: STREET_CAR_WEIGHT_FACTOR of that."""
     if vehicle is None:
         return 0.0
     if isinstance(vehicle, Trainset):
@@ -193,7 +229,8 @@ def estimated_weight_tons(vehicle) -> float:
         if getattr(vehicle, 'can_have_railcars', True):
             max_cars = vehicle.max_cars if vehicle.max_cars is not None else Trainset.DEFAULT_MAX_RAILCARS
             return 5.0 + 6.0 * float(max_cars) + 0.3 * seats
-        return 2.0 + 0.3 * seats
+        from game_presets import STREET_CAR_WEIGHT_FACTOR
+        return (2.0 + 0.3 * seats) * (STREET_CAR_WEIGHT_FACTOR if vehicle.is_street_car() else 1.0)
     return 5.0 + 0.3 * seats
 
 
@@ -360,8 +397,9 @@ class Ferry(Vehicle):
                  quality: float = 1.0,
                  maintenance_workers: int = 0,
                  base_price: int = None,
-                 obselete_by: str = None):
-        super().__init__(name, object_id, maitnance_costs, year_introduced, base_price, obselete_by)
+                 obselete_by: str = None,
+                 stopping_time: float = None):
+        super().__init__(name, object_id, maitnance_costs, year_introduced, base_price, obselete_by, stopping_time)
         self.fuel = fuel
         self.miles_per_unit = miles_per_unit
         self.top_speed = top_speed
@@ -370,6 +408,9 @@ class Ferry(Vehicle):
         self.quality = quality
         self.maintenance_workers = maintenance_workers
     
+    def stopping_kind(self) -> str:
+        return 'ferry'
+
     def get_capacity(self):
         """Seats on board (used for line capacity, like a trainset's)."""
         return int(self.capacity or 0)
@@ -410,8 +451,9 @@ class Bus(Vehicle):
                  quality: float = 1.0,
                  maintenance_workers: int = 0,
                  base_price: int = None,
-                 obselete_by: str = None):
-        super().__init__(name, object_id, maitnance_costs, year_introduced, base_price, obselete_by)
+                 obselete_by: str = None,
+                 stopping_time: float = None):
+        super().__init__(name, object_id, maitnance_costs, year_introduced, base_price, obselete_by, stopping_time)
         self.fuel = fuel
         self.miles_per_unit = miles_per_unit
         self.top_speed = top_speed
@@ -420,6 +462,9 @@ class Bus(Vehicle):
         self.quality = quality
         self.maintenance_workers = maintenance_workers
     
+    def stopping_kind(self) -> str:
+        return 'bus'
+
     def get_capacity(self):
         """Seats on board (used for line capacity, like a trainset's)."""
         return int(self.capacity or 0)
@@ -455,6 +500,9 @@ class Boat(Vehicle):
         self.miles_per_gallon = miles_per_gallon
         self.top_speed = top_speed
         self.capacity = capacity
+
+    def stopping_kind(self) -> str:
+        return 'ferry'
 
     def __repr__(self):
         fuel_name = getattr(self.fuel, 'name', str(self.fuel))

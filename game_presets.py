@@ -5,6 +5,12 @@ All game configuration values should be defined here."""
 # times this: cut on 28 December 2026, when the base fare began to rise along a compounding curve and
 # riders on long and good lines stopped paying several times as much. Building and buying cost the same as before.
 RECURRING_COST_LEVEL = 0.3
+# Everything a line costs to maintain (its track, vehicles, stations, street crossings and track wear) is this many
+# times that. (LINE_MAINTENANCE_COST_MULTIPLIER has it for trains, _bus_or_ferry_line_maintenance for buses and boats.)
+LINE_UPKEEP_LEVEL = 0.95   # (cut 5% on 30 December 2026)
+# ... and for a train line this many times that, by the level of its track. Each stretch of track counts at its own level,
+# the rest of the line's maintenance at the average of its track (Line.level_upkeep_factor). (From 31 December 2026.)
+LEVEL_UPKEEP_FACTOR = {'street': 0.375, 'ground': 0.375, 'above_ground': 1.0, 'underground': 2.0}   # (street and ground 0.5 at first)
 
 import functools
 STARTING_MONEY = 100000   # (100,000 on 20 December 2026) (50,000, doubled, cut to 70,000 on 13 December 2026, back to 50,000 the same day; 35,000 on 15 December 2026; 50,000 on 16 December 2026)
@@ -89,6 +95,7 @@ MARKETPLACE_BOAT_MAX_STOCK = 4
 # while it has fewer than MARKETPLACE_LOCOMOTIVE_RESTOCK_MAX_STOCK in stock.
 MARKETPLACE_LOCOMOTIVE_RESTOCK_PER_YEAR = 2
 MARKETPLACE_LOCOMOTIVE_RESTOCK_MAX_STOCK = 12
+# (A locomotive with a marketplace_restock_per_year of its own gets that many, up to its marketplace_start_stock if more.)
 # Line construction speed: 2.0 = lines build in half the time (expedited)
 LINE_BUILD_SPEED_MULTIPLIER = 1.0
 # Batch consecutive segments into one build-queue job (fewer turns, same progressive map display).
@@ -335,10 +342,10 @@ STATION_DUPLICATE_NAME_MAX_DISTANCE_M = STATION_MERGE_MAX_DISTANCE_M
 # Construction cost fraction when extending a same-name station within merge distance (vs full new stop).
 STATION_MERGE_CONSTRUCTION_COST_FRACTION = 0.5
 # Station construction cost in 1830 money (before inflation and the construction multiplier):
-# a new stop, plus this much for each extra line it serves from the start. Half the original
-# 500 / 250.
-STATION_BASE_COST = 250
-STATION_ADDITIONAL_LINE_COST = 125
+# a new stop, plus this much for each extra line it serves from the start. A third of the 250 / 125
+# until 30 December 2026 (500 / 250 at first).
+STATION_BASE_COST = 250 / 3     # (at street level: elsewhere times what track costs there, track_level_cost_factor)
+STATION_ADDITIONAL_LINE_COST = 125 / 3
 # Expanding an existing station to one of your lines that passes right by it costs
 # STATION_ADDITIONAL_LINE_COST x STATION_MERGE_CONSTRUCTION_COST_FRACTION. A line can share a station
 # only when its track is at most this far away from it.
@@ -573,10 +580,10 @@ DISASTER_MAINTENANCE_WORKER_REDUCTION = 0.15
 DISASTER_MAINTENANCE_MIN_FACTOR = 0.25
 # Line (and station) quality from maintenance workers has diminishing returns: n workers add
 # MAINTENANCE_QUALITY_MAX_GAIN * (1 - e^(-n / MAINTENANCE_QUALITY_WORKER_SCALE)), which approaches
-# the gain but never reaches it (1 worker about +0.27, 5 about +1.02, 10 about +1.52, 20 about
-# +1.89). Was +0.1 a worker up to a hard cap of +2.0 (20 December 2026; scale 15, then 7 the same day).
+# the gain but never reaches it (1 worker about +0.31, 5 about +1.13, 10 about +1.62, 20 about
+# +1.93). Was +0.1 a worker up to a hard cap of +2.0 (20 December 2026; scale 15, then 7 the same day, 6 from 30 December 2026).
 MAINTENANCE_QUALITY_MAX_GAIN = 2.0
-MAINTENANCE_QUALITY_WORKER_SCALE = 7.0
+MAINTENANCE_QUALITY_WORKER_SCALE = 6.0
 
 
 def maintenance_quality_gain(workers) -> float:
@@ -791,13 +798,13 @@ LOAN_NET_YEARS = 8
 LOAN_SEIZURE_DEBT_YEARS = 3
 # Yearly line maintenance (upkeep) is this share of the line's base cost.
 # Rent (line_rent.py): a train line built on top of another company's, at the same level, pays that
-# company this share of the shared stretches' upkeep for each of its trains, on top of its own; a line that stops at a
+# company this share of the shared stretches' upkeep for each of its trains, and no upkeep there; a line that stops at a
 # station of the Public Transit Authority pays it this share of the station's upkeep and no other.
 TRACK_RENT_SHARE = 0.5
 STATION_RENT_SHARE = 0.5
 PUBLIC_TA_STATION_SPACING_MILES = 1.0   # (stations the Authority opens on its train lines)
 TRACK_UPKEEP_PER_UNIT = 50   # yearly upkeep of a grid unit of track, before the multiplier below
-LINE_MAINTENANCE_COST_MULTIPLIER = RECURRING_COST_LEVEL * 3.5 * 0.85 * 1.2 * 0.9 * 1.05 * 0.9 * 1.1 * 0.9 * 1.1 * 1.4 * 1.2 * 1.5 * 1.3 * 1.2 * 1.5 * 0.5   # 9.75 (halved later on 20 December 2026) (19.5 after recurring costs x1.2, then x1.5, on 20 December 2026; was 10.83) (recurring costs x1.3 on 18 December 2026) (recurring costs x1.5 on 16 December 2026; recurring costs raised 20% on 13 December 2026, after 40% earlier that day; raised 10% on 13 December 2026; recurring costs cut 10% on 12 December 2026; raised 10% on 11 December 2026; cut 10% on 7 December 2026, night; raised 5% later on 7 December 2026; cut 10% on 7 December 2026; raised 20% on 6 December 2026; was 2.975x, 5x, 3x, 2x, 4.56x, 2.28x, 4.5x and 3.5x)
+LINE_MAINTENANCE_COST_MULTIPLIER = LINE_UPKEEP_LEVEL * RECURRING_COST_LEVEL * 3.5 * 0.85 * 1.2 * 0.9 * 1.05 * 0.9 * 1.1 * 0.9 * 1.1 * 1.4 * 1.2 * 1.5 * 1.3 * 1.2 * 1.5 * 0.5   # 9.75 (halved later on 20 December 2026) (19.5 after recurring costs x1.2, then x1.5, on 20 December 2026; was 10.83) (recurring costs x1.3 on 18 December 2026) (recurring costs x1.5 on 16 December 2026; recurring costs raised 20% on 13 December 2026, after 40% earlier that day; raised 10% on 13 December 2026; recurring costs cut 10% on 12 December 2026; raised 10% on 11 December 2026; cut 10% on 7 December 2026, night; raised 5% later on 7 December 2026; cut 10% on 7 December 2026; raised 20% on 6 December 2026; was 2.975x, 5x, 3x, 2x, 4.56x, 2.28x, 4.5x and 3.5x)
 # Building a line or extension costs this many times the base construction cost.
 LINE_CONSTRUCTION_COST_MULTIPLIER = 1.575  # +40%, x1.5, then 3/4
 # On top of that, by kind of line: train lines (and their extensions) cost three times as much,
@@ -814,6 +821,8 @@ VEHICLE_PRICE_MULTIPLIER = 1.125  # x1.5, then 3/4
 # Yearly trainset maintenance is the vehicles' own maintenance cost times this (tripled, halved,
 # doubled, 3/4 twice, halved, doubled, x1.5, x0.9, doubled, halved, doubled, then set to 2x).
 VEHICLE_MAINTENANCE_COST_MULTIPLIER = RECURRING_COST_LEVEL * 2.75 * 0.85 * 1.2 * 0.9 * 1.05 * 0.9 * 1.1 * 0.9 * 1.4 * 1.2 * 1.5 * 1.3 * 1.2 * 1.5   # 13.93 (recurring costs x1.2, then x1.5, on 20 December 2026; was 7.738) (recurring costs x1.3 on 18 December 2026) (recurring costs x1.5 on 16 December 2026; recurring costs raised 40%, then 20%, on 13 December 2026; cut 10% on 12 December 2026; raised 10% on 11 December 2026; cut 10% on 7 December 2026, night; raised 5% later on 7 December 2026; cut 10% on 7 December 2026; raised 20% on 6 December 2026; was 2.3375x, 3x, before that 2x, then 2.75x)
+STREET_CAR_WEIGHT_FACTOR = 0.5   # horsecars, trolleys and LRVs: this share of the weight reckoned by their seats (track wear: vehicle.estimated_weight_tons)
+STREET_CAR_MAINTENANCE_FACTOR = 1.0 / 3.0   # horsecars, trolleys and LRVs: this share of their maitnance_costs (30 December 2026)
 # Train operating cost = fuel (resources) plus the flat crew and upkeep rates per train-hour
 # (TRAIN_HOUR_FLAT_RATES, below). Every vehicle in service pays its fuel's price for
 # every hour it runs on its line's timetable (train-hours: the vehicles a period's schedule keeps
@@ -821,14 +830,14 @@ VEHICLE_MAINTENANCE_COST_MULTIPLIER = RECURRING_COST_LEVEL * 2.75 * 0.85 * 1.2 *
 # in the yard burn nothing. Price per train-hour = RESOURCE_BASE_PRICES x the year's adjustment
 # (resource_year_adjustment) x RESOURCE_COST_MULTIPLIER x inflation (max x20,
 # RESOURCE_INFLATION_MAX_FACTOR). Horses (Food) need feeding too.
-RESOURCE_BASE_PRICES = {
-    'Coal': 50,
-    'Wood': 30,
-    'Oil': 80,
-    'Electricity': 50,
-    'Gasoline': 90,
-    'Hydrogen': 100,
-    'Food': 30,
+RESOURCE_BASE_PRICES = {   # (31 December 2026: food cut 25%, from 30; every other fuel raised 25%)
+    'Coal': 62.5,
+    'Wood': 37.5,
+    'Oil': 100,
+    'Electricity': 62.5,
+    'Gasoline': 112.5,
+    'Hydrogen': 125,
+    'Food': 22.5,
 }
 # Per train-hour: was 2.0 per vehicle per year; charged per train-hour that would be thousands
 # of times more, so cut to fit the game's fares (0.0025: coal about $0.10 a train-hour in 1830),
@@ -992,7 +1001,7 @@ GROUND_STREET_CROSSING_COST = 500
 # the usual price, and its track this many times the usual upkeep. Not ferries, nor streets' bridges and tunnels.
 WATER_CROSSING_COST_FACTOR = 5.0
 WATER_CROSSING_UPKEEP_FACTOR = 9.0   # (5 until 28 December 2026: the increase over usual track was doubled)
-GROUND_STREET_CROSSING_UPKEEP_PER_YEAR = 50
+GROUND_STREET_CROSSING_UPKEEP_PER_YEAR = LINE_UPKEEP_LEVEL * LEVEL_UPKEEP_FACTOR['ground'] * 50
 # The upkeep of ground-level track is the same factor (ground_cost_factor) of what track on a street
 # costs to maintain, by the people who lived there when it was built, however the place grows since.
 
@@ -1003,14 +1012,88 @@ def ground_cost_factor(population: float) -> float:
         max(0.0, float(population)) / GROUND_COST_REFERENCE_POPULATION) ** GROUND_COST_POPULATION_EXPONENT
 
 
+# Price of elevated and underground track as a factor of the street price; stations there cost as many times more.
+TRACK_LEVEL_COST_FACTOR = {'street': 1.0, 'above_ground': 1.5, 'underground': 2.0}
+
+
+def track_level_cost_factor(level: str, population: float = 0) -> float:
+    """Price of track or a station at this level as a factor of the street price (ground level: by the people there)."""
+    return ground_cost_factor(population) if level == 'ground' else TRACK_LEVEL_COST_FACTOR.get(level, 1.0)
+
+
 TRACK_COST_FULL_PRICE_TOP_FRACTION = 0.10
 # Ferry route cost per grid unit of length (before the line-cost and construction multipliers).
 # One fifth of the original 32 (40 x 0.8): ferries need no track, only landings.
 FERRY_LENGTH_COST_PER_UNIT = 32.0 / 5
 
-# Schedule / traversal physics (hours added per station stop; terminal turnaround per round trip).
-STATION_DWELL_MINUTES_PER_STOP = 0.5
+# Schedule / traversal physics. Stopping time: seconds a vehicle stands at each station, by its kind
+# (Vehicle.stopping_kind) and model: (shortest, longest, what sets it, where that gives the shortest, the longest),
+# evenly in between. A vehicle may have its own instead (Vehicle.stopping_time). Terminal turnaround: per round trip.
+STOPPING_TIME_SECONDS = {
+    'bus': (10, 20, 'capacity', 8, 125),              # buses and coaches: more riders, longer
+    'light_rail': (20, 30, 'capacity', 30, 250),      # horsecars, trolleys and LRVs
+    'multiple_unit': (30, 45, 'top_speed', 45, 100),  # EMUs, DMUs, subway cars...: fast commuter cars have fewer doors
+    'heavy_rail': (60, 90, 'max_cars', 3, 12),        # trains pulled by a locomotive: the longer they can be
+    'ferry': (180, 300, 'capacity', 50, 1000),        # boats: docking, unloading, loading
+}
+
+
+def model_stopping_time(kind: str, vehicle=None) -> float:
+    """Seconds a vehicle of this kind and model stands at each station (model not known: halfway)."""
+    shortest, longest, attribute, low, high = STOPPING_TIME_SECONDS[kind]
+    value = getattr(vehicle, attribute, None)
+    place = 0.5 if value is None else min(1.0, max(0.0, (float(value) - low) / (high - low)))
+    return float(round(shortest + (longest - shortest) * place))
+
+
 TERMINAL_TURNAROUND_MINUTES = 4.0
+# Stations slow trains (not buses or ferries): between them a train cruises at up to this many times its average
+# speed (never above its top speed), and slowing down for each stop and starting again costs it as much time as makes
+# it run at its average speed where stops are this far apart. Fewer stops: faster. Horsecars, trolleys and LRVs, small
+# and quick to start, lose less at each stop.
+TRAIN_CRUISE_FACTOR = 1.4
+TRAIN_AVERAGE_SPEED_STOP_MILES = 0.75
+STREET_CAR_AVERAGE_SPEED_STOP_MILES = 0.25
+# Street-level track slows trains: among carts, people and street corners they cruise at only this share of the speed
+# they reach on ground-level, elevated or underground track. Horsecars, trolleys and LRVs are made for the street.
+TRAIN_STREET_SPEED_FACTOR = 0.75
+STREET_CAR_STREET_SPEED_FACTOR = 0.9
+# A pace: (cruising speed as a factor of the average speed, miles at the average speed that each stop costs,
+# hours it stands at each stop).
+STEADY_PACE = (1.0, 0.0, model_stopping_time('bus') / 3600.0)      # buses
+FERRY_PACE = (1.0, 0.0, model_stopping_time('ferry') / 3600.0)
+
+
+def steady_pace(vehicles, usual: tuple = STEADY_PACE) -> tuple:
+    """The pace of a bus or ferry line with these vehicles: their average stopping time (none: the ``usual``)."""
+    times = [v.stopping_time for v in vehicles or [] if hasattr(v, 'stopping_time')]
+    return (1.0, 0.0, round(sum(times) / len(times) / 3600.0, 9)) if times else usual
+
+
+def train_pace(average_mph: float = None, top_mph: float = None, street_car: bool = False,
+               street_share: float = 0.0, stopping_time: float = None) -> tuple:
+    """The pace of a train of these speeds and this ``stopping_time`` in seconds (not known: a usual one's) on a
+    line with this share of its track at street level."""
+    if stopping_time is None:
+        stopping_time = model_stopping_time('light_rail' if street_car else 'heavy_rail')
+    cruise = TRAIN_CRUISE_FACTOR
+    if average_mph and top_mph:
+        cruise = max(1.0, min(cruise, float(top_mph) / float(average_mph)))
+    miles = STREET_CAR_AVERAGE_SPEED_STOP_MILES if street_car else TRAIN_AVERAGE_SPEED_STOP_MILES
+    on_street = STREET_CAR_STREET_SPEED_FACTOR if street_car else TRAIN_STREET_SPEED_FACTOR
+    slower = 1.0 - street_share + street_share / on_street      # (times as long between the stops)
+    return cruise / slower, miles * (1.0 - 1.0 / cruise), stopping_time / 3600.0
+
+
+def running_hours(miles, stops, average_mph: float, pace: tuple = STEADY_PACE):
+    """Hours a vehicle takes over ``miles`` in which it stops ``stops`` times (numbers or arrays), without the time
+    it stands there (``pace[2]`` at each). ``pace``: its line's Line.running_pace."""
+    return (miles / pace[0] + stops * pace[1]) / average_mph
+
+
+def running_speed(miles: float, stops: int, average_mph: float, pace: tuple = STEADY_PACE) -> float:
+    """How fast (mph) it gets along between its stations then, on average."""
+    return miles / running_hours(miles, stops, average_mph, pace) if miles > 0 and average_mph else average_mph
 # Each busway carries up to this many buses/hour, a street BUS_STREET_CAPACITY_PER_HOUR (rail lines have no track limit: trains pass).
 TRACK_CAPACITY_TRAINS_PER_HOUR_BASE = 30.0
 BUS_STREET_CAPACITY_PER_HOUR = 15.0
@@ -1152,7 +1235,8 @@ def long_distance_fare_multiplier(route_miles: float) -> float:
     return 1.0 + (LONG_DISTANCE_FARE_MAX_MULTIPLIER - 1.0) * share
 
 
-# Riders pay more to travel faster: the average speed of the vehicle they ride (a bus: in the traffic of the
+# Riders pay more to travel faster: the average speed of the vehicle they ride (a train: with the time its
+# stops cost it, running_speed; a bus: in the traffic of the
 # streets it runs on at that time of day, BUS_TRAFFIC_BY_PERIOD) multiplies the fare they accept, evenly from 1x at SPEED_FARE_START_MPH (a horse car or omnibus) to
 # SPEED_FARE_MAX_MULTIPLIER at SPEED_FARE_FULL_MPH or more (an electric express).
 SPEED_FARE_MAX_MULTIPLIER = 1.5
@@ -1309,7 +1393,7 @@ MAX_TRAIN_ROUTE_TURN_DEGREES = 105
 # Ignore OSM micro-vertices shorter than this when checking turn angles.
 ROUTE_TURN_CHECK_MIN_SEGMENT_GRID = 0.025
 
-# Stations placed in water must be within this distance of land (meters).
+# Ferry stations may be placed in water (no others): they must be within this distance of land (meters).
 STATION_MAX_DISTANCE_FROM_LAND_M = 60.0
 # Ferry routes and terminals may be on land but must stay within this distance of water (meters).
 FERRY_MAX_DISTANCE_FROM_WATER_M = 100.0
@@ -1360,15 +1444,15 @@ OFF_STREET_MAINTENANCE_COST_BONUS_PER_FRACTION = 0.5  # (was 1.0: where a line r
 # inflation): bus stops are cheap, ferry terminals (piers) expensive.
 # A stop that serves only bus lines costs this share of a station to build.
 BUS_STOP_COST_FRACTION = 0.25
-BUS_STOP_MAINTENANCE_PER_YEAR = RECURRING_COST_LEVEL * 10 * 0.85 * 1.2 * 0.9 * 1.1 * 0.9 * 1.1 * 1.4 * 1.2 * 1.5 * 1.3 * 1.5 * 1.2 * 1.5   # (recurring costs x1.2, then x1.5, on 20 December 2026) (station upkeep x1.5 on 20 December 2026) (recurring costs x1.3 on 18 December 2026) (recurring costs x1.5 on 16 December 2026) (then 20% more on 13 December 2026) (cut 15% from 10, raised 20%, cut 10%, raised 10%, cut 10% on 12 December 2026, raised 10% on 13 December 2026, then 40%)
-FERRY_TERMINAL_MAINTENANCE_PER_YEAR = RECURRING_COST_LEVEL * 400 * 0.85 * 1.2 * 0.9 * 1.1 * 0.9 * 1.1 * 1.4 * 1.2 * 1.5 * 1.3 * 1.5 * 1.2 * 1.5   # (recurring costs x1.2, then x1.5, on 20 December 2026) (station upkeep x1.5 on 20 December 2026) (recurring costs x1.3 on 18 December 2026) (recurring costs x1.5 on 16 December 2026) (then 20% more on 13 December 2026) (cut 15% from 400, raised 20%, cut 10%, raised 10%, cut 10% on 12 December 2026, raised 10% on 13 December 2026, then 40%)
+BUS_STOP_MAINTENANCE_PER_YEAR = LINE_UPKEEP_LEVEL * RECURRING_COST_LEVEL * 10 * 0.85 * 1.2 * 0.9 * 1.1 * 0.9 * 1.1 * 1.4 * 1.2 * 1.5 * 1.3 * 1.5 * 1.2 * 1.5   # (recurring costs x1.2, then x1.5, on 20 December 2026) (station upkeep x1.5 on 20 December 2026) (recurring costs x1.3 on 18 December 2026) (recurring costs x1.5 on 16 December 2026) (then 20% more on 13 December 2026) (cut 15% from 10, raised 20%, cut 10%, raised 10%, cut 10% on 12 December 2026, raised 10% on 13 December 2026, then 40%)
+FERRY_TERMINAL_MAINTENANCE_PER_YEAR = LINE_UPKEEP_LEVEL * RECURRING_COST_LEVEL * 400 * 0.85 * 1.2 * 0.9 * 1.1 * 0.9 * 1.1 * 1.4 * 1.2 * 1.5 * 1.3 * 1.5 * 1.2 * 1.5   # (recurring costs x1.2, then x1.5, on 20 December 2026) (station upkeep x1.5 on 20 December 2026) (recurring costs x1.3 on 18 December 2026) (recurring costs x1.5 on 16 December 2026) (then 20% more on 13 December 2026) (cut 15% from 400, raised 20%, cut 10%, raised 10%, cut 10% on 12 December 2026, raised 10% on 13 December 2026, then 40%)
 # Yearly upkeep of each station of a railroad line (1830 money, rising with inflation like bus stops
 # and ferry terminals). Until 20 December 2026 railroad stations had no upkeep of their own.
-RAIL_STATION_MAINTENANCE_PER_YEAR = RECURRING_COST_LEVEL * 200 * 1.2 * 1.5   # (recurring costs x1.2, then x1.5, on 20 December 2026)
+RAIL_STATION_MAINTENANCE_PER_YEAR = LINE_UPKEEP_LEVEL * RECURRING_COST_LEVEL * 200 * 1.2 * 1.5   # (recurring costs x1.2, then x1.5, on 20 December 2026)
 # Heavier trains wear the track a little more: a railroad line's yearly upkeep also has this many
 # dollars (1830 money, rising with inflation) per ton of its trains' average weight, per grid unit
 # of its route. Weights are estimated in vehicle.estimated_weight_tons (added 20 December 2026).
-RAIL_TRACK_WEAR_PER_TON_PER_UNIT = RECURRING_COST_LEVEL * 0.03 * 1.2 * 1.5   # (recurring costs x1.2, then x1.5, on 20 December 2026)
+RAIL_TRACK_WEAR_PER_TON_PER_UNIT = LINE_UPKEEP_LEVEL * RECURRING_COST_LEVEL * 0.03 * 1.2 * 1.5   # (recurring costs x1.2, then x1.5, on 20 December 2026)
 
 # --- War (random world events; configurable in Game settings) ---
 # Per-year probabilities after advancing the calendar (each End Year).
@@ -1771,10 +1855,11 @@ AI_EARLY_PROFIT_LOOKAHEAD_YEARS = 5
 AI_PLANNED_FLEETS = (3, 6)
 # A company in its first years, or whose lines all lose money, judges a railway with these many trains
 # too (a bus line with AI_PLANNED_FLEETS): with a single one so few wait for it that none would ever seem
-# to pay. It also counts on the places near stations growing several times as fast as the rest
+# to pay. It also counts on the places its line serves growing several times as fast as the rest
 # (growth_bonus.STATION_GROWTH_RATIO): up to AI_RIDER_GROWTH_MOST more riders in time, 63% of that after
 # AI_RIDER_GROWTH_YEARS years. (Measured in games on the large metro map, 28 December 2026: the people
-# near new lines x1.5 after 2 years, x1.8 after 5, x2.2 after 10, and fares 2-5 times those of the same people.)
+# near new lines x1.5 after 2 years, x1.8 after 5, x2.2 after 10, and fares 2-5 times those of the same people.
+# Checked again 29 December 2026, when growth came to depend on where lines take people (travel_access): the same.)
 AI_OPENING_FLEETS = (2, 3, 4)
 AI_OPENING_FLEET_YEARS_HELD = 2   # (it keeps the money to run them this long besides)
 AI_RIDER_GROWTH_MOST = 1.8
@@ -1849,6 +1934,13 @@ AI_LAWFARE_CASH_RESERVE = 10000  # (1830 dollars, inflated, kept in hand)
 AI_COMMUTER_OPEN_COUNTRY_BONUS = 1.0
 AI_COMMUTER_OPEN_POPULATION = 800
 AI_COMMUTER_GROUND_COST_SHARE = 0.5
+# Street-level track slows trains, so AI companies pay extra to keep a train line (not a horsecar, trolley or LRV
+# line) off it, on ground-level or elevated track: they try to plan as if building on the street cost these times its
+# price, the most eager first, and take the first plan whose extra price is at most this share of the money left after
+# the line and its first two stations, and this many years of its losses if it makes any. Never with a loan.
+AI_STREET_SHUN_FACTORS = (1.75, 1.4, 1.2)
+AI_OFF_STREET_SPARE_MONEY_SHARE = 1 / 3
+AI_OFF_STREET_LOSS_YEARS_HELD = 5
 AI_COMMUTER_OUTER_TOWN_FRACTION = 0.20   # outer ends: from the most populous fifth of the places
 # A company that builds commuter rail, runs a line and has AI_TRUNK_MIN_MONEY (1830 money, inflated)
 # builds one long line joining the map's major population centres: the places with the most people
@@ -1951,24 +2043,23 @@ TRIP_MAKING_SHARE_BY_YEAR = {
 }
 
 
-# Taxis (stagecoaches and horse cabs at first, motor cabs later): every trip can also take a taxi,
+# Taxis (horse cabs at first, motor cabs later): from 1870 every trip can also take a taxi,
 # an option beside walking (and driving), like a line in the quadratic split
 # (RIDERSHIP_ROUTE_SPLIT_RANGE). It goes door to door, much faster than walking, and is far more
 # comfortable: its time counts 1 / TAXI_COMFORT as much as walking or riding a line. Its riders
-# pay no company. In 1830 its fare is very high (TAXI_BASE_FARE plus TAXI_FARE_PER_MILE; fixed,
-# like the cost of driving, since the value of riders' time is fixed too), so it scores about a
-# third worse than walking and only a few percent of trips take it. From 1840 it gets better and really
-# competes: cheaper (TAXI_FARE_FACTOR_BY_YEAR, times the fare) and faster (TAXI_SPEED_MPH_BY_YEAR),
-# in a straight line between the listed years and flat after the last.
+# pay no company. Its fare is TAXI_BASE_FARE plus TAXI_FARE_PER_MILE (fixed, like the cost of driving,
+# since the value of riders' time is fixed too) times TAXI_FARE_FACTOR, its speed that of the year
+# (TAXI_SPEED_MPH_BY_YEAR: a straight line between the listed years, flat after the last).
+# (Until 30 December 2026 there were stagecoaches and cabs from 1830.)
 TAXI_COMFORT = 2.0
 TAXI_BASE_FARE = 1.35      # ($1 and $4.65 a mile until 28 December 2026: raised with the value of riders' time)
 TAXI_FARE_PER_MILE = 6.30
-TAXI_FARE_FACTOR_BY_YEAR = {1830: 1.0, 1840: 1.0, 1870: 0.6}
+TAXI_FARE_FACTOR = 0.6
 # There are not enough taxis for everyone: at most this share of all trips can go by taxi (the
 # cabs on the streets that year). When more people want one, those who cannot get one choose
-# between their other options (walking, driving, the lines) as they would without taxis.
-TAXI_MAX_TRIP_SHARE_BY_YEAR = {1830: 0.02, 1870: 0.05, 1910: 0.08, 1950: 0.10}
-TAXI_SPEED_MPH_BY_YEAR = {1830: 7.0, 1840: 7.0, 1870: 9.0, 1910: 18.0}
+# between their other options (walking, driving, the lines) as they would without taxis. None until 1870.
+TAXI_MAX_TRIP_SHARE_BY_YEAR = {1870: 0.0, 1880: 0.0575, 1910: 0.08, 1950: 0.10}
+TAXI_SPEED_MPH_BY_YEAR = {1870: 9.0, 1910: 18.0}
 
 
 # Cars (from CAR_FROM_YEAR): people who have one (CAR_OWNERS_SHARE_BY_YEAR of all travelers) can also
@@ -2037,18 +2128,13 @@ def _by_year(table: dict, year: int) -> float:
     return float(table[years[-1]])
 
 
-def taxi_fare_factor(year: int) -> float:
-    """How much of the 1830 taxi fare a ride costs in ``year`` (1 until 1840, then cheaper)."""
-    return _by_year(TAXI_FARE_FACTOR_BY_YEAR, year)
-
-
 def taxi_max_trip_share(year: int) -> float:
-    """Most of the year's trips that can go by taxi (there are only so many cabs)."""
+    """Most of the year's trips that can go by taxi (there are only so many cabs; 0: no taxis yet)."""
     return _by_year(TAXI_MAX_TRIP_SHARE_BY_YEAR, year)
 
 
 def taxi_speed_mph(year: int) -> float:
-    """Taxi speed in ``year`` (faster from 1840: better roads and cabs, then motor cabs)."""
+    """Taxi speed in ``year`` (faster every year: better roads and cabs, then motor cabs)."""
     return _by_year(TAXI_SPEED_MPH_BY_YEAR, year)
 
 

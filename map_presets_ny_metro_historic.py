@@ -7,7 +7,7 @@ by "generate_nyc_historic_streets.py ny_metro_historic" from the years in nyc_st
 MAP_NAME = "New York Metropolitan Zone"
 MAP_ID = "ny_metro_historic"
 NEW_GAME_DEFAULT = False
-REPLACED_BY = "ny_metro_wide"   # (new games get the larger map; this one stays for games saved on it)
+REPLACED_BY = "ny_metro_region"   # (new games get the larger map; this one stays for games saved on it)
 MAP_VIEW_CENTER = (40.758, -73.9855)
 
 HISTORIC_STREETS_FILE = 'ny_metro_historic_streets.js'   # drawn, in static/
