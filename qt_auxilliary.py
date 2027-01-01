@@ -625,6 +625,7 @@ class MarketplaceGroups:
     loco_groups: dict
     ferry_groups: dict
     horses_trolleys_groups: dict
+    bus_groups: dict
     railcar_groups: dict
     other_vehicles: list
 
@@ -648,6 +649,7 @@ def group_marketplace_listings(operations, lines, vehicles, current_year: int) -
     loco_groups: dict = {}
     ferry_groups: dict = {}
     horses_trolleys_groups: dict = {}
+    bus_groups: dict = {}
     railcar_groups: dict = {}
     other_vehicles: list = []
 
@@ -695,7 +697,7 @@ def group_marketplace_listings(operations, lines, vehicles, current_year: int) -
                 if year and year > current_year:
                     continue
                 key = (item_name, seller)
-                horses_trolleys_groups.setdefault(key, []).append(sale_item)
+                bus_groups.setdefault(key, []).append(sale_item)
             elif isinstance(item, Railcar):
                 year = getattr(item, 'year_introduced', None) if hasattr(item, 'year_introduced') else None
                 item_name = getattr(item, 'name', 'Unknown')
@@ -713,6 +715,7 @@ def group_marketplace_listings(operations, lines, vehicles, current_year: int) -
         loco_groups=loco_groups,
         ferry_groups=ferry_groups,
         horses_trolleys_groups=horses_trolleys_groups,
+        bus_groups=bus_groups,
         railcar_groups=railcar_groups,
         other_vehicles=other_vehicles,
     )

@@ -1694,8 +1694,9 @@ def rail_track_wear_cost(line, current_year: int) -> float:
     route = line.get_route() if hasattr(line, 'get_route') else (getattr(line, 'route', None) or [])
     if not trains or not route or len(route) < 2:
         return 0.0
+    gaps = line.unbuilt_segments()
     length = sum(math.hypot(float(b[0]) - float(a[0]), float(b[1]) - float(a[1]))
-                 for a, b in zip(route, route[1:]))
+                 for i, (a, b) in enumerate(zip(route, route[1:])) if i not in gaps)
     avg_tons = sum(estimated_weight_tons(t) for t in trains) / len(trains)
     return (avg_tons * length * float(RAIL_TRACK_WEAR_PER_TON_PER_UNIT)
             * get_inflation_factor(int(current_year), max_factor=5.5))
@@ -1731,8 +1732,9 @@ def _bus_or_ferry_line_maintenance(game_map, line, current_year: int) -> int:
         if route and len(route) >= 2 and game_map is not None:
             frac = _line_off_street_length_fraction(game_map, line, route, current_year)
             if frac > 0:
+                gaps = line.unbuilt_segments()
                 length = sum(math.hypot(float(b[0]) - float(a[0]), float(b[1]) - float(a[1]))
-                             for a, b in zip(route, route[1:]))
+                             for i, (a, b) in enumerate(zip(route, route[1:])) if i not in gaps)
                 per_unit = 50  # railroad track upkeep per grid unit (Line.calc_maitnance)
                 from line_duplicates import average_upkeep_share, refresh_upkeep_shares
                 refresh_upkeep_shares(game_map, line)
@@ -2585,6 +2587,31 @@ def _largest_remainder_split(total: int, weights: list) -> list:
     return out
 
 
+def _built_share(line) -> float:
+    """The part of the line's route, by length, that is built (_unbuilt_edges: the rest)."""
+    gaps = line.unbuilt_segments()
+    if not gaps:
+        return 1.0
+    total, lengths = _polyline_metrics(line.get_route())
+    return 1.0 - sum(lengths[i] for i in gaps) / total if total > 0 else 1.0
+
+
+def _with_simplified_edges(route: list, edges: set) -> set:
+    """``edges`` of a route, and those of the same route without its points that nearly coincide
+    (_dedupe_consecutive_route_points) that stand for one of them."""
+    if not edges or not route:
+        return edges
+    out, last, hit = set(edges), _normalize_route_point(route[0]), False
+    for a, b in zip(route, route[1:]):
+        hit = hit or _normalize_route_edge(a, b) in edges
+        b = _normalize_route_point(b)
+        if not _points_close(last, b, 0.01):
+            if hit:
+                out.add(_normalize_route_edge(last, b))
+            last, hit = b, False
+    return out
+
+
 def _split_route_into_connected_portions(
     route: list,
     max_edge_length: float = None,
@@ -2597,6 +2624,7 @@ def _split_route_into_connected_portions(
     ``built_edges``: edges that were themselves ordered and built as one long segment."""
     import math
 
+    blocked_edges = _with_simplified_edges(route, blocked_edges or set())
     route = _dedupe_consecutive_route_points(route or [])
     if not route:
         return []
@@ -3009,6 +3037,13 @@ def cap_population_points_for_map_display(
 # how far stations have lifted their neighbourhoods).
 _FORECAST_MAP_STATE = ('_area_offsets', '_special_opened', '_special_location_shares', '_special_location_crowds', '_special_locations_year', '_growth_swing', '_station_lifts',
                        '_station_served', '_real_lifts', '_road_lifts', '_station_towns', '_declines', '_declines_from')
+
+
+def _stand_in(obj):
+    """A shallow copy of ``obj`` (the forecasts' own map, game or line, to change freely)."""
+    other = object.__new__(type(obj))
+    other.__dict__.update(obj.__dict__)
+    return other
 
 
 class Operations:
@@ -3574,6 +3609,7 @@ class Operations:
         self.auto_assign_unassigned_workers(player)
         # Lines listed on the marketplace are removed from the map; always restore after purchase.
         self.add_line_to_map(line)
+        self.queue_line_repairs(line)   # (track of it that is damaged, or was never finished)
         self.invalidate_ridership_cache()
         return line
     
@@ -6315,7 +6351,7 @@ class Operations:
                 or (build.get('type') == 'station' and line_name in (data.get('line_names') or []))
             )
             if matches:
-                cancelled.append(self.cancel_build(idx))
+                cancelled.append(self.cancel_build(idx, whole_line=True))
         if line is None:
             return {
                 'success': True,
@@ -6325,6 +6361,7 @@ class Operations:
             }
         current_year = self.get_year()
         seller = self.get_player_name(player)
+        self._gaps_to_damage(line, set(getattr(line, '_unbuilt_edges', None) or ()))
         self.get_marketplace().add_line(line, current_year=current_year, seller=seller)
         if line_name in player.get_line_names():
             player.remove_line(line_name)
@@ -6838,9 +6875,121 @@ class Operations:
     def forecast_player_lines(self, player, years_ahead: int = 1) -> dict:
         """Finance tab, by line: each line's expected riders, fares, running costs, upkeep and net
         for the year ``years_ahead`` - 1 from now (1: this year, 2: next year), from today's
-        network, best earner first, like the earnings report's lines. {'year', 'lines'}."""
-        return {'year': int(self.get_year()) + int(years_ahead) - 1,
-                'lines': sorted(self._forecast_lines(player, years_ahead), key=lambda d: -d['net'])}
+        network, best earner first, like the earnings report's lines. {'year', 'lines'}. Each line
+        also has its 'net_profit' (the Lines tab's: after its vehicles' upkeep and its workers' pay too)
+        and what that takes off (line_staff_and_vehicle_costs)."""
+        year = int(self.get_year()) + int(years_ahead)
+        by_name = self.game.get_map().get_lines_by_name() or {}
+        lines = sorted(self._forecast_lines(player, years_ahead), key=lambda d: -d['net'])
+        for entry in lines:
+            costs = self.line_staff_and_vehicle_costs(player, by_name.get(entry['name']), year)
+            entry.update(costs, net_profit=entry['net'] - sum(costs.values()))
+        return {'year': year - 1, 'lines': lines}
+
+    def line_staff_and_vehicle_costs(self, player, line, year: int = None) -> dict:
+        """A year's {'vehicle_upkeep', 'engineers', 'maintenance_pay'} of a line: its trainsets' own upkeep
+        (that of buses and ferries is in the line's upkeep already), the pay of the engineer each of
+        its vehicles needs, and of the maintenance workers on it, at the company's wages."""
+        from worker import ENGINEER, MAINTENANCE_WORKER
+        year = int(self.get_year() if year is None else year)
+        vehicles = list(getattr(line, 'vehicles', None) or [])
+
+        def pay(worker_type):
+            rental = player.get_worker_rental(worker_type.name)
+            return worker_type.get_yearly_cost(year, rental.get_salary_multiplier() if rental else 1.0)
+        return {
+            'vehicle_upkeep': int(sum(float(v.get_maitnance_costs(year) or 0) for v in vehicles if isinstance(v, Trainset))),
+            'engineers': len(vehicles) * pay(ENGINEER),
+            'maintenance_pay': int(getattr(line, 'maintenance_workers', 0) or 0) * pay(MAINTENANCE_WORKER),
+        }
+
+    def line_best_fare(self, player, line_name: str, stopped=lambda: False) -> dict:
+        """The highest net profit (forecast_player_lines' 'net_profit') the line could make this year by
+        its fare alone, everything else staying as it is: {'fare', 'profit', 'now': at today's fare}.
+        {} when it cannot earn (no vehicles, fewer than two stations) or riders cannot be worked out.
+
+        Each fare tried has the whole network's ridership worked out with it, on a stand-in for the
+        line, so nothing of the game changes (safe on a background thread; some seconds). The
+        search starts from the fare that earns most from the riders' limits alone (or the last best
+        fare found) and moves while that earns more, in ever smaller steps. Once ``stopped()`` is true
+        it gives up ({})."""
+        from inflation_utils import fare_step, round_fare
+        cache = self.__dict__.setdefault('_best_fare_cache', {})
+        year, signature = int(self.get_year()), self._line_service_signature()
+        key = (year, signature, line_name)
+        if key in cache:
+            return cache[key]
+        game = self.game
+        real_map = game.get_map()
+        line = (real_map.get_lines_by_name() or {}).get(line_name)
+        if line is None or not getattr(line, 'vehicles', None) or len(line.get_stations() or []) < 2:
+            return {}
+        if not self._forecast_ridership(1):
+            return {}
+        entry = next((e for e in self._forecast_lines(player, 1) if e['name'] == line_name), None)
+        grown = ((self.__dict__.get('_forecast_population_cache') or {}).get('steps') or {}).get(1)
+        if entry is None or grown is None:
+            return {}
+        costs = (entry['running'] + entry['upkeep']
+                 + sum(self.line_staff_and_vehicle_costs(player, line, year + 1).values()))
+
+        ops, own_game, own_map, tried_line = (_stand_in(x) for x in (self, game, real_map, line))
+        ops.__dict__['game'], own_game.map = own_game, own_map
+        own_map.population = dict(grown[0])
+        own_map.__dict__.update({a: (dict(v) if isinstance(v, dict) else v) for a, v in grown[1].items()})
+        own_map.lines = dict(real_map.lines)
+        own_map.lines[line_name] = tried_line
+        for k in ('_station_times_cache', '_planned_estimate_cache', '_forecast_ridership_cache'):
+            ops.__dict__.pop(k, None)
+
+        step = fare_step(year)
+        now = float(getattr(line, 'fare', 0) or 0)
+        earned = {round_fare(now, year): entry['fares']}
+
+        def fares_at(fare):
+            if fare not in earned:
+                tried_line.fare = fare
+                riders = ops.calculate_ridership_for_year(year + 1, fast=True) or {}
+                earned[fare] = int(ops.calculate_line_profit_with_ridership(tried_line, year + 1, riders) or 0)
+            return earned[fare]
+
+        low, high = self.get_line_fare_range(line, year + 1)
+        last = self.__dict__.setdefault('_last_best_fares', {}).get((year, line_name))
+        if last is not None:
+            best, move = last, step
+        else:
+            tries = [round_fare(low + (high - low) * k / 10.0, year) for k in range(11)]
+            best = max(tries, key=lambda f: self.line_fare_acceptance(line, f, year + 1)[1])
+            move = 0.12 * best
+        best = max(step, best)
+        if earned[round_fare(now, year)] > fares_at(best):
+            best, move = round_fare(now, year), max(move, 0.12 * now)
+        finest = max(step, 0.01 * best)
+        move = max(finest, move)
+        while True:
+            if stopped():
+                return {}
+            jump = max(step, round_fare(move, year))
+            around = [f for f in (round_fare(best - jump, year), round_fare(best + jump, year)) if f > 0]
+            better = next((f for f in around if fares_at(f) > fares_at(best)), None)
+            if better is not None:
+                best = better
+            elif move <= finest:
+                break
+            else:
+                move = max(finest, move / 2.0)
+        found = {'fare': best, 'profit': fares_at(best) - costs, 'now': entry['fares'] - costs}
+        self._last_best_fares[(year, line_name)] = best
+        if self._line_service_signature() == signature and self.game is game:
+            for old in [k for k in cache if k[:2] != key[:2]]:
+                cache.pop(old, None)
+            cache[key] = found
+        return found
+
+    def line_best_fare_known(self, line_name: str, signature: tuple = None):
+        """What line_best_fare has worked out for the line as the network is now; None if it has not."""
+        return (self.__dict__.get('_best_fare_cache') or {}).get(
+            (int(self.get_year()), signature or self._line_service_signature(), line_name))
 
     def _forecast_lines(self, player, years_ahead: int, costs: bool = True) -> list:
         """[{name, riders, fares, running, upkeep, net}] of the company's lines as the year end
@@ -6931,12 +7080,8 @@ class Operations:
         # The forecast runs on stand-ins for the map, game and this object that share the lines
         # but have their own people and results, so nothing of the game changes meanwhile (the
         # window may draw or save the game while this runs on another thread).
-        def stand_in(obj):
-            other = object.__new__(type(obj))
-            other.__dict__.update(obj.__dict__)
-            return other
-        ops, game, gm = stand_in(self), stand_in(self.game), stand_in(real_map)
-        ops.game, game.map = game, gm
+        ops, game, gm = _stand_in(self), _stand_in(self.game), _stand_in(real_map)
+        ops.__dict__['game'], game.map = game, gm   # (not through a network client's set_game)
         gm.population = dict(real_map.population)
         for k in _FORECAST_MAP_STATE:   # (the map's growth state)
             if isinstance(gm.__dict__.get(k), dict):
@@ -6992,6 +7137,14 @@ class Operations:
         lines = self.game.get_map().get_lines_by_name() or {}
         for player in self.get_players():
             if not getattr(player, 'is_ai', False) and any(n in lines for n in (player.get_line_names() or [])):
+                # (a line's upkeep looks at the streets along it, seconds the first time: have it
+                # remembered before the window asks)
+                for name in player.get_line_names() or []:
+                    if name in lines:
+                        try:
+                            calc_line_maintenance_with_off_street_surcharge(self.game.get_map(), lines[name], int(self.get_year()) + 1)
+                        except Exception:
+                            pass   # (the window's own call says what is wrong)
                 for ahead in (1, 2):
                     for _attempt in range(3 if fresh else 1):   # (an AI's move can upset one)
                         if self._forecast_ridership(ahead, fresh):
@@ -12774,8 +12927,8 @@ class Operations:
             if build.get('type') != 'line':
                 continue
             data = build.get('data') or {}
-            if data.get('name') != line_name:
-                continue
+            if data.get('name') != line_name or data.get('placed'):
+                continue   # (placed: in the line's route already, as a gap: _open_route_piece)
             pts = data.get('points') or []
             if len(pts) >= 2:
                 batches.append((int(data.get('segment_index', 0) or 0), pts))
@@ -12800,7 +12953,7 @@ class Operations:
             if build.get('type') != 'line_extension':
                 continue
             data = build.get('data', {})
-            if data.get('line_name') != line_name:
+            if data.get('line_name') != line_name or data.get('placed'):
                 continue
             ext_order = int(data.get('extension_order', qi))
             seg_idx = int(data.get('segment_index', 0) or 0)
@@ -12834,14 +12987,14 @@ class Operations:
         latest = self.__dict__.setdefault('_latest_route_portions', {})
         last = latest.get(id(line))
         state = (line_name, [id(b) for b in bq], getattr(line, '_destroyed_edges', None) or (),
-                 getattr(line, '_built_long_edges', None) or ())
+                 getattr(line, '_built_long_edges', None) or (), frozenset(getattr(line, '_unbuilt_edges', None) or ()))
         if last is not None and last[0] is line and last[1] == route and last[2] == state:
             return last[3]
         portions = self._route_portions_kept(line, route, line_name, bq)
         if len(latest) > 512:
             latest.clear()
         built = getattr(line, '_built_long_edges', None) or ()      # (may have grown just now)
-        latest[id(line)] = (line, list(route or []), (state[0], state[1], type(state[2])(state[2]), type(built)(built)), portions)
+        latest[id(line)] = (line, list(route or []), (state[0], state[1], type(state[2])(state[2]), type(built)(built), state[4]), portions)
         return portions
 
     def _route_portions_kept(self, line, route, line_name, bq) -> list:
@@ -12861,6 +13014,7 @@ class Operations:
                 tuple(id(b) for b in bq),
                 frozenset(getattr(line, '_destroyed_edges', None) or ()),
                 frozenset(getattr(line, '_built_long_edges', None) or ()),
+                frozenset(getattr(line, '_unbuilt_edges', None) or ()),
             )
         key = None
         if route_key is not None:
@@ -12897,7 +13051,7 @@ class Operations:
 
     def line_is_operationally_split(self, line) -> bool:
         """True when incomplete construction leaves multiple operational route portions."""
-        return len(self._route_portions(line)) > 1
+        return len(self._route_portions(line)) > 1 or bool(line is not None and line.unbuilt_segments())
 
     # Attributes a service part keeps for itself; everything else follows the whole line.
     _SERVICE_PART_OWN_ATTRS = frozenset((
@@ -12919,7 +13073,7 @@ class Operations:
         if line is None or getattr(line, '_service_part_of', None) is not None:
             return [line]
         portions = self._route_portions(line)
-        if len(portions) <= 1:
+        if len(portions) <= 1 and not (portions and line.unbuilt_segments()):
             return [line]
         stations = list(line.get_stations() or []) if hasattr(line, 'get_stations') else []
         vehicles = list(getattr(line, 'vehicles', None) or [])
@@ -12990,7 +13144,7 @@ class Operations:
             pts = [_normalize_route_point(p) for p in data.get('points', []) or []]
             for i in range(len(pts) - 1):
                 blocked.add(_normalize_route_edge(pts[i], pts[i + 1]))
-        return blocked
+        return blocked | set(getattr(self.get_map_lines().get(line_name), '_unbuilt_edges', None) or ())
 
     def _blocked_line_edges_for_line(self, line_name: str, line=None) -> set:
         """Edges blocked by incomplete construction or disaster damage."""
@@ -13127,7 +13281,7 @@ class Operations:
             if build.get('type') != 'line_extension':
                 continue
             data = build.get('data') or {}
-            if data.get('line_name') != line_name:
+            if data.get('line_name') != line_name or data.get('placed'):
                 continue
             ext_order = int(data.get('extension_order', qi))
             if ext_order >= extension_order:
@@ -13150,7 +13304,7 @@ class Operations:
             if not route or not _points_close(route[-1], pt):
                 route.append(pt)
 
-        extensions_by_key = {}
+        extensions_by_key, placed = {}, []
         for qi, build in enumerate(self.get_build_queue()):
             if build.get('type') != 'line_extension':
                 continue
@@ -13160,6 +13314,9 @@ class Operations:
                 continue
             ext_order = int(data.get('extension_order', qi))
             extend_from_end = bool(data.get('extend_from_end', True))
+            if data.get('placed'):   # (a gap before a piece that was finished first)
+                placed.append((line_name, data['placed'], build.get('player'), extend_from_end))
+                continue
             key = (line_name, ext_order, extend_from_end)
             if key not in extensions_by_key:
                 extensions_by_key[key] = {
@@ -13173,6 +13330,12 @@ class Operations:
             )
 
         results = []
+        for line_name, points, player, extend_from_end in placed:
+            points = _open_polyline_display_points(points)
+            if len(points) >= 2:
+                results.append({
+                    'line_name': line_name, 'points': points, 'player': player, 'extend_from_end': extend_from_end,
+                    'line_type': self._line_type_for_map_display(line=self.get_map_lines().get(line_name))})
         for (line_name, ext_order, extend_from_end), info in sorted(
             extensions_by_key.items(),
             key=lambda item: (item[0][0], item[0][1], not item[0][2]),
@@ -13258,11 +13421,12 @@ class Operations:
 
         def add_built_line(line_name, line, owner, abandoned):
             line_type = self._line_type_for_map_display(line=line)
-            route = _open_polyline_display_points(self.get_line_route(line) or [])
+            whole = self.get_line_route(line) or []
+            route = _open_polyline_display_points(whole)
             if len(route) < 2:
                 return
             damaged = _get_line_destroyed_edges(line)
-            pending = self._incomplete_line_edges_for_line(line_name) if not abandoned else set()
+            pending = _with_simplified_edges(whole, self._incomplete_line_edges_for_line(line_name)) if not abandoned else set()
             if not abandoned:
                 self._count_complete_long_edges_as_built(line, line_name, route)
             built_long = getattr(line, '_built_long_edges', None) or set()
@@ -14322,6 +14486,8 @@ class Operations:
             after = []
             pos_hi = float(len(route) - 1)
 
+        if any(pos_lo < i + 1 and i < pos_hi for i in line.unbuilt_segments()):
+            raise ValueError("Part of that stretch is still being built. Only finished track can be sold.")
         if len(removed) < 2:
             raise ValueError("Selected segment is too short to sell.")
         if len(before) < 2 and len(after) < 2:
@@ -14444,7 +14610,7 @@ class Operations:
         except Exception:
             line_cost = 0
         from line_duplicates import unshared_part
-        return int(line_cost * 0.5 * unshared_part(self.get_map(), line))
+        return int(line_cost * 0.5 * unshared_part(self.get_map(), line) * _built_share(line))
 
     def line_stations_in_order(self, line) -> list:
         """The line's stations its vehicles can stop at, in order along its track (not those on a
@@ -14497,7 +14663,7 @@ class Operations:
             raise ValueError(f"Player does not own line '{line_name}'")
         game_map = self.get_map()
         line = (game_map.get_lines_by_name() or {}).get(line_name)
-        if line is None or self.game.line_still_being_built(line_name):
+        if line is None or self.game.line_still_being_built(line_name) or line.unbuilt_segments():
             raise ValueError(f"'{line_name}' is still being built. It can be duplicated once it is finished.")
         if self.is_line_damaged(line):
             raise ValueError(f"'{line_name}' is damaged. It can be duplicated once it is repaired.")
@@ -14601,6 +14767,7 @@ class Operations:
             line.vehicles.clear()
 
         cancelled = []
+        built = _built_share(line)   # (before its jobs are cancelled)
         queue = self.get_build_queue() if hasattr(self, 'get_build_queue') else []
         for idx in range(len(queue) - 1, -1, -1):
             build = queue[idx]
@@ -14613,7 +14780,7 @@ class Operations:
                 or (build.get('type') == 'station' and line_name in (data.get('line_names') or []))
             )
             if matches:
-                cancelled.append(self.cancel_build(idx))
+                cancelled.append(self.cancel_build(idx, whole_line=True))
 
         is_ferry = isinstance(line, FerryLine)
         is_bus = isinstance(line, Bus)
@@ -14628,7 +14795,7 @@ class Operations:
         except Exception:
             line_cost = 0
         from line_duplicates import unshared_part
-        refund = int(line_cost * 0.5 * unshared_part(game_map, line))
+        refund = int(line_cost * 0.5 * unshared_part(game_map, line) * built)
 
         closed_stations = []
         for station in list(
@@ -14870,6 +15037,7 @@ class Operations:
         Speed: N workers = 1/N time (1 worker = 6 turns, 2 workers = 3 turns, 3 workers = 2 turns)"""
         import math
         self.sync_line_job_owners()
+        self._damage_unbuilt_gaps_without_a_job()
         completed_builds = []
         station_builds = []
 
@@ -14884,7 +15052,7 @@ class Operations:
                 b['assigned_workers'] = 0  # (games saved before stations stopped needing workers)
                 continue
             if self._build_waits_for_earlier_track(b):
-                b['assigned_workers'] = 0  # (its work is done: see _hold_out_of_order_route_builds)
+                b['assigned_workers'] = 0  # (its work is done: it opens now)
                 continue
             aw = b.get('assigned_workers', 0)
             if aw is None:
@@ -14957,10 +15125,10 @@ class Operations:
                 else:
                     build['turns_remaining'] = None
         
-        # Route pieces of one line must be attached in order: a later batch or an extension
-        # finishing first would be joined to the wrong point of the route. Hold such a job
-        # (finished, zero work left) until the pieces before it are done.
-        completed_builds = self._hold_out_of_order_route_builds(completed_builds)
+        # A finished piece opens at once, also when pieces before it are still being built: those
+        # are in the route then as gaps (_open_route_piece).
+        completed_builds = self._in_route_order(completed_builds)
+        finished_ids = {id(b) for b in completed_builds}
         # Stations finish at the year end without workers, after the line jobs finishing now,
         # but a stop on a line that is still only queued waits until that line is (partly) built.
         completed_builds.extend(self._station_builds_ready_to_open(station_builds, completed_builds))
@@ -14972,44 +15140,7 @@ class Operations:
             if build['type'] == 'line':
                 # For segment-based building, check if this is a segment or full line
                 if 'segment_index' in build['data']:
-                    # This is a segment - add it to the partial line
-                    line_name = build['data']['name']
-                    existing_line = self.game.get_map().get_lines_by_name().get(line_name)
-                    segment_points = build['data']['points']
-                    
-                    levels = _normalize_route_elevation_levels(segment_points, build['data'].get('elevation_levels'))
-                    built_track = (list(zip(segment_points, segment_points[1:], levels)),
-                                   build['data'].get('ground_crossings') or [], build['data'].get('ground_upkeep'))
-                    if existing_line:
-                        route_before = list(existing_line.get_route() or [])
-                        existing_line.route = _merge_route_with_completed_build_points(
-                            existing_line.get_route(), segment_points,
-                        )
-                        _record_built_track(existing_line, route_before, *built_track)
-                        self._record_rented_track(existing_line, built_track[0])
-                        _clear_rebuilt_destroyed_edges(existing_line, segment_points)
-                        _record_built_long_edges(existing_line, segment_points)
-                    else:
-                        # Create new partial line with this segment
-                        is_ferry = build['data'].get('is_ferry_line', False)
-                        is_bus = build['data'].get('is_bus_line', False)
-                        if is_ferry:
-                            from line import Ferry
-                            line = Ferry(name=build['data']['name'], object_id=None, route=segment_points, owner=build['player'], vehicles=[])
-                            self.apply_timeline_fare_to_line(line)
-                        elif is_bus:
-                            from line import Bus
-                            line = Bus(name=build['data']['name'], object_id=None, route=segment_points, owner=build['player'], vehicles=[])
-                            self.apply_timeline_fare_to_line(line)
-                            self._fit_line_upgrades(line, build['data'].get('upgrades'))
-                        else:
-                            line = self.game.create_line(build['data']['name'], build['player'], segment_points)
-                            self._fit_line_upgrades(line, build['data'].get('upgrades'))
-                        _record_built_long_edges(line, segment_points)
-                        _record_built_track(line, [], *built_track)
-                        self._record_rented_track(line, built_track[0])
-                        build['player'].acquire_line(line)
-                        self.game.get_map().add_line(line)
+                    self._open_route_piece(build, finished_ids)
                 else:
                     # Full line completion
                     is_ferry = build['data'].get('is_ferry_line', False)
@@ -15033,14 +15164,10 @@ class Operations:
                 extension_points = build['data']['points']
                 extend_from_end = build['data'].get('extend_from_end', True)
                 
-                # Get the existing line
+                # Get the existing line (None: this is finished before any piece of the line itself)
                 existing_line = self.game.get_map().get_lines_by_name().get(line_name)
-                if not existing_line:
-                    # Line doesn't exist - this shouldn't happen, but handle gracefully
-                    continue
-                
                 from line import Ferry as FerryLineClass
-                if isinstance(existing_line, FerryLineClass):
+                if isinstance(existing_line, FerryLineClass) and not build['data'].get('placed'):
                     existing_route = list(existing_line.get_route() or [])
                     merged_preview = _ai_merged_line_route(
                         existing_route, extension_points, extend_from_end
@@ -15049,21 +15176,7 @@ class Operations:
                         self._validate_ferry_route(merged_preview)
                     except ValueError:
                         continue
-                # Extend the line based on direction
-                _route_before = list(existing_line.get_route() or [])
-                if extend_from_end:
-                    self.extend_line_route_from_end(existing_line, extension_points)
-                else:
-                    self.extend_line_route_from_beginning(existing_line, extension_points)
-                _record_built_track(existing_line, _route_before, build['data'].get('edge_levels') or [],
-                                    build['data'].get('ground_crossings') or [], build['data'].get('ground_upkeep'))
-                self._record_rented_track(existing_line, build['data'].get('edge_levels') or [])
-                _clear_rebuilt_destroyed_edges(existing_line, extension_points)
-                # The extension's first edge starts at the line's old end.
-                _old_end = (_route_before[-1] if extend_from_end else _route_before[0]) if _route_before else None
-                _record_built_long_edges(
-                    existing_line, ([_old_end] if _old_end is not None else []) + list(extension_points),
-                )
+                self._open_route_piece(build, finished_ids)
             elif build['type'] == 'station':
                 from station import Station
                 st_player = build['player']
@@ -15231,8 +15344,12 @@ class Operations:
         """True when (x, y) lies on the part of the line that is already built."""
         line = self.get_map_lines().get(line_name)
         route = self.get_line_route(line) if line is not None else None
-        return bool(route) and self._snap_point_to_route(
-            route, float(x), float(y), max_distance=self.STATION_ON_TRACK_GRID) is not None
+        if not route:
+            return False
+        gaps = line.unbuilt_segments()
+        pieces = [[a, b] for i, (a, b) in enumerate(zip(route, route[1:])) if i not in gaps] if gaps else [route]
+        return any(self._snap_point_to_route(
+            piece, float(x), float(y), max_distance=self.STATION_ON_TRACK_GRID) is not None for piece in pieces)
 
     def _pending_track_builds_under(self, line_name: str, x: float, y: float) -> list:
         """Queued route jobs of the line (its batches and extensions) whose track passes (x, y)."""
@@ -15244,7 +15361,9 @@ class Operations:
                     or (b.get('type') == 'line_extension' and data.get('line_name') == line_name)):
                 continue
             pts = [_normalize_route_point(p) for p in (data.get('points') or [])]
-            if b.get('type') == 'line_extension' and pts:
+            if data.get('placed'):
+                pts = [_normalize_route_point(p) for p in data['placed']]
+            elif b.get('type') == 'line_extension' and pts:
                 # (An extension job holds only its new points: take its stretch of the planned
                 # route, with the piece joining it to the track before it.)
                 if planned is None:
@@ -15272,13 +15391,14 @@ class Operations:
         waiting = []
         for ln in data.get('line_names') or []:
             if ln not in map_lines:
-                if ln in queued and ln not in finishing:
+                under = self._pending_track_builds_under(ln, x, y) if ln in queued and x is not None and y is not None else []
+                if ln in queued and (ln not in finishing or (under and not any(id(b) in finishing_ids for b in under))):
                     waiting.append(ln)
                 continue
             if x is None or y is None or data.get('merge') or self.point_on_built_line_route(ln, x, y):
                 continue
             under = self._pending_track_builds_under(ln, x, y)
-            if any(id(b) not in finishing_ids for b in under):
+            if under and not any(id(b) in finishing_ids for b in under):
                 waiting.append(ln)
         return waiting
 
@@ -15293,51 +15413,141 @@ class Operations:
 
     @staticmethod
     def _build_waits_for_earlier_track(build: dict) -> bool:
-        """True for a line job whose work is done but which is held until the pieces before it are built."""
+        """True for a line job whose work is done but which has not opened yet (in games saved when pieces
+        waited for the ones before them: it opens at the next year end)."""
         work = build.get('work_remaining')
         return work is not None and float(work) <= 0 and build.get('type') in ('line', 'line_extension')
 
-    def _hold_out_of_order_route_builds(self, completed_builds: list) -> list:
-        done = {id(b) for b in completed_builds}
-        ordered = sorted(
-            completed_builds,
-            key=lambda b: (self._route_build_sequence_key(b) or ('', ()))[1],
-        )
-        allowed = []
-        for build in ordered:
-            key = self._route_build_sequence_key(build)
-            blocked = False
-            if key is not None and key[0]:
-                for other in self.game.build_queue:
-                    if other is build or id(other) in done:
-                        continue
-                    other_key = self._route_build_sequence_key(other)
-                    if other_key and other_key[0] == key[0] and other_key[1] < key[1]:
-                        blocked = True
-                        break
-            if blocked:
-                done.discard(id(build))
-                build['work_remaining'] = 0.0
-                build['turns_remaining'] = 1
-                build['assigned_workers'] = 0   # (its workers are free for the pieces before it)
-            else:
-                allowed.append(build)
-        # Keep the queue order, except that route pieces take their slots in route order.
-        allowed_ids = {id(b) for b in allowed}
-        kept = [b for b in completed_builds if id(b) in allowed_ids]
+    def _in_route_order(self, completed_builds: list) -> list:
+        """The finished jobs in the order of the queue, except that pieces of route take their slots in route order."""
         route_jobs = iter(sorted(
-            (b for b in kept if self._route_build_sequence_key(b)),
+            (b for b in completed_builds if self._route_build_sequence_key(b)),
             key=lambda b: self._route_build_sequence_key(b)[1],
         ))
-        return [next(route_jobs) if self._route_build_sequence_key(b) else b for b in kept]
+        return [next(route_jobs) if self._route_build_sequence_key(b) else b for b in completed_builds]
 
-    def cancel_build(self, build_index: int) -> dict:
-        """Cancel a build from the queue. Returns refund amount."""
+    def _piece_edges(self, build: dict, points: list) -> list:
+        """[(point, point, level)] of a piece of route whose track runs along ``points``."""
+        data = build['data']
+        if data.get('edge_levels'):
+            return data['edge_levels']
+        pts = [_normalize_route_point(p) for p in points]
+        return list(zip(pts, pts[1:], _normalize_route_elevation_levels(pts, data.get('elevation_levels'))))
+
+    def _add_piece_to_route(self, line, build: dict) -> list:
+        """Join a piece (a batch of a new line, or of an extension) to the line's route. Returns its
+        points, from where it joins."""
+        data, before = build['data'], list(line.get_route() or [])
+        pts = [_normalize_route_point(p) for p in data.get('points') or []]
+        if build['type'] == 'line':
+            line.route = _merge_route_with_completed_build_points(before, pts)
+            return pts
+        at_end = data.get('extend_from_end', True)
+        if at_end:
+            self.extend_line_route_from_end(line, pts)
+        else:
+            self.extend_line_route_from_beginning(line, pts)
+        # (its first edge starts at the line's old end)
+        old_end = [_normalize_route_point(before[-1 if at_end else 0])] if before else []
+        return old_end + pts[1 if old_end and pts and pts[0] == old_end[0] else 0:]
+
+    def _new_line_for_piece(self, build: dict):
+        """Put a line on the map when the first of its pieces is finished (without any route yet)."""
+        data, player = build['data'], build['player']
+        if data.get('is_ferry_line') or data.get('is_bus_line'):
+            from line import Bus, Ferry
+            kind = Ferry if data.get('is_ferry_line') else Bus
+            line = kind(name=data['name'], object_id=None, route=[], owner=player, vehicles=[])
+            self.apply_timeline_fare_to_line(line)
+        else:
+            line = self.game.create_line(data['name'], player, [])
+        if not data.get('is_ferry_line'):
+            self._fit_line_upgrades(line, data.get('upgrades'))
+        return line
+
+    def _open_route_piece(self, build: dict, finished_ids: set) -> None:
+        """A piece of a line, or of its extension, is finished: it is on the map, costs upkeep and can
+        be used from now on. Pieces before it that are still being built are put in the route
+        with it, as gaps (Line.unbuilt_segments): nothing runs there and they cost nothing until
+        they are finished too, each in its own time."""
+        data = build['data']
+        name, order = self._route_build_sequence_key(build)
+        line = self.get_map_lines().get(name)
+        new = line is None
+        if new:
+            first = next((b for b in self.game.build_queue if b['type'] == 'line' and b['data'].get('name') == name), None)
+            if first is None:
+                return   # (the line was given up)
+            line = self._new_line_for_piece(first)
+        unbuilt = set(getattr(line, '_unbuilt_edges', None) or ())
+        if not data.get('placed'):
+            at_start = build['type'] == 'line_extension' and not data.get('extend_from_end', True)
+            earlier = []
+            for other in self.game.build_queue:
+                key = self._route_build_sequence_key(other)
+                if (key is None or key[0] != name or key[1] >= order or id(other) in finished_ids
+                        or other['data'].get('placed')):
+                    continue
+                if other['type'] == 'line_extension' and bool(other['data'].get('extend_from_end', True)) == at_start:
+                    continue   # (at the line's other end)
+                if other['type'] == 'line' and at_start and not new:
+                    continue
+                earlier.append((key[1], other))
+            for _key, other in sorted(earlier, key=lambda e: e[0]):
+                before = list(line.get_route() or [])
+                points = self._add_piece_to_route(line, other)
+                edges = self._piece_edges(other, points)
+                _record_built_track(line, before, edges, [])
+                other['data']['placed'] = points
+                unbuilt |= {_normalize_route_edge(p, q) for p, q in zip(points, points[1:])}
+            before = list(line.get_route() or [])
+            points = self._add_piece_to_route(line, build)
+        else:
+            before, points = list(line.get_route() or []), data['placed']
+        line._unbuilt_edges = unbuilt - {_normalize_route_edge(p, q) for p, q in zip(points, points[1:])}
+        edges = self._piece_edges(build, points)
+        _record_built_track(line, before, edges, data.get('ground_crossings') or [], data.get('ground_upkeep'))
+        self._record_rented_track(line, edges)
+        _clear_rebuilt_destroyed_edges(line, points)
+        _record_built_long_edges(line, points)
+        if new:
+            build['player'].acquire_line(line)
+            self.game.get_map().add_line(line)
+
+    def _damage_unbuilt_gaps_without_a_job(self) -> None:
+        """A gap in a line (Line.unbuilt_segments) that no job in the queue will fill any more, as the line
+        was given up or sold: it counts as damaged track, which whoever owns the line can repair."""
+        for name, line in list((self.get_map_lines() or {}).items()):
+            edges = getattr(line, '_unbuilt_edges', None)
+            if not edges:
+                continue
+            coming = set()
+            for build in self.game.build_queue:
+                key = self._route_build_sequence_key(build)
+                points = build['data'].get('placed') if key and key[0] == name else None
+                if points:
+                    coming |= {_normalize_route_edge(p, q) for p, q in zip(points, points[1:])}
+            if edges - coming:
+                self._gaps_to_damage(line, edges - coming)
+                self.queue_line_repairs(line)
+
+    @staticmethod
+    def _gaps_to_damage(line, edges) -> None:
+        if edges:
+            line._unbuilt_edges = set(line._unbuilt_edges) - set(edges)
+            for a, b in edges:
+                _mark_line_edges_destroyed(line, [a, b])
+
+    def cancel_build(self, build_index: int, whole_line: bool = False) -> dict:
+        """Cancel a build from the queue. Returns refund amount. ``whole_line``: its line is given up too."""
         if build_index < 0 or build_index >= len(self.game.build_queue):
             raise ValueError("Invalid build index")
         
         build = self.game.build_queue[build_index]
         player = build['player']
+        if build['data'].get('placed') and not whole_line:
+            raise ValueError("Track beyond this piece is already open, so it cannot be cancelled: "
+                             "it would leave a gap in the line.")
         
         # Calculate refund (50% of cost)
         if build['type'] == 'line' and build['data'].get('paid') is not None:
@@ -16465,11 +16675,13 @@ class Operations:
                     continue
                 
                 # Determine how many segments to damage (20-60% of route)
-                num_segments = len(route) - 1
+                gaps = line.unbuilt_segments()
+                there = [i for i in range(len(route) - 1) if i not in gaps]
+                num_segments = len(there)
                 segments_to_damage = max(1, int(num_segments * random.uniform(0.2, 0.6)))
                 
                 # Randomly select which segments to damage
-                segment_indices = random.sample(range(num_segments), min(segments_to_damage, num_segments))
+                segment_indices = random.sample(there, min(segments_to_damage, num_segments))
                 
                 from line_duplicates import sharing_lines
                 shared = [({_normalize_route_edge(a, b) for a, b in zip(o.route, o.route[1:])}, o)

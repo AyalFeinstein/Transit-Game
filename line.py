@@ -610,6 +610,15 @@ class Line(RightOfWay):
         self.profit = int(total_profit)
         return self.profit
     
+    def unbuilt_segments(self) -> set:
+        """The segments of its route still being built: gaps before a piece that was finished first
+        (operations._open_route_piece). They cost nothing and nothing runs there."""
+        edges = getattr(self, '_unbuilt_edges', None)
+        if not edges:
+            return set()
+        from operations import _normalize_route_edge
+        return {i for i, (a, b) in enumerate(zip(self.route, self.route[1:])) if _normalize_route_edge(a, b) in edges}
+
     def track_upkeep_factor(self, segment: int) -> float:
         """Upkeep of the route's segment as a factor of TRACK_UPKEEP_PER_UNIT: before that of its level, not 1 only for ground-level
         track, by the population when it was built (ground_upkeep), bridges and tunnels over open water, and track several lines run on
@@ -631,7 +640,8 @@ class Line(RightOfWay):
         factor = lambda i: LEVEL_UPKEEP_FACTOR.get(levels[i] if i < len(levels) else 'street', 1.0)
         if segment is not None:
             return factor(segment)
-        lengths = [math.hypot(b[0] - a[0], b[1] - a[1]) for a, b in zip(route, route[1:])]
+        gaps = self.unbuilt_segments()
+        lengths = [0.0 if i in gaps else math.hypot(b[0] - a[0], b[1] - a[1]) for i, (a, b) in enumerate(zip(route, route[1:]))]
         total = sum(lengths)
         return sum(d * factor(i) for i, d in enumerate(lengths)) / total if total > 0 else LEVEL_UPKEEP_FACTOR['street']
 
@@ -658,7 +668,10 @@ class Line(RightOfWay):
         from game_presets import TRACK_UPKEEP_PER_UNIT
         total_distance = 0.0
         route = self.route or []
+        gaps = self.unbuilt_segments()
         for i in range(len(route) - 1):
+            if i in gaps:
+                continue
             x1, y1 = float(route[i][0]), float(route[i][1])
             x2, y2 = float(route[i + 1][0]), float(route[i + 1][1])
             total_distance += math.hypot(x2 - x1, y2 - y1) * self.track_upkeep_factor(i)
@@ -688,8 +701,11 @@ class Line(RightOfWay):
         # Calculate actual distance of the line (not just number of points)
         import math
         total_distance = 0.0
+        gaps = self.unbuilt_segments()
         if len(self.route) > 1:
             for i in range(len(self.route) - 1):
+                if i in gaps:
+                    continue
                 x1, y1 = self.route[i]
                 x2, y2 = self.route[i + 1]
                 total_distance += math.hypot(x2 - x1, y2 - y1)
