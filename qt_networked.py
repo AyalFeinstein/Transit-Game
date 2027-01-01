@@ -467,13 +467,14 @@ class FittedScrollArea(QScrollArea):
 class ForecastThread(QThread):
     """Works out the Finance tab's ridership forecasts while the window stays responsive."""
 
-    def __init__(self, operations):
+    def __init__(self, operations, fresh: bool = False):
         super().__init__()
         self.operations = operations
+        self.fresh = fresh   # (also while AIs take their turns)
 
     def run(self):
         try:
-            self.operations.prepare_forecasts()
+            self.operations.prepare_forecasts(self.fresh)
         except Exception:
             logger.exception("Finance forecasts failed")
 
@@ -5951,6 +5952,11 @@ class MainWindow(QMainWindow):
                 box.setText(f"{box.text()}: ${fmt_money(prices[upgrade])}")
         note = QLabel("The price goes by the line's length.")
         layout.addWidget(note)
+        also = self.operations.lines_upgraded_with(line)
+        if also:
+            also_label = QLabel(f"Also upgraded, at no extra cost, as all their track is this line's: {', '.join(also)}")
+            also_label.setWordWrap(True)
+            layout.addWidget(also_label)
         btn_layout = QHBoxLayout()
         ok = QPushButton("Upgrade")
         cancel = QPushButton("Cancel")
@@ -6187,6 +6193,11 @@ class MainWindow(QMainWindow):
         return f"It runs on top of another company's track, so each train on it will pay rent there instead of upkeep: about {who}. "
 
     @staticmethod
+    def _own_track_text(cost_info: dict) -> str:
+        own = float(cost_info.get('own_track_length') or 0)
+        return f"{own:.2f} units run on track you already own, at no cost. " if own >= 0.005 else ''
+
+    @staticmethod
     def _ground_crossings_text(cost_info: dict) -> str:
         count = len(cost_info.get('ground_crossings') or [])
         if not count:
@@ -6248,6 +6259,7 @@ class MainWindow(QMainWindow):
                     list(elevation_levels),
                     is_bus_line=is_bus_line,
                     is_ferry_line=is_ferry_line,
+                    player=player,
                 )
             except Exception as e:
                 QMessageBox.warning(dlg_parent, "Error", str(e))
@@ -6257,7 +6269,7 @@ class MainWindow(QMainWindow):
             reply = QMessageBox.question(
                 dlg_parent, "Confirm Line Creation",
                 f"Creating this line will cost ${fmt_money(cost_info['cost'] + ops.line_upgrade_price(length, upgrades))} "
-                f"(distance: {cost_info['length']:.2f} units). {self._ground_crossings_text(cost_info)}{rent_text}Proceed?",
+                f"(distance: {cost_info['length']:.2f} units). {self._own_track_text(cost_info)}{self._ground_crossings_text(cost_info)}{rent_text}Proceed?",
                 QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
             )
             if reply != QMessageBox.StandardButton.Yes:
@@ -6327,7 +6339,7 @@ class MainWindow(QMainWindow):
             reply = QMessageBox.question(
                 dlg_parent, "Confirm Line Extension",
                 f"Extending this line will cost ${fmt_money(cost_info['cost'])} "
-                f"(distance: {cost_info['length']:.2f} units). {self._ground_crossings_text(cost_info)}{rent_text}Proceed?",
+                f"(distance: {cost_info['length']:.2f} units). {self._own_track_text(cost_info)}{self._ground_crossings_text(cost_info)}{rent_text}Proceed?",
                 QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
             )
             if reply != QMessageBox.StandardButton.Yes:
@@ -12568,6 +12580,8 @@ Static map (PyQt6-WebEngine not available). Run: poetry install && poetry run py
         self._finance_generation = getattr(self, '_finance_generation', 0) + 1
         generation = self._finance_generation
         ais_playing = self._ai_turns_running()
+        # Refresh or a new fare while AIs take their turns: the riders of the network as it is now.
+        fresh = self._finance_fresh = bool(ais_playing and getattr(self, '_force_finance_refresh', False))
 
         def this_year(player, d):
             # Forecasts from today's network: riders, the fares riders will accept, population
@@ -12597,8 +12611,10 @@ Static map (PyQt6-WebEngine not available). Run: poetry install && poetry run py
         def done(player, d):
             d['finance_filled_key'] = self._finance_state_key(player)
             d['finance_during_ai_turns'] = ais_playing
-            self._set_finance_status(d, f"Figures for {year}, with riders as the year began. They are updated once the "
-                                        f"other companies have taken their turns." if ais_playing else
+            self._set_finance_status(d, f"Figures for {year} as of the last refresh. They are updated again once the "
+                                        f"other companies have taken their turns." if fresh else
+                                     f"Figures for {year}, with riders as the year began. Press Refresh for riders as "
+                                        f"things are now." if ais_playing else
                                      f"Figures for {year} as of the last refresh.")
 
         steps = []
@@ -12643,6 +12659,16 @@ Static map (PyQt6-WebEngine not available). Run: poetry install && poetry run py
             return True
         thread = getattr(self, '_ai_in_year_thread', None)
         if thread is not None and thread.isRunning():
+            if getattr(self, '_finance_fresh', False) and getattr(ops, 'hold_forecasts', False):
+                worker = getattr(self, '_forecast_thread', None)
+                if worker is not None and worker.isRunning():
+                    return False
+                if getattr(worker, 'generation', None) == self._finance_generation:
+                    return True
+                self._forecast_thread = worker = ForecastThread(ops, fresh=True)
+                worker.generation = self._finance_generation
+                worker.start()
+                return False
             # (the AI thread works them out before the first AI's turn, then holds them)
             return bool(getattr(ops, 'hold_forecasts', False)) or ops.forecasts_ready()
         if ops.forecasts_ready():

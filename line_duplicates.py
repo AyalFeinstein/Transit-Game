@@ -4,6 +4,9 @@ A duplicate has its own name, stations, timetable, fare and vehicles, but no tra
 lines with the same ``track_group`` run on one set of track. So a stretch is worth a scrap refund only
 once its last line goes, and damage to it, or its repair, counts for all of them.
 
+Stations: a company pays the upkeep of each station once for all its lines of one kind (train, bus or
+ferry) that stop there, split between them (stations_paid).
+
 Upkeep: the train lines of a company that run on the same track at the same level, duplicates or built on
 top of one another, pay the upkeep of each stretch once, split between them; where a line runs on another
 company's track it pays rent (line_rent) and no upkeep. The wear from the weight of its trains
@@ -82,13 +85,13 @@ def upkeep_sharers(game_map, line) -> list:
             and ((owner is not None and other.get_owner() is owner) or (group is not None and track_group(other) == group))]
 
 
-def _track_edge_shares(game_map, line, others: list, rented: list) -> list:
-    """For each edge of a train line's route, its part of the track's upkeep: split evenly between the lines
-    ``others`` on it at the same level (crossings do not count), none of the stretches ``rented`` from
-    another company, whose own line pays for them."""
+def _track_users(game_map, line, others: list, route, levels) -> tuple:
+    """A train line's track ``route`` (with its ``levels``) in short pieces: (the edge each is on, its
+    length, how many of the lines use it: this one and those of ``others`` there at the same level;
+    crossings do not count)."""
     from line_rent import SHORTEST_M, STEP_M, TOLERANCE_M, _edge_at
     metres = 1609.34 * float(game_map.miles_per_grid_unit())
-    pts, levels = _points(line.get_route()), list(getattr(line, 'elevation_levels', None) or [])
+    pts, levels = _points(route), list(levels or [])
     places, edge_of, lengths = [], [], []
     for i, ((ax, ay), (bx, by)) in enumerate(zip(pts, pts[1:])):
         length = math.hypot(bx - ax, by - ay)
@@ -100,9 +103,8 @@ def _track_edge_shares(game_map, line, others: list, rented: list) -> list:
             places.append((ax + (bx - ax) * t, ay + (by - ay) * t))
             edge_of.append(i)
             lengths.append(length / n)
-    out = np.ones(max(0, len(pts) - 1))
     if not places:
-        return out.tolist()
+        return np.zeros(0, dtype=int), np.zeros(0), np.zeros(0)
     places, edge_of, lengths = np.asarray(places), np.asarray(edge_of), np.asarray(lengths)
     here = [str(levels[i] if i < len(levels) else 'street') for i in edge_of]
     users, group = np.ones(len(places)), track_group(line)
@@ -114,6 +116,18 @@ def _track_edge_shares(game_map, line, others: list, rented: list) -> list:
         for a, b in zip(ends[::2], ends[1::2]):
             if twin or lengths[a:b].sum() * metres >= SHORTEST_M:
                 users[a:b] += 1
+    return edge_of, lengths, users
+
+
+def _track_edge_shares(game_map, line, others: list, rented: list) -> list:
+    """For each edge of a train line's route, its part of the track's upkeep: split evenly between the lines
+    ``others`` on it at the same level, none of the stretches ``rented`` from another company, whose own
+    line pays for them."""
+    edge_of, lengths, users = _track_users(
+        game_map, line, others, line.get_route(), getattr(line, 'elevation_levels', None))
+    out = np.ones(max(0, len(line.get_route() or []) - 1))
+    if not len(lengths):
+        return out.tolist()
     whole = np.bincount(edge_of, weights=lengths, minlength=len(out))
     paid = np.bincount(edge_of, weights=lengths / users, minlength=len(out))
     known = whole > 0
@@ -151,11 +165,37 @@ def average_upkeep_share(line) -> float:
     return 1.0 if not shares else _by_length(line.get_route(), shares)
 
 
-def unshared_part(game_map, line, route=None) -> float:
-    """The part of the line's track (or of the stretch ``route`` of it), by length, that no other
-    line runs on: all that can be scrapped for money."""
+def stations_paid(game_map, line) -> float:
+    """How many stations' upkeep the line pays: of each it stops at (but the Public Transit
+    Authority's, which it rents), its part among its company's lines of the same kind there."""
+    from line import Bus, Ferry
+    from line_rent import rented_stations
+
+    def kind(ln):
+        return Bus if isinstance(ln, Bus) else Ferry if isinstance(ln, Ferry) else None
+    rented = {id(st) for st in rented_stations(game_map, line)}
+    lines = (game_map.get_lines_by_name() or {}) if game_map is not None else {}
+    owner, total = line.get_owner(), 0.0
+    for st in line.get_stations() or []:
+        if id(st) in rented:
+            continue
+        others = [lines.get(n) for n in set(st.get_line_names() or []) - {line.name}]
+        total += 1.0 / (1 + sum(o is not None and owner is not None and o.get_owner() is owner and kind(o) is kind(line)
+                                for o in others))
+    return total
+
+
+def unshared_part(game_map, line, route=None, levels=None) -> float:
+    """The part of the line's track (or of the stretch ``route`` of it, at ``levels``), by length, that
+    no other line of the company runs on: all that can be scrapped for money."""
+    from line_rent import _is_train_line
+    if route is None:
+        route, levels = line.get_route(), getattr(line, 'elevation_levels', None)
+    if game_map is not None and _is_train_line(line):   # (also lines built on top of it)
+        others = upkeep_sharers(game_map, line)
+        _edge, lengths, users = _track_users(game_map, line, others, route, levels) if others else ((), (), ())
+        return float(lengths[users <= 1].sum() / lengths.sum()) if len(lengths) else 1.0
     others = sharing_lines(game_map, line)
-    route = line.get_route() if route is None else route
     return 1.0 if not others else _by_length(route, edge_shares(route, others)[1])
 
 
@@ -176,6 +216,24 @@ def crossing_users(game_map, line, x: float, y: float) -> int:
                    for o in upkeep_sharers(game_map, line))
 
 
-def covered_by(route, line) -> bool:
-    """True when every edge of ``route`` lies on ``line``'s track."""
-    return len(route or []) >= 2 and not edge_shares(route, [line])[1].any()
+def runs_only_on(game_map, line, others: list) -> bool:
+    """True when all of the line's track is also track of the lines ``others`` between them, at the same
+    level (a duplicate's always is the same track)."""
+    from line_rent import TOLERANCE_M, _edge_at, _pieces
+    route = _points(line.get_route())
+    if len(route) < 2 or not others or game_map is None:
+        return False
+    metres = 1609.34 * float(game_map.miles_per_grid_unit())
+    levels = list(getattr(line, 'elevation_levels', None) or [])
+    levels += ['street'] * (len(route) - 1 - len(levels))
+    places, _lengths, here, _breaks = _pieces(list(zip(route, route[1:], levels)), metres)
+    left, group = np.ones(len(places), dtype=bool), track_group(line)
+    for other in others:
+        twin = group is not None and track_group(other) == group
+        at = np.flatnonzero(left)
+        on = _edge_at(places[at], _points(other.get_route()), None if twin else getattr(other, 'elevation_levels', None),
+                      ['street'] * len(at) if twin else [here[i] for i in at], TOLERANCE_M / metres) >= 0
+        left[at[on]] = False
+        if not left.any():
+            return len(places) > 0
+    return False

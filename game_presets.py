@@ -1995,10 +1995,11 @@ RIDERSHIP_WAIT_TIME_WEIGHT = 2.0
 
 # Riders care more about a line's quality the longer they sit on it: the time riding a line counts
 # as 1 + QUALITY_RIDE_TIME_WEIGHT x (QUALITY_RIDE_TIME_REFERENCE - quality) times as long when
-# riders choose (quality 1.0: 1.1x, 1.5: as it is, 3.0: 0.7x). Walking to the station and waiting
-# do not change, so on a short trip quality matters little and on a long one it matters a lot.
+# riders choose (quality 1.0: 1.1x, 1.5: as it is, 3.0: 0.7x). Walking counts the same way, at
+# WALKING_QUALITY, whatever the line, and so does waiting (RIDERSHIP_WAIT_TIME_WEIGHT), so on a short trip quality matters little and on a long one it matters a lot.
 QUALITY_RIDE_TIME_REFERENCE = 1.5
 QUALITY_RIDE_TIME_WEIGHT = 0.2
+WALKING_QUALITY = 0.8   # (worse than any line: 1.14x; the whole way or to and from stations. 1x until 1 January 2027)
 # A line's quality before its maintenance workers and vehicles add to it.
 TRAIN_LINE_BASE_QUALITY = 1.05
 FERRY_LINE_BASE_QUALITY = 1.1
@@ -2009,8 +2010,16 @@ PLANNED_LINE_QUALITY = TRAIN_LINE_BASE_QUALITY
 
 def quality_ride_time_factor(quality) -> float:
     """How long riding a line of ``quality`` feels, as a multiple of its real ride time."""
-    q = min(3.0, max(1.0, float(quality if quality is not None else 1.0)))
-    return max(0.1, 1.0 + float(QUALITY_RIDE_TIME_WEIGHT) * (float(QUALITY_RIDE_TIME_REFERENCE) - q))
+    return _quality_time_factor(min(3.0, max(1.0, float(quality if quality is not None else 1.0))))
+
+
+def walking_time_factor() -> float:
+    """How long walking feels, as a multiple of its real time."""
+    return _quality_time_factor(WALKING_QUALITY)
+
+
+def _quality_time_factor(quality: float) -> float:
+    return max(0.1, 1.0 + float(QUALITY_RIDE_TIME_WEIGHT) * (float(QUALITY_RIDE_TIME_REFERENCE) - quality))
 
 
 # Share of the population that commutes: each goes to work and comes home in a weekday's rush

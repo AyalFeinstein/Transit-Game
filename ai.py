@@ -6016,12 +6016,11 @@ def _ai_try_express_line(ops, player, game_map) -> Optional[dict]:
         if len(stations) >= len(line.get_stations()):
             continue
         is_bus, fare = _line_is_bus(line), float(ops.get_line_fare(line) or 0)
-        length = len(stations) - 1   # (its costs: its stops, a mile's track each to be careful, though it shares track)
         best = None
         own_fleet = len(line.vehicles)
         moves = sorted({round(own_fleet * share) for share in AI_EXPRESS_MOVED_SHARES} - {0, own_fleet})
         for fleet, moved in [(n, False) for n in AI_EXPRESS_VEHICLES] + [(n, True) for n in moves]:
-            costs = (ops.estimate_planned_line_yearly_costs(length, year, player, is_bus=is_bus, vehicles=0 if moved else fleet)
+            costs = (ops.estimate_planned_line_yearly_costs(0, year, player, is_bus=is_bus, duplicate=True, vehicles=0 if moved else fleet)
                      + (0 if moved else fleet) * (price / AI_SERVICE_TRIAL_PAYBACK_YEARS
                                                   + ops.train_track_rent(line, year)))
             if money < (costs if moved else fleet * price + costs + reserve):
@@ -6622,7 +6621,7 @@ def _ai_levels_off_the_street(ops, player, kind: str, args: dict) -> list:
             if not commuter and _decide_ai_rail_service_type(points) == 'light':
                 return levels
             price = lambda way: ops.get_effective_cost_for_player(
-                player, ops.calculate_line_cost(points, way)['cost']) + stops(way, (0, -1))
+                player, ops.calculate_line_cost(points, way, player=player)['cost']) + stops(way, (0, -1))
         else:
             from ai_specialties import _rail_vehicle_class
             name, at_end = args['line_name'], args['extend_from_end']
@@ -8917,7 +8916,7 @@ def _try_create_line_from_endpoint_pair(
     # The price the game will charge (its own quote, less the company's difficulty discount):
     # a flat per-mile guess here once let a line cost twice the budget.
     try:
-        quote = int(ops.calculate_line_cost(points, elev, is_bus_line=use_bus)['cost'])
+        quote = int(ops.calculate_line_cost(points, elev, is_bus_line=use_bus, player=player)['cost'])
         cost = max(15, int(ops.get_effective_cost_for_player(player, quote)))
     except Exception:
         return None
@@ -12294,7 +12293,7 @@ def _try_build_osm_line_from_population_pairs(
             # The game's own price (the one above knows no tunnels), and whether the line still pays it back.
             levels = _get_safe_elevation_levels(road_points, game_map, preset_name, base='street', year=int(ops.get_year()))
             try:
-                quote = int(ops.calculate_line_cost(road_points, levels)['cost'])
+                quote = int(ops.calculate_line_cost(road_points, levels, player=player)['cost'])
             except Exception:
                 continue
             cost = effective_cost = max(15, int(ops.get_effective_cost_for_player(player, quote)))
@@ -12472,7 +12471,7 @@ def _ai_commuter_pair_line(
         elevation_levels = ops.cheapest_track_levels(
             route, _get_safe_elevation_levels(route, game_map, preset_name, base='street', year=current_year), player,
             ground_share=AI_COMMUTER_GROUND_COST_SHARE)
-        cost = ops.get_effective_cost_for_player(player, ops.calculate_line_cost(route, elevation_levels)['cost'])
+        cost = ops.get_effective_cost_for_player(player, ops.calculate_line_cost(route, elevation_levels, player=player)['cost'])
     except ValueError:
         return None
     if cost > spendable or not (_AI_BUILD_CREDIT or _ai_can_afford_line_with_two_stations(ops, player, cost)):
@@ -13260,7 +13259,7 @@ def _try_build_line_search(ops, player, game_map, spendable: int, current_year: 
             # The game's own price, less the company's difficulty discount (a flat per-mile guess
             # here was many times too low).
             try:
-                quote = int(ops.calculate_line_cost(points, elev, is_bus_line=use_bus)['cost'])
+                quote = int(ops.calculate_line_cost(points, elev, is_bus_line=use_bus, player=player)['cost'])
             except Exception:
                 continue
             cost = max(15, int(ops.get_effective_cost_for_player(player, quote)))

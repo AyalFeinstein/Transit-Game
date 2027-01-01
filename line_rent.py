@@ -78,9 +78,9 @@ def _pieces(edges: list, metres_per_unit: float) -> tuple:
     return np.asarray(middles, dtype=np.float64).reshape(-1, 2), lengths, levels, breaks
 
 
-def built_on(game_map, edges: list, metres_per_unit: float, line_name: str = None) -> list:
+def built_on(game_map, edges: list, metres_per_unit: float, line_name: str = None, shortest_m: float = SHORTEST_M) -> list:
     """The stretches of new track ``edges`` that lie on train lines already there, at the same
-    level: [(x, y, length, level, [those lines, oldest first])]. Crossings are left out."""
+    level: [(x, y, length, level, [those lines, oldest first])]. Crossings (shorter than ``shortest_m``) are left out."""
     middles, lengths, levels, breaks = _pieces(edges, metres_per_unit)
     hosts = [[] for _ in lengths]
     if not hosts:
@@ -93,7 +93,7 @@ def built_on(game_map, edges: list, metres_per_unit: float, line_name: str = Non
         run = []
         for i in range(len(on) + 1):
             if run and (i == len(on) or on[i] < 0 or breaks[i]):
-                if sum(lengths[j] for j in run) * metres_per_unit >= SHORTEST_M:
+                if sum(lengths[j] for j in run) * metres_per_unit >= shortest_m:
                     for j in run:
                         hosts[j].append(other)
                 run = []
@@ -101,6 +101,21 @@ def built_on(game_map, edges: list, metres_per_unit: float, line_name: str = Non
                 run.append(i)
     return [(float(x), float(y), float(n), level, lines)
             for (x, y), n, level, lines in zip(middles, lengths, levels, hosts) if lines]
+
+
+def own_track_parts(game_map, company, points: list, levels: list, metres_per_unit: float) -> list:
+    """For each segment of a planned train line, the part of it (0-1) that lies on track ``company``
+    already has there at the same level."""
+    edges = list(zip(points, points[1:], levels))
+    found = set() if company is None else {
+        piece[:2] for piece in built_on(game_map, edges, metres_per_unit, shortest_m=0.0)
+        if any(host.get_owner() is company for host in piece[4])}
+    parts = []
+    for edge in edges:
+        middles, lengths, _levels, _breaks = _pieces([edge], metres_per_unit) if found else ((), (), (), ())
+        there = sum(n for (x, y), n in zip(middles, lengths) if (float(x), float(y)) in found)
+        parts.append(there / sum(lengths) if there else 0.0)
+    return parts
 
 
 def record_built_on(game_map, line, edges: list, metres_per_unit: float) -> None:
