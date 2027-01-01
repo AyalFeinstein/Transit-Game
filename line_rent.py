@@ -28,6 +28,15 @@ def _points(route) -> list:
     return [(round(float(p[0]), 6), round(float(p[1]), 6)) for p in route or []]
 
 
+def track_levels(line) -> list:
+    """The level of each segment of a line's track ('' for one still being built, which is on no level)."""
+    levels = list(getattr(line, 'elevation_levels', None) or [])
+    for i in line.unbuilt_segments():
+        levels += ['street'] * (i + 1 - len(levels))
+        levels[i] = ''
+    return levels
+
+
 def _edge_at(places: np.ndarray, pts: list, edge_levels, place_levels, tolerance: float) -> np.ndarray:
     """For each of ``places`` the edge of the polyline ``pts`` it lies on at its own level, or -1."""
     out = np.full(len(places), -1, dtype=int)
@@ -89,7 +98,7 @@ def built_on(game_map, edges: list, metres_per_unit: float, line_name: str = Non
     for name, other in list((game_map.get_lines_by_name() or {}).items()):
         if name == line_name or not _is_train_line(other):
             continue
-        on = _edge_at(middles, _points(other.get_route()), getattr(other, 'elevation_levels', None), levels, tolerance)
+        on = _edge_at(middles, _points(other.get_route()), track_levels(other), levels, tolerance)
         run = []
         for i in range(len(on) + 1):
             if run and (i == len(on) or on[i] < 0 or breaks[i]):
@@ -162,7 +171,7 @@ def _shared_edges(game_map, line) -> list:
         return []
 
     def shape(ln):
-        return hash((tuple(_points(ln.get_route())), tuple(getattr(ln, 'elevation_levels', None) or ())))
+        return hash((tuple(_points(ln.get_route())), tuple(track_levels(ln))))
     key = (len(record), shape(line), id(owner), tuple((i, id(h.get_owner()), shape(h)) for i, h in hosts.items()))
     known = line.__dict__.get('_rent_edges')
     if known is not None and known[0] == key:
@@ -170,8 +179,8 @@ def _shared_edges(game_map, line) -> list:
     tolerance = TOLERANCE_M / max(1e-9, float(getattr(line, 'rent_metres_per_unit', 1000.0)))
     places = np.asarray([(p[0], p[1]) for p in record], dtype=np.float64)
     levels = [p[3] for p in record]
-    own = _edge_at(places, _points(line.get_route()), getattr(line, 'elevation_levels', None), levels, tolerance)
-    on = {i: _edge_at(places, _points(h.get_route()), getattr(h, 'elevation_levels', None), levels, tolerance)
+    own = _edge_at(places, _points(line.get_route()), track_levels(line), levels, tolerance)
+    on = {i: _edge_at(places, _points(h.get_route()), track_levels(h), levels, tolerance)
           for i, h in hosts.items()}
     out = []
     for k, (x, y, length, level, lines) in enumerate(record):

@@ -479,16 +479,40 @@ class ForecastThread(QThread):
             logger.exception("Finance forecasts failed")
 
 
+class BestFareThread(QThread):
+    """Works out the highest possible profit of lines for the Lines tab (Operations.line_best_fare)."""
+
+    def __init__(self, operations, player, line_names: list, state):
+        super().__init__()
+        self.operations, self.player, self.line_names = operations, player, list(line_names)
+        self.state = state    # (the year and network it works for)
+        self.failed = set()   # (lines it could not work out)
+        self.stopped = False
+
+    def run(self):
+        for name in self.line_names:
+            if self.stopped:
+                return
+            try:
+                found = self.operations.line_best_fare(self.player, name, stopped=lambda: self.stopped)
+            except Exception:
+                logger.exception("The best fare of %s could not be worked out", name)
+                found = {}
+            if not found and not self.stopped:
+                self.failed.add(name)
+
+
 class AIInYearTurnsThread(QThread):
     """Runs in-year AI turns in the background while humans play the same calendar year."""
     finished_turns = pyqtSignal(object, object)  # ai_results_list, ai_build_failures
     ai_progress = pyqtSignal(str, str)
     player_year_completed = pyqtSignal(str)  # player name — update End Year ready counter
 
-    def __init__(self, operations, forecast_thread=None):
+    def __init__(self, operations, forecast_thread=None, best_fare_thread=None):
         super().__init__()
         self.operations = operations
         self.forecast_thread = forecast_thread   # (a ForecastThread to let finish first)
+        self.best_fare_thread = best_fare_thread   # (likewise, already told to stop)
 
     def _progress_cb(self, player_name: str, action_name: str):
         self.ai_progress.emit(player_name, action_name)
@@ -503,6 +527,8 @@ class AIInYearTurnsThread(QThread):
         # tab opens at once; they are held until the AIs have finished.
         if self.forecast_thread is not None:
             self.forecast_thread.wait()
+        if self.best_fare_thread is not None:
+            self.best_fare_thread.wait()
         try:
             self.operations.hold_forecasts = False
             self.operations.prepare_forecasts()
@@ -1086,6 +1112,9 @@ class MainWindow(QMainWindow):
         forecasts = getattr(self, '_forecast_thread', None)
         if forecasts is not None and forecasts.isRunning():
             forecasts.wait(10000)   # (a second or so of work)
+        best_fares = self._stop_best_fares()
+        if best_fares is not None and best_fares.isRunning():
+            best_fares.wait(15000)   # (it stops before the next fare)
         # The window's close button (a close from the window system, not from code) asks first;
         # "Yes" stops the client outright, background threads and all.
         if event.spontaneous():
@@ -2818,7 +2847,8 @@ class MainWindow(QMainWindow):
         thread = getattr(self, '_ai_in_year_thread', None)
         if thread is not None and thread.isRunning():
             return
-        self._ai_in_year_thread = AIInYearTurnsThread(self.operations, getattr(self, '_forecast_thread', None))
+        self._ai_in_year_thread = AIInYearTurnsThread(self.operations, getattr(self, '_forecast_thread', None),
+                                                     self._stop_best_fares())
         self._ai_in_year_thread.ai_progress.connect(self._on_ai_progress)
         self._ai_in_year_thread.player_year_completed.connect(self._on_ai_player_year_completed)
         self._ai_in_year_thread.finished_turns.connect(self._on_background_ai_in_year_turns_finished)
@@ -4348,6 +4378,19 @@ class MainWindow(QMainWindow):
         marketplace_ferries_tab.setLayout(ferries_tab_layout)
         marketplace_tabs.addTab(marketplace_ferries_tab, "Ferries")
         
+        marketplace_buses_tab = QWidget()
+        marketplace_buses_scroll = QScrollArea()
+        marketplace_buses_scroll.setWidgetResizable(True)
+        marketplace_buses_scroll.setMaximumHeight(400)
+        marketplace_buses_widget = QWidget()
+        marketplace_buses_layout = QVBoxLayout()
+        marketplace_buses_widget.setLayout(marketplace_buses_layout)
+        marketplace_buses_scroll.setWidget(marketplace_buses_widget)
+        buses_tab_layout = QVBoxLayout()
+        buses_tab_layout.addWidget(marketplace_buses_scroll)
+        marketplace_buses_tab.setLayout(buses_tab_layout)
+        marketplace_tabs.addTab(marketplace_buses_tab, "Buses")
+        
         marketplace_horses_trolleys_tab = QWidget()
         marketplace_horses_trolleys_scroll = QScrollArea()
         marketplace_horses_trolleys_scroll.setWidgetResizable(True)
@@ -4384,7 +4427,7 @@ class MainWindow(QMainWindow):
             lines_market_btn.setToolTip("Lines other companies have put up for sale.")
             lines_market_btn.clicked.connect(lambda _=False, pid=player_id: self._open_marketplace_popup(pid, 'lines'))
             stock_market_btn = QPushButton("Buy Rolling Stock from the Marketplace…")
-            stock_market_btn.setToolTip("Trainsets, locomotives, railcars, ferries, horse cars and trolleys, and resources.")
+            stock_market_btn.setToolTip("Trainsets, locomotives, railcars, ferries, horse cars and trolleys, buses, and resources.")
             stock_market_btn.clicked.connect(lambda _=False, pid=player_id: self._open_marketplace_popup(pid, 'rolling_stock'))
             lines_layout.insertWidget(0, lines_market_btn)
             rolling_stock_main_layout.insertWidget(0, stock_market_btn)
@@ -4742,6 +4785,8 @@ class MainWindow(QMainWindow):
         player_tabs_dict['marketplace_ferries_layout'] = marketplace_ferries_layout
         player_tabs_dict['marketplace_horses_trolleys_tab'] = marketplace_horses_trolleys_tab
         player_tabs_dict['marketplace_horses_trolleys_layout'] = marketplace_horses_trolleys_layout
+        player_tabs_dict['marketplace_buses_tab'] = marketplace_buses_tab
+        player_tabs_dict['marketplace_buses_layout'] = marketplace_buses_layout
         player_tabs_dict['marketplace_railcars_tab'] = marketplace_railcars_tab
         player_tabs_dict['marketplace_railcars_layout'] = marketplace_railcars_layout
         player_tabs_dict['marketplace_resources_tab'] = marketplace_resources_tab
@@ -9095,6 +9140,7 @@ class MainWindow(QMainWindow):
             loco_groups = groups.loco_groups
             ferry_groups = groups.ferry_groups
             horses_trolleys_groups = groups.horses_trolleys_groups
+            bus_groups = groups.bus_groups
             railcar_groups = groups.railcar_groups
             
         
@@ -9105,6 +9151,7 @@ class MainWindow(QMainWindow):
                 marketplace_locomotives_layout = player_tabs_dict.get('marketplace_locomotives_layout')
                 marketplace_ferries_layout = player_tabs_dict.get('marketplace_ferries_layout')
                 marketplace_horses_trolleys_layout = player_tabs_dict.get('marketplace_horses_trolleys_layout')
+                marketplace_buses_layout = player_tabs_dict.get('marketplace_buses_layout')
                 marketplace_railcars_layout = player_tabs_dict.get('marketplace_railcars_layout')
                 marketplace_resources_layout = player_tabs_dict.get('marketplace_resources_layout')
             
@@ -9114,6 +9161,7 @@ class MainWindow(QMainWindow):
                     or marketplace_locomotives_layout is None
                     or marketplace_ferries_layout is None
                     or marketplace_horses_trolleys_layout is None
+                    or marketplace_buses_layout is None
                     or marketplace_railcars_layout is None
                     or marketplace_resources_layout is None
                 ):
@@ -9122,7 +9170,7 @@ class MainWindow(QMainWindow):
             
                 for layout in [marketplace_lines_layout, marketplace_trainsets_layout,
                           marketplace_locomotives_layout, marketplace_ferries_layout,
-                          marketplace_horses_trolleys_layout, marketplace_railcars_layout,
+                          marketplace_horses_trolleys_layout, marketplace_buses_layout, marketplace_railcars_layout,
                           marketplace_resources_layout]:
                     while layout.count():
                         child = layout.takeAt(0)
@@ -9295,6 +9343,32 @@ class MainWindow(QMainWindow):
                     no_horses_trolleys_label = QLabel("No horses or trolleys available")
                     marketplace_horses_trolleys_layout.addWidget(no_horses_trolleys_label)
             
+                buses_label = QLabel("Available Buses:")
+                marketplace_buses_layout.addWidget(buses_label)
+            
+                if bus_groups:
+                    for (item_name, seller), sale_items in bus_groups.items():
+                        total_qty = sum(si.get_quantity_available() for si in sale_items)
+                        sale_item = sale_items[0]
+                        price = self.operations.vehicle_purchase_price(sale_item, player, current_year)
+                        sale_text = marketplace_sale_html_suffix(sale_item, current_year)
+                        item_layout = QHBoxLayout()
+                        from qt_auxilliary import marketplace_fuel_text
+                        item_info = QLabel(f"• {item_name} ({sale_item.get_item().capacity} seats, {sale_item.get_item().average_speed:g} mph): ${fmt_money(price)}{marketplace_fuel_text(sale_item.get_item())} (Qty: {total_qty}) | Seller: {seller}{sale_text}")
+                        item_info.setTextFormat(Qt.TextFormat.RichText)
+                        item_layout.addWidget(item_info)
+                        if total_qty > 0 and not for_other_player:
+                            self._add_marketplace_quantity_buy(item_layout, sale_items, total_qty)
+                        item_layout.addStretch()
+                        item_widget = QWidget()
+                        item_widget.setLayout(item_layout)
+                        marketplace_buses_layout.addWidget(item_widget)
+                
+                marketplace_buses_layout.addStretch()
+                if not bus_groups:
+                    no_buses_label = QLabel("No buses available")
+                    marketplace_buses_layout.addWidget(no_buses_label)
+            
                 railcar_label = QLabel("Available Railcars:")
                 marketplace_railcars_layout.addWidget(railcar_label)
             
@@ -9353,7 +9427,7 @@ class MainWindow(QMainWindow):
     # Marketplace sections shown for each Assets section ('all' shows every one).
     _MARKETPLACE_SECTIONS = {
         'lines': ("Lines",),
-        'rolling_stock': ("Trainsets", "Locomotives", "Railcars", "Ferries", "Horses & Trolleys", "Resources"),
+        'rolling_stock': ("Trainsets", "Locomotives", "Railcars", "Ferries", "Horses & Trolleys", "Buses", "Resources"),
     }
 
     def _open_marketplace_popup(self, player_id=None, section: str = 'all') -> None:
@@ -13053,19 +13127,159 @@ Static map (PyQt6-WebEngine not available). Run: poetry install && poetry run py
         fare_slider.valueChanged.connect(update_fare)
         layout.addWidget(fare_slider)
         layout.addWidget(self._slider_number_box(fare_slider, step, 3 if step < 0.01 else 2, prefix="$"))
+    def _add_line_profit_labels(self, line, line_name: str, player_id, layout) -> None:
+        """The line's net profit this year and the highest its fare could make it, each filled in once
+        worked out (_update_line_profits, which also keeps them up to date)."""
+        net_label, best_label = QLabel("Net profit this year: working it out…"), QLabel("")
+        for label in (net_label, best_label):
+            label.setStyleSheet("font-weight: normal;")
+            label.setTextFormat(Qt.TextFormat.RichText)
+            layout.addWidget(label)
+        speed = self._line_ride_speed_text(line)
+        if speed:
+            speed_label = QLabel(speed)
+            speed_label.setStyleSheet("font-weight: normal;")
+            layout.addWidget(speed_label)
+        self.player_tabs_dict[player_id].setdefault('line_profit_labels', {})[line_name] = (net_label, best_label)
+        if getattr(self, '_line_profit_timer', None) is None:
+            self._line_profit_timer = timer = QTimer(self)
+            timer.setInterval(500)
+            timer.timeout.connect(self._update_line_profits)
+            timer.start()
+
+    def _stop_best_fares(self):
+        """Tell the thread working out the highest possible profits, if any, to stop; returns it."""
+        worker = getattr(self, '_best_fare_thread', None)
+        if worker is not None:
+            worker.stopped = True
+        return worker
+
+    def _update_line_profits(self) -> None:
+        """Fill in the net and highest possible profit of the lines on screen in the Lines tab, working
+        out on background threads what the game does not know yet. The highest profits wait until
+        the other companies have finished their turns (they would slow those down)."""
+        ops = self.operations
+        if not ops:
+            return
+        busy = self._ai_turns_running()
+        if busy:
+            self._stop_best_fares()
+        for player_id, tabs in list((self.player_tabs_dict or {}).items()):
+            shown = {}
+            for name, labels in (tabs.get('line_profit_labels') or {}).items():
+                try:
+                    if labels[0].isVisible() and not labels[0].visibleRegion().isEmpty():
+                        shown[name] = labels
+                except RuntimeError:   # (its section was made again)
+                    continue
+            if not shown:
+                continue
+            player = next((p for p in ops.get_players() if ops.get_player_id(p) == player_id), None)
+            if player is None:
+                continue
+            player = ops.get_effective_player(player) or player
+            signature = ops._line_service_signature()
+            state = (ops.get_year(), signature, busy)
+            if tabs.get('line_profit_state') != state:
+                if not self._finance_forecasts_ready():
+                    for net_label, best_label in shown.values():
+                        self._set_label(net_label, "Net profit this year: working it out…", "")
+                        self._set_label(best_label, "", "")
+                    return   # (the next tick looks again)
+                try:
+                    entries = (ops.forecast_player_lines(player, 1) or {}).get('lines') or []
+                except Exception:
+                    logger.exception("The lines' net profits could not be worked out")
+                    entries = []
+                tabs['line_profits'] = {e['name']: e for e in entries}
+                tabs['line_profit_state'] = state
+            worker = getattr(self, '_best_fare_thread', None)
+            running = worker is not None and worker.isRunning()
+            failed = worker.failed if worker is not None and worker.state == state[:2] else ()
+            lines = ops.get_map_lines() or {}
+            wanted = []
+            for name, (net_label, best_label) in shown.items():
+                line = lines.get(name)
+                if line is None:
+                    continue
+                best = ops.line_best_fare_known(name, signature)
+                earns = bool(ops.get_line_vehicles(line)) and len(ops.get_line_stations(line) or []) >= 2
+                if best is None and earns and name not in failed:
+                    wanted.append(name)
+                self._show_line_profit(net_label, (tabs.get('line_profits') or {}).get(name))
+                self._show_best_fare(best_label, line, best, earns, busy, name in failed)
+            if running and worker.state != state[:2]:
+                worker.stopped = True    # (something changed: what it works out is out of date)
+            elif wanted and not running and not busy:
+                self._best_fare_thread = worker = BestFareThread(ops, player, wanted, state[:2])
+                worker.start()
+            return
+
+    @staticmethod
+    def _set_label(label, text: str, tip: str) -> None:
+        if label.text() != text:
+            label.setText(text)
+        if label.toolTip() != tip:
+            label.setToolTip(tip)
+
+    @staticmethod
+    def _signed_money(amount) -> str:
+        return f"{'−' if amount < 0 else ''}${abs(int(amount)):,}"
+
+    def _show_line_profit(self, label, entry: dict) -> None:
+        if not entry:
+            self._set_label(label, "Net profit this year: not known yet", "")
+            return
+        net, money = int(entry['net_profit']), self._signed_money
+        vehicle_upkeep = f"− vehicle upkeep {money(entry['vehicle_upkeep'])}\n" if entry['vehicle_upkeep'] else ""
+        self._set_label(
+            label, f"Net profit this year: <b style='color:{'#1a7f37' if net >= 0 else '#c62828'}'>{money(net)}</b>",
+            "Expected this year, with the line as it is now:\n"
+            f"fares {money(entry['fares'])}\n− running costs {money(entry['running'])}\n"
+            f"− line upkeep {money(entry['upkeep'])} (with any rent)\n{vehicle_upkeep}"
+            f"− engineers' pay {money(entry['engineers'])} (one for each vehicle)\n"
+            f"− maintenance workers' pay {money(entry['maintenance_pay'])}\n"
+            f"= {money(net)}, before taxes.\n"
+            "Maintenance workers' pay is counted at their yearly wage, though your company pays for them only when it "
+            "hires them: the Finance tab does not have it.")
+
+    def _show_best_fare(self, label, line, best: dict, earns: bool, busy: bool, failed: bool) -> None:
+        from inflation_utils import format_fare_display
+        title = "Highest possible profit: "
+        if not earns:
+            text = title + "none until the line has two stations and a vehicle"
+        elif best:
+            same = best['profit'] <= best['now']
+            text = f"{title}<b>{self._signed_money(best['profit'])}</b> a year " + (
+                "(at this fare)" if same else f"at a fare of <b>{format_fare_display(best['fare'])}</b>")
+        elif failed:
+            text = title + "could not be worked out"
+        elif busy:
+            text = title + "once the other companies have finished their turns"
+        else:
+            text = title + "working it out…"
         accepted = self._line_accepted_fare_text(line)
-        if accepted:
-            accepted_label = QLabel(accepted)
-            accepted_label.setToolTip(
-                "Riders pay at most this fare: the year's base fare, times more on longer lines "
-                "(up to 1.5x at 20 miles), on faster vehicles (up to 1.5x at an average of 50 mph; "
-                "stations and street-level track slow trains, so fewer stops make a train line faster; a bus is slowed by the traffic of the time of day) and on better lines (up to 1.1x at quality 3). "
-                "Ask more and riders leave the line: none are left at one and a half times this fare. "
-                "Where it is a range, riders on the slowest vehicles or in the worst traffic accept the lower fare.")
-            layout.addWidget(accepted_label)
+        self._set_label(label, text, (
+            "The most this line can make this year by changing only its fare: the game tries fares, works out "
+            "all riders with each, and takes off the same costs as in the net profit. To earn more than this, change "
+            "its timetable, vehicles or stations.\n\n" + (accepted + ".\n" if accepted else "") +
+            "Above that fare riders leave the line: none are left at one and a half times it. "
+            "Longer lines, faster vehicles and better quality raise it."))
+
+    def _line_ride_speed_text(self, line) -> str:
+        """'Trains run at 12 mph with this line's stops…', on a line its stops or streets slow."""
+        try:
+            average = self.operations.line_ride_speed(line)
+            if not average or line.running_pace()[:2] == STEADY_PACE[:2]:
+                return ""
+            return (f"Trains run at {average * line.stop_speed_factor():.0f} mph with this line's stops"
+                    f"{' and street-level track' if line.street_level_share() > 0 else ''} "
+                    f"(their average speed: {average:.0f} mph)")
+        except Exception:
+            return ""
 
     def _line_accepted_fare_text(self, line) -> str:
-        """'Riders accept up to $X (base $B × distance d × speed s × quality q)' for the Lines tab."""
+        """'Riders accept up to $X (base $B × distance d × speed s × quality q)', for a tooltip."""
         from inflation_utils import format_fare_display
         ops = self.operations
         try:
@@ -13077,14 +13291,10 @@ Static map (PyQt6-WebEngine not available). Run: poetry install && poetry run py
             speeds = [f"{m[k]:.2f}" for k in ('speed_low', 'speed_high')]
         except Exception:
             return ""
-        average = ops.line_ride_speed(line)
-        runs = (f"\nTrains run at {average * line.stop_speed_factor():.0f} mph with this line's stops"
-                f"{' and street-level track' if line.street_level_share() > 0 else ''} "
-                f"(their average speed: {average:.0f} mph)" if average and line.running_pace()[:2] != STEADY_PACE[:2] else "")
         return (f"Riders accept up to {cap if low == cap else f'{low}–{cap}'} "
                 f"(base {format_fare_display(base)} × distance {m['distance']:.2f} "
                 f"× speed {'–'.join(dict.fromkeys(speeds))} "
-                f"× quality {m['quality']:.2f})" + runs)
+                f"× quality {m['quality']:.2f})")
     
     def DisplayLinesControls(self, player=None):
         if player is None:
@@ -13105,6 +13315,7 @@ Static map (PyQt6-WebEngine not available). Run: poetry install && poetry run py
         except RuntimeError:
             return
         self._clear_layout_widgets(lines_scroll_layout)
+        self.player_tabs_dict[player_id]['line_profit_labels'] = {}
         self.player_tabs_dict[player_id]['line_sections'] = {}   # (filled again below, with the contents bar)
         if not any(isinstance(w, QPushButton) and w.text() == "Refresh" for i in range(lines_layout.count()) for w in [lines_layout.itemAt(i).widget()] if w):
             refresh_btn = QPushButton("Refresh")
@@ -13232,6 +13443,11 @@ Static map (PyQt6-WebEngine not available). Run: poetry install && poetry run py
                     line_layout.addWidget(upgrade_btn)
                 line_layout.addStretch()
                 section_layout.addLayout(line_layout)
+                profit_layout = QHBoxLayout()
+                profit_layout.setSpacing(24)
+                self._add_line_profit_labels(line, line_name, player_id, profit_layout)
+                profit_layout.addStretch()
+                section_layout.addLayout(profit_layout)
                 # (Formerly the Edit Line dialog: timetable, name, Extend on Map.)
                 section_layout.addWidget(self._line_details_panel(line, line_name, data_player, editable=True))
                 self.player_tabs_dict[player_id].setdefault('line_sections', {})[line_name] = line_section

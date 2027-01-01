@@ -89,7 +89,7 @@ def _track_users(game_map, line, others: list, route, levels) -> tuple:
     """A train line's track ``route`` (with its ``levels``) in short pieces: (the edge each is on, its
     length, how many of the lines use it: this one and those of ``others`` there at the same level;
     crossings do not count)."""
-    from line_rent import SHORTEST_M, STEP_M, TOLERANCE_M, _edge_at
+    from line_rent import SHORTEST_M, STEP_M, TOLERANCE_M, _edge_at, track_levels
     metres = 1609.34 * float(game_map.miles_per_grid_unit())
     pts, levels = _points(route), list(levels or [])
     places, edge_of, lengths = [], [], []
@@ -110,7 +110,7 @@ def _track_users(game_map, line, others: list, route, levels) -> tuple:
     users, group = np.ones(len(places)), track_group(line)
     for other in others:
         twin = group is not None and track_group(other) == group   # (one track, whatever its records say)
-        on = _edge_at(places, _points(other.get_route()), None if twin else getattr(other, 'elevation_levels', None),
+        on = _edge_at(places, _points(other.get_route()), None if twin else track_levels(other),
                       ['street'] * len(places) if twin else here, TOLERANCE_M / metres) >= 0
         ends = np.flatnonzero(np.diff(np.concatenate(([0], on.astype(np.int8), [0]))))
         for a, b in zip(ends[::2], ends[1::2]):
@@ -141,7 +141,7 @@ def _track_edge_shares(game_map, line, others: list, rented: list) -> list:
 
 def refresh_upkeep_shares(game_map, line) -> None:
     """Work out the line's part of each edge's upkeep (Line.track_upkeep_factor); None: all its own."""
-    from line_rent import _is_train_line, _shared_edges
+    from line_rent import _is_train_line, _shared_edges, track_levels
     train = game_map is not None and _is_train_line(line)
     others = upkeep_sharers(game_map, line)
     rented = _shared_edges(game_map, line) if train else []
@@ -150,7 +150,7 @@ def refresh_upkeep_shares(game_map, line) -> None:
             line._track_shares = line._track_shares_key = None
         return
     key = (tuple((o.name, track_group(o), len(o.route or []), tuple((o.route or [()])[0]), tuple((o.route or [()])[-1]),
-                  tuple(getattr(o, 'elevation_levels', None) or ()) if train else ()) for o in [line, *others]),
+                  tuple(track_levels(o)) if train else ()) for o in [line, *others]),
            len(rented), sum(length for _landlord, _edge, length in rented))
     if getattr(line, '_track_shares_key', None) != key:
         shares = (_track_edge_shares(game_map, line, others, rented) if train
@@ -219,7 +219,7 @@ def crossing_users(game_map, line, x: float, y: float) -> int:
 def runs_only_on(game_map, line, others: list) -> bool:
     """True when all of the line's track is also track of the lines ``others`` between them, at the same
     level (a duplicate's always is the same track)."""
-    from line_rent import TOLERANCE_M, _edge_at, _pieces
+    from line_rent import TOLERANCE_M, _edge_at, _pieces, track_levels
     route = _points(line.get_route())
     if len(route) < 2 or not others or game_map is None:
         return False
@@ -231,7 +231,7 @@ def runs_only_on(game_map, line, others: list) -> bool:
     for other in others:
         twin = group is not None and track_group(other) == group
         at = np.flatnonzero(left)
-        on = _edge_at(places[at], _points(other.get_route()), None if twin else getattr(other, 'elevation_levels', None),
+        on = _edge_at(places[at], _points(other.get_route()), None if twin else track_levels(other),
                       ['street'] * len(at) if twin else [here[i] for i in at], TOLERANCE_M / metres) >= 0
         left[at[on]] = False
         if not left.any():
