@@ -135,10 +135,10 @@ def get_embedded_leaflet():
     if _LEAFLET_CSS_CACHE is None or _LEAFLET_JS_CACHE is None:
         static_dir = _PROJECT_ROOT / "static"
         css_path = static_dir / "leaflet.css"
+        js_path = static_dir / "leaflet.js"
         try:
             _LEAFLET_CSS_CACHE = css_path.read_text(encoding="utf-8", errors="replace")
-            _LEAFLET_JS_CACHE = "\n".join((static_dir / name).read_text(encoding="utf-8", errors="replace")
-                                          for name in ("leaflet.js", "smooth_map.js"))   # (ours, on top of it)
+            _LEAFLET_JS_CACHE = js_path.read_text(encoding="utf-8", errors="replace")
             _LEAFLET_JS_CACHE = _LEAFLET_JS_CACHE.replace("</script>", "<\\/script>")
             _LEAFLET_CSS_CACHE = _LEAFLET_CSS_CACHE.replace("</style>", "<\\/style>")
         except Exception as e:
@@ -911,6 +911,32 @@ def build_osm_map_html(
     <script>
         {leaflet_js}
     </script>
+    <script>
+        // Without 3D transforms Leaflet knows whole zoom levels only. In-between ones (zoomSnap): any zoom
+        // is allowed, and the background tiles of the nearest whole level are enlarged or shrunk to fit it.
+        if (window.L) {{
+            L.Map.include({{ _limitZoom: function(zoom) {{
+                var snap = this.options.zoomSnap || 1;
+                zoom = +(Math.round(zoom / snap) * snap).toFixed(4);
+                return Math.max(this.getMinZoom(), Math.min(this.getMaxZoom(), zoom));
+            }} }});
+            var gridEvents = L.GridLayer.prototype.getEvents;
+            L.GridLayer.include({{
+                _setZoomTransform: function(level, center, zoom) {{
+                    var scale = this._map.getZoomScale(zoom, level.zoom);
+                    L.DomUtil.setPosition(level.el, level.origin.multiplyBy(scale)
+                        .subtract(this._map._getNewPixelOrigin(center, zoom)).round());
+                    level.el.style.transformOrigin = '0 0';
+                    level.el.style.transform = scale === 1 ? '' : 'scale(' + scale + ')';
+                }},
+                getEvents: function() {{     // (tiles that still fit stay, instead of being made again at every step)
+                    var events = gridEvents.call(this);
+                    delete events.viewprereset;
+                    return events;
+                }}
+            }});
+        }}
+    </script>
     {historic_scripts}
     <script>
         var mapInstance = null;
@@ -940,6 +966,8 @@ def build_osm_map_html(
                     minZoom: {min_zoom},
                     maxZoom: {max_zoom},
                     scrollWheelZoom: true,
+                    zoomSnap: 0.05,              // 20 zoom levels for each of the tiles' own
+                    wheelPxPerZoomLevel: 180,    // a notch of the wheel: a quarter of a tile level, five zoom levels
                     dragging: true,
                     touchZoom: true,
                     doubleClickZoom: true,
@@ -961,7 +989,6 @@ def build_osm_map_html(
                 maxNativeZoom: Math.min({max_zoom}, 19),  // past OSM's last tile level, enlarge its tiles
                 tileSize: 256,
                 zoomOffset: 0,
-                updateWhenZooming: false,  // (the wheel zoom glides: tiles for where it ends only)
                 keepBuffer: 4  // keep nearby tiles when panning instead of fetching them again
             }});
             if (!historicStreets) osmTiles.addTo(mapInstance);
@@ -973,7 +1000,7 @@ def build_osm_map_html(
                 mapInstance.removeLayer(osmTiles);
                 L.tileLayer('https://{{s}}.basemaps.cartocdn.com/rastertiles/voyager/{{z}}/{{x}}/{{y}}.png', {{
                     attribution: '© <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors © <a href="https://carto.com/attributions">CARTO</a>',
-                    subdomains: 'abcd', minZoom: {min_zoom}, maxZoom: {max_zoom}, maxNativeZoom: Math.min({max_zoom}, 19), updateWhenZooming: false
+                    subdomains: 'abcd', minZoom: {min_zoom}, maxZoom: {max_zoom}, maxNativeZoom: Math.min({max_zoom}, 19)
                 }}).addTo(mapInstance);
             }});
             window.mapInstance = mapInstance;
@@ -1010,18 +1037,34 @@ def build_osm_map_html(
             }}
         
         var populationData = {population_json};
-        // Population points: all on one canvas (L.DotCloud, static/smooth_map.js), which nothing else redraws.
-        // Clicks on them are resolved below with a small spatial index.
-        var populationDots = window.populationDots = new L.DotCloud().addTo(mapInstance);
-        var populationDotAt = {{}};
+        // Population points: one dedicated canvas, non-interactive markers.
+        //  - their own canvas means refreshing lines/stations never redraws them;
+        //  - non-interactive means Leaflet does not hit-test thousands of markers on every
+        //    mouse move; clicks are resolved below with a small spatial index instead of one
+        //    popup object per marker.
+        window.populationMarkers = [];
+        var populationMarkerAt = {{}};
         var populationIndex = {{}};
         var POP_INDEX_DEG = 0.02;
-        function populationRadius(pop) {{ return Math.round(Math.max(2, Math.min(2.5, Math.sqrt(Math.max(1, pop) / 50)))); }}
+        function populationRadius(pop) {{ return Math.max(2, Math.min(2.5, Math.sqrt(Math.max(1, pop) / 50))); }}
         function addPopulationPoint(item) {{
+                if (!window._populationRenderer) window._populationRenderer = L.canvas({{ padding: 0.2 }});
+                var populationRenderer = window._populationRenderer;
                 var pop = item.pop || 0;
-                populationDotAt[item.grid_x + ',' + item.grid_y] = populationDots.add({{
-                    lat: item.lat, lon: item.lon, color: getPopulationColor(pop), radius: populationRadius(pop), item: item
+                var marker = L.circleMarker([item.lat, item.lon], {{
+                    renderer: populationRenderer,
+                    interactive: false,
+                    radius: populationRadius(pop),
+                    fillColor: getPopulationColor(pop),
+                    color: '#000',
+                    weight: 1,
+                    opacity: 0.8,
+                    fillOpacity: 0.6
                 }});
+                marker.addTo(mapInstance);
+                window.populationMarkers.push(marker);
+                marker._item = item;
+                populationMarkerAt[item.grid_x + ',' + item.grid_y] = marker;
                 var key = Math.floor(item.lat / POP_INDEX_DEG) + ':' + Math.floor(item.lon / POP_INDEX_DEG);
                 (populationIndex[key] = populationIndex[key] || []).push(item);
         }}
@@ -1033,23 +1076,23 @@ def build_osm_map_html(
         window.refreshMapPopulation = function(points) {{
             var seen = {{}};
             points.forEach(function(p) {{
-                var key = p[0] + ',' + p[1], dot = populationDotAt[key];
+                var key = p[0] + ',' + p[1], marker = populationMarkerAt[key];
                 seen[key] = true;
-                if (!dot) {{
+                if (!marker) {{
                     addPopulationPoint({{grid_x: p[0], grid_y: p[1], pop: p[2], lat: p[3], lon: p[4]}});
                     return;
                 }}
-                dot.item.pop = p[2];
-                dot.color = getPopulationColor(p[2]);
-                dot.radius = populationRadius(p[2]);
-                dot.hidden = false;
+                marker._item.pop = p[2];
+                var color = getPopulationColor(p[2]), radius = populationRadius(p[2]);
+                if (marker.options.fillColor !== color) marker.setStyle({{fillColor: color}});
+                if (marker.options.radius !== radius) marker.setRadius(radius);
+                if (!mapInstance.hasLayer(marker)) marker.addTo(mapInstance);
             }});
-            Object.keys(populationDotAt).forEach(function(key) {{
+            Object.keys(populationMarkerAt).forEach(function(key) {{
                 if (seen[key]) return;
-                populationDotAt[key].item.pop = 0;       // (nobody lives there any more)
-                populationDotAt[key].hidden = true;
+                populationMarkerAt[key]._item.pop = 0;       // (nobody lives there any more)
+                if (mapInstance.hasLayer(populationMarkerAt[key])) mapInstance.removeLayer(populationMarkerAt[key]);
             }});
-            populationDots.redraw();
             var open = window._populationPopup;
             if (open && open.isOpen()) open.setContent(populationText(open._item));
             return true;
@@ -1534,7 +1577,7 @@ def build_osm_map_html(
             mapInstance.getPane('placeNames').style.pointerEvents = 'none';
             function placeLabelsAt(zoom) {{
                 if (placeChosen[zoom]) return placeChosen[zoom];
-                var taken = {{}}, out = placeChosen[zoom] = [];      // (taken: the names' boxes, by 64 px square)
+                var taken = [], out = placeChosen[zoom] = [];
                 placeLabels.forEach(function(p) {{
                     if (p.kind === 'neighborhood' && zoom < PLACE_NEIGHBORHOOD_ZOOM) return;
                     if (p.kind === 'borough' && zoom >= PLACE_NEIGHBORHOOD_ZOOM + 2) return;
@@ -1542,14 +1585,8 @@ def build_osm_map_html(
                     var at = mapInstance.project([p.lat, p.lon], zoom);
                     var w = p.name.length * px * (p.kind === 'borough' ? 0.45 : 0.3) + 6, h = px * 0.7 + 4;
                     var box = [at.x - w, at.y - h, at.x + w, at.y + h];
-                    var squares = [];
-                    for (var x = Math.floor(box[0] / 64); x <= Math.floor(box[2] / 64); x++) {{
-                        for (var y = Math.floor(box[1] / 64); y <= Math.floor(box[3] / 64); y++) squares.push(x + ':' + y);
-                    }}
-                    if (squares.some(function(q) {{
-                        return (taken[q] || []).some(function(t) {{ return box[0] < t[2] && box[2] > t[0] && box[1] < t[3] && box[3] > t[1]; }});
-                    }})) return;
-                    squares.forEach(function(q) {{ (taken[q] = taken[q] || []).push(box); }});
+                    if (taken.some(function(t) {{ return box[0] < t[2] && box[2] > t[0] && box[1] < t[3] && box[3] > t[1]; }})) return;
+                    taken.push(box);
                     out.push({{ place: p, px: px }});
                 }});
                 return out;
@@ -1602,7 +1639,8 @@ def build_osm_map_html(
                         else if (mapInstance.hasLayer(a)) mapInstance.removeLayer(a);
                     }});
                 }} else if (kind === 'population') {{
-                    window.populationDots._container.style.display = visible ? '' : 'none';
+                    var r = window._populationRenderer;
+                    if (r && r._container) r._container.style.display = visible ? '' : 'none';
                     window.mapHidePopulation = !visible;
                 }}
             }}
@@ -1645,7 +1683,8 @@ def build_osm_map_html(
                     html += row('stations', 'Stations', !el.classList.contains('hide-stations'));
                     html += row('station-names', 'Station name tags', !el.classList.contains('hide-station-names'));
                     html += row('line-names', 'Line name tags', !el.classList.contains('hide-line-names'));
-                    var popVisible = window.populationDots._container.style.display !== 'none';
+                    var popVisible = !(window._populationRenderer && window._populationRenderer._container &&
+                        window._populationRenderer._container.style.display === 'none');
                     html += row('population', 'Population points', popVisible);
                     html += row('special', 'Special locations', !window.mapHideSpecial);
                     if (placeLabels.length) html += row('places', 'Place names', !window.mapHidePlaces);
